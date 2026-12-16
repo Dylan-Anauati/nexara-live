@@ -33,14 +33,20 @@ fn body(cx: &App) -> Div {
         .child(
             v_flex()
                 .items_center()
-                .child(div().text_lg().font_semibold().child("Midulive"))
+                .child(div().text_lg().font_semibold().child("NEXARA LIVE"))
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(trf!("Versión {} · por midudev", "Version {} · by midudev", env!("CARGO_PKG_VERSION"))),
+                        .child(trf!("Versión {} · modificada en 2026", "Version {} · modified in 2026", env!("CARGO_PKG_VERSION"))),
                 ),
         )
+        // Texto literal que exige NOTICE.md: no traducir ni quitar.
+        .child(div().text_sm().child(concat!("Based on Midulive by midudev (", "https://github.com/midudev/midulive", ")")))
+        .child(div().text_xs().child(tr(
+            "Versión modificada, no oficial. Incluye el port a Windows de ElegantCatterpillar.",
+            "Unofficial modified version. Includes the Windows port by ElegantCatterpillar.",
+        )))
         .child(div().text_sm().child("Copyright © 2026 Miguel Ángel Durán (midudev)"))
         .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
             "Software libre: puedes redistribuirlo y modificarlo según la GNU General Public License versión 3, \
@@ -53,7 +59,7 @@ fn body(cx: &App) -> Div {
                 .gap_1()
                 .flex_wrap()
                 .justify_center()
-                .child(link("about-source", tr("Código fuente", "Source code"), REPO.into()))
+                .child(link("about-source", tr("Proyecto original", "Original project"), REPO.into()))
                 .child(link("about-license", tr("Licencia", "License"), format!("{REPO}/blob/main/LICENSE")))
                 .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{REPO}/blob/main/NOTICE.md")))
                 .child(link(

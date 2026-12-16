@@ -33,7 +33,7 @@ static PENDING: OnceLock<Receiver<String>> = OnceLock::new();
 impl log::Log for Logger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
         // Lo informativo, sólo de la app y de su capa sobre macOS (`platform`).
-        meta.level() <= log::Level::Warn || ["midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
+        meta.level() <= log::Level::Warn || ["nexara_live", "midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
     }
 
     fn log(&self, record: &log::Record) {
@@ -63,9 +63,9 @@ fn log_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     #[cfg(windows)]
-    return Some(dirs::data_local_dir()?.join("Midulive/Logs"));
+    return Some(dirs::data_local_dir()?.join("NexaraLive/Logs"));
     #[cfg(not(windows))]
-    Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+    Some(dirs::home_dir()?.join("Library/Logs/NexaraLive"))
 }
 
 /// Ruta del registro, si se pudo abrir.
@@ -75,9 +75,9 @@ pub fn path() -> Option<&'static Path> {
 
 fn open(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("midulive.log");
+    let path = dir.join("nexara-live.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
-        let _ = std::fs::rename(&path, dir.join("midulive.old.log"));
+        let _ = std::fs::rename(&path, dir.join("nexara-live.old.log"));
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     Ok((path, file))

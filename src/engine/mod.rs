@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod chime;
 #[cfg_attr(windows, path = "windows/browser.rs")]
 pub mod browser;
 pub mod capture;
@@ -69,10 +70,18 @@ pub fn start_capture(
 }
 
 pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
+    // Las pruebas no abren el audio del equipo: pueden dejar colgado el servicio de Windows.
+    if cfg!(test) {
+        return None;
+    }
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
 }
 
 pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
+    // Las pruebas no abren el audio del equipo: pueden dejar colgado el servicio de Windows.
+    if cfg!(test) {
+        return None;
+    }
     let video = VideoSettings::default();
     Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
 }

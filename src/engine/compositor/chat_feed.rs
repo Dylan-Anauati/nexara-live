@@ -324,7 +324,7 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
         None => (shadow.ceil(), (shadow * 0.75).ceil()),
     };
     let design = match style.font {
-        CountdownFont::System => None,
+        CountdownFont::System | CountdownFont::Technical => None,
         CountdownFont::Mono => Some(NSFontDescriptorSystemDesignMonospaced()),
         CountdownFont::Rounded => Some(NSFontDescriptorSystemDesignRounded()),
         CountdownFont::Serif => Some(NSFontDescriptorSystemDesignSerif()),

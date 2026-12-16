@@ -5,11 +5,16 @@
 
 use super::clipboard::{self, Clip};
 use super::dialogs;
+use super::floating;
 use super::history::{self, History};
 use super::palette;
 use super::settings;
+use super::simple::{self, Slot};
 use super::chat::Chat;
+use super::activity::{self, Activity};
+use super::kick::Kick;
 use super::live_panel::LivePanel;
+use super::tips::Tips;
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
 use super::update::Updater;
@@ -21,7 +26,7 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
+    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -62,6 +67,8 @@ fn debug_ui() -> bool {
 
 /// Altura por defecto del panel inferior (sin la barra de estado).
 const DOCK_HEIGHT: f32 = 268.;
+/// En modo simple, para que quepan todas las filas de «Qué emitir» y un aviso.
+const SIMPLE_DOCK_HEIGHT: f32 = 316.;
 const DOCK_MIN_HEIGHT: f32 = 160.;
 /// Lo mínimo que se deja al preview al agrandar el panel inferior.
 const PREVIEW_MIN_HEIGHT: f32 = 140.;
@@ -143,6 +150,14 @@ pub struct MainView {
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
+    /// Pantallas y cámaras que ofrece el modo simple (ver `refresh_devices`).
+    pub screens: Vec<devices::DisplayInfo>,
+    pub cameras: Vec<DeviceInfo>,
+    /// La cámara del modo simple está elegida pero no da imagen.
+    pub camera_silent: bool,
+    /// La ventana principal: los diálogos se abren en ella también cuando se
+    /// piden desde un panel flotante (ver `in_main_window`).
+    pub window: Option<AnyWindowHandle>,
     drag: Option<Drag>,
     dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
@@ -166,10 +181,16 @@ pub struct MainView {
     countdowns_shown: HashMap<u64, bool>,
     /// Chat combinado de Twitch y YouTube.
     pub chat: Entity<Chat>,
+    /// Seguidores, suscripciones, regalos… de todas las plataformas.
+    pub activity: Entity<Activity>,
     /// Sesión de Twitch: inicio de sesión, chat e información del canal.
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Chat y actividad de Kick.
+    pub kick: Entity<Kick>,
+    /// Donaciones de StreamElements.
+    pub tips: Entity<Tips>,
     /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
     pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
@@ -268,8 +289,12 @@ impl MainView {
         let countdowns_shown = countdowns_shown(&config);
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
-        let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
-        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let activity = cx.new(|_| Activity::new());
+        chat.update(cx, |c, cx| c.watch_activity(&activity, cx));
+        let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone(), activity.clone()));
+        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone(), activity.clone()));
+        let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
+        let tips = cx.new(|_| Tips::new(activity.clone()));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -282,6 +307,10 @@ impl MainView {
             stats: Stats::default(),
             mics: devices::list_microphones(),
             default_mic: devices::default_microphone(),
+            screens: Vec::new(),
+            cameras: Vec::new(),
+            camera_silent: false,
+            window: None,
             drag: None,
             dirty: false,
             saving: Default::default(),
@@ -297,8 +326,11 @@ impl MainView {
             target: EditTarget::Sources,
             countdowns_shown,
             chat,
+            activity,
             twitch,
             youtube,
+            kick,
+            tips,
             updater,
             chat_highlight: None,
             editing: Canvas::Main,
@@ -316,7 +348,96 @@ impl MainView {
         };
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
+        if this.config.ui.simple {
+            this.refresh_devices(cx);
+        }
         this
+    }
+
+    /// Vuelve a listar pantallas y cámaras para el modo simple. En segundo
+    /// plano: preguntar por las cámaras puede tardar.
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let found = cx.background_spawn(async {
+            crate::autoreleasepool(|| (devices::list_shareable().displays, devices::list_cameras()))
+        });
+        cx.spawn(async move |this, cx| {
+            let (screens, cameras) = found.await;
+            this.update(cx, |m, cx| {
+                (m.screens, m.cameras) = (screens, cameras);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Saca la ventana de las capturas de pantalla, o la devuelve.
+    pub fn set_hide_window(&mut self, on: bool, window: &Window, cx: &mut Context<Self>) {
+        self.config.ui.hide_window = on;
+        exclude_from_capture(window, on);
+        self.settings_changed(cx);
+    }
+
+    /// Saca un panel a su propia ventana, con la esquina en `origin`.
+    pub fn float_panel(&mut self, panel: DockPanel, origin: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.config.ui.is_floating(panel) {
+            self.config.ui.floating.push(FloatingPanel::new(panel, Bounds { origin, size: panel.window_size() }));
+            self.settings_changed(cx);
+        }
+    }
+
+    /// Cambia el orden de los paneles: `panel`, justo delante de `before` (o el último).
+    pub fn move_panel(&mut self, panel: DockPanel, before: Option<DockPanel>, cx: &mut Context<Self>) {
+        self.config.ui.move_panel(panel, before);
+        self.settings_changed(cx);
+    }
+
+    /// Devuelve un panel flotante a la ventana principal.
+    pub fn dock_panel(&mut self, panel: DockPanel, cx: &mut Context<Self>) {
+        self.config.ui.floating.retain(|f| f.panel != panel);
+        self.settings_changed(cx);
+    }
+
+    /// Se movió o cambió de tamaño la ventana de un panel.
+    pub(super) fn panel_moved(&mut self, panel: DockPanel, bounds: Bounds<Pixels>) {
+        let moved = FloatingPanel::new(panel, bounds);
+        if let Some(saved) = self.config.ui.floating.iter_mut().find(|f| f.panel == panel)
+            && *saved != moved
+        {
+            *saved = moved;
+            self.dirty = true;
+        }
+    }
+
+    /// Pasa del modo simple al avanzado y al revés. Las escenas no cambian.
+    pub fn set_simple(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.ui.simple = on;
+        if on {
+            self.refresh_devices(cx);
+        }
+        self.settings_changed(cx);
+    }
+
+    /// Pone en la escena la pantalla o la cámara elegida en el modo simple, o
+    /// la quita (`None`). Si ya había una, sólo cambia el dispositivo: conserva
+    /// su posición y sus efectos.
+    pub fn set_slot(&mut self, slot: Slot, choice: Option<(String, SourceKind)>, cx: &mut Context<Self>) {
+        match choice {
+            None => {
+                self.selected = None;
+                self.config.active_scene_mut().sources.retain(|s| !slot.holds(&s.kind));
+            }
+            Some((name, kind)) => {
+                if let Some(source) = self.config.active_scene_mut().sources.iter_mut().find(|s| slot.holds(&s.kind)) {
+                    (source.name, source.kind, source.visible) = (name, kind, true);
+                } else {
+                    let source = self.config.new_source(name, kind);
+                    let scene = self.config.active_scene_mut();
+                    scene.sources.insert(slot.insert_at(scene), source);
+                }
+            }
+        }
+        self.scene_changed(cx);
     }
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
@@ -344,14 +465,20 @@ impl MainView {
         // destinos: sólo se rehacen las vistas que los muestran (`live_signal`).
         // La barra de estado (CPU, memoria, fps) sigue a `ticker`. El resto de
         // la ventana sólo al empezar o terminar el directo o si cambia otra cosa.
+        let camera_silent = matches!(
+            Slot::Camera.find(self.config.active_scene()).map(|s| &s.kind),
+            Some(SourceKind::Camera { device_id }) if devices::camera_silent(device_id)
+        );
         let live = stats.streaming || stats.recording || self.stats.streaming || self.stats.recording;
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
             || stats.frames_failed != self.stats.frames_failed
             || mics != self.mics
             || default_mic != self.default_mic
-            || running != self.running_countdowns;
+            || running != self.running_countdowns
+            || camera_silent != self.camera_silent;
         self.stats = stats;
+        self.camera_silent = camera_silent;
         self.mics = mics;
         self.default_mic = default_mic;
         self.running_countdowns = running;
@@ -589,7 +716,7 @@ impl MainView {
     }
 
     pub fn has_chat_accounts(&self) -> bool {
-        self.config.twitch.is_some() || self.config.youtube.is_some()
+        self.config.twitch.is_some() || self.config.youtube.is_some() || !self.config.kick_channel.is_empty()
     }
 
     pub fn toggle_chat_panel(&mut self, cx: &mut Context<Self>) {
@@ -699,6 +826,8 @@ impl MainView {
         let prev = std::mem::replace(&mut self.config.scenes, scenes);
         // Un paso anterior a activar el lienzo vertical no tiene sus posiciones.
         self.config.ensure_vertical_layouts();
+        // El aspecto de las alertas es un ajuste, no parte de la escena: no se deshace.
+        self.sync_alert_sources();
         let current = (self.config.active_scene, self.selected);
         (self.config.active_scene, self.selected) =
             history::focus_after(&prev, &self.config.scenes, current, step.active_scene);
@@ -806,6 +935,43 @@ impl MainView {
     pub fn toggle_eco_preview(&mut self, cx: &mut Context<Self>) {
         self.config.video.eco_preview = !self.config.video.eco_preview;
         self.video_changed(cx);
+    }
+
+    /// Cambia el aspecto de las alertas, en todas las escenas a la vez.
+    pub fn edit_alerts(&mut self, edit: impl FnOnce(&mut crate::config::TwitchAlertStyle), cx: &mut Context<Self>) {
+        edit(&mut self.config.alerts);
+        if self.sync_alert_sources() {
+            self.scene_changed(cx);
+        } else {
+            self.settings_changed(cx);
+        }
+    }
+
+    /// Pasa los ajustes a las fuentes «Alertas». `false`: no hay ninguna.
+    fn sync_alert_sources(&mut self) -> bool {
+        let mut found = false;
+        for source in self.config.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()).filter(|s| s.kind.is_alerts()) {
+            source.kind = SourceKind::TwitchAlerts(self.config.alerts.clone());
+            found = true;
+        }
+        found
+    }
+
+    /// Pone las alertas en todas las escenas que no las tengan, o las quita de todas.
+    pub fn show_alerts(&mut self, on: bool, cx: &mut Context<Self>) {
+        for i in 0..self.config.scenes.len() {
+            if !on {
+                self.config.scenes[i].sources.retain(|s| !s.kind.is_alerts());
+            } else if !self.config.scenes[i].sources.iter().any(|s| s.kind.is_alerts()) {
+                let kind = SourceKind::TwitchAlerts(self.config.alerts.clone());
+                let source = self.config.new_source(tr("Alertas", "Alerts"), kind);
+                self.config.scenes[i].sources.push(source);
+            }
+        }
+        if self.selected.is_some_and(|id| self.source(id).is_none()) {
+            self.selected = None;
+        }
+        self.scene_changed(cx);
     }
 
     pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -1520,7 +1686,30 @@ pub fn on<E: 'static>(
     f: impl Fn(&mut MainView, &E, &mut Window, &mut Context<MainView>) + 'static,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     let main = main.clone();
-    move |event, window, cx| main.update(cx, |m, cx| f(m, event, window, cx))
+    move |event, window, cx| in_main_window(&main, window, cx, |m, window, cx| f(m, event, window, cx))
+}
+
+/// Ejecuta `f` con la ventana principal, aunque el clic sea en un panel
+/// flotante: ahí no cabría un diálogo. Si abre uno, la trae al frente.
+fn in_main_window(
+    main: &Entity<MainView>,
+    window: &mut Window,
+    cx: &mut App,
+    f: impl FnOnce(&mut MainView, &mut Window, &mut Context<MainView>),
+) {
+    match main.read(cx).window.filter(|home| *home != window.window_handle()) {
+        None => main.update(cx, |m, cx| f(m, window, cx)),
+        Some(home) => {
+            home.update(cx, |_, window, cx| {
+                let before = window.has_active_dialog(cx);
+                main.update(cx, |m, cx| f(m, window, cx));
+                if !before && window.has_active_dialog(cx) {
+                    window.activate_window();
+                }
+            })
+            .ok();
+        }
+    }
 }
 
 // =====================================================================
@@ -1544,6 +1733,18 @@ pub struct Shell {
     /// Vúmetros (~60 Hz): su nivel lo pinta `Shell` encima del panel inferior.
     meters: Entity<Meters>,
     meter_slots: MeterSlots,
+    /// Ventanas de los paneles flotantes (ver `sync_floats`).
+    floats: Vec<(DockPanel, AnyWindowHandle)>,
+    /// Panel que se está arrastrando por su título.
+    panel_drag: Option<DockPanel>,
+    /// Los vúmetros están en una ventana flotante.
+    meters_away: bool,
+    /// Una ventana flotante se arrastra sobre la zona de los paneles.
+    redock: bool,
+    /// Dónde quedaría el panel que se arrastra si se soltara ahora: su puesto
+    /// entre los que se ven y la x de la línea que lo marca.
+    insert: Option<(usize, Pixels)>,
+    native: Option<isize>,
     chat_panel: Entity<LivePanel>,
     /// Panel de chat a la derecha del preview (alguna cuenta conectada y panel no oculto).
     show_chat: bool,
@@ -1556,8 +1757,40 @@ fn chat_panel_visible(main: &Entity<MainView>, cx: &App) -> bool {
     m.config.ui.twitch_panel && m.has_chat_accounts()
 }
 
+/// Sólo la ventana principal: las páginas del navegador también son ventanas
+/// del proceso y tienen que poder capturarse.
+pub(super) fn exclude_from_capture(window: &Window, on: bool) {
+    #[cfg(windows)]
+    if let Some(hwnd) = native_window(window) {
+        ::platform::process::exclude_from_capture(hwnd, on);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, on);
+}
+
+/// La ventana de Windows (`HWND`). En los tests no la hay.
+#[cfg(windows)]
+fn native_window(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if cfg!(test) {
+        return None;
+    }
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn native_window(_window: &Window) -> Option<isize> {
+    None
+}
+
 impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if config.ui.hide_window {
+            exclude_from_capture(window, true);
+        }
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
@@ -1581,14 +1814,25 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        let (kick, channel) = main.read_with(cx, |m, _| (m.kick.clone(), m.config.kick_channel.clone()));
+        kick.update(cx, |k, cx| k.follow(&channel, false, cx));
+        let (tips, token) = main.read_with(cx, |m, _| (m.tips.clone(), m.config.streamelements_token.clone()));
+        tips.update(cx, |t, cx| t.follow(&token, false, cx));
         let updater = main.read(cx).updater.clone();
         updater.update(cx, |u, cx| u.start(handle, cx));
         // Desde el menú, también con el foco en un diálogo.
         App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
-        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
+        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, kick, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
+        main.update(cx, |m, _| m.window = Some(handle));
+        // Los paneles que quedaron fuera la última vez, cuando ya exista esta ventana.
+        let shell = cx.weak_entity();
+        cx.defer(move |cx| {
+            shell.update(cx, |s, cx| s.sync_floats(cx)).ok();
+        });
         let _subs = vec![
             cx.observe(&main, |this: &mut Self, main, cx| {
+                this.sync_floats(cx);
                 let show = chat_panel_visible(&main, cx);
                 if show != this.show_chat {
                     this.show_chat = show;
@@ -1654,8 +1898,199 @@ impl Shell {
         Self {
             close_state: CloseState::Open, main, top, preview, dock, status, meters, meter_slots,
             chat_panel, show_chat, focus, _subs,
+            floats: Vec::new(), panel_drag: None, meters_away: false, redock: false, insert: None, native: native_window(window),
         }
     }
+
+    /// Abre y cierra las ventanas de los paneles flotantes para que coincidan
+    /// con la configuración y el modo.
+    fn sync_floats(&mut self, cx: &mut Context<Self>) {
+        let ui = &self.main.read(cx).config.ui;
+        let simple = ui.simple;
+        let wanted: Vec<FloatingPanel> = if self.close_state == CloseState::Stopping {
+            Vec::new()
+        } else {
+            ui.floating.iter().filter(|f| f.panel.in_mode(simple)).copied().collect()
+        };
+        let away = wanted.iter().any(|f| f.panel.has_meters());
+        if away != self.meters_away {
+            // Las posiciones anotadas son de la otra ventana.
+            self.meters_away = away;
+            self.meter_slots.borrow_mut().fill(None);
+        }
+        self.floats.retain(|(panel, handle)| {
+            let keep = wanted.iter().any(|f| f.panel == *panel);
+            if !keep {
+                handle.update(cx, |_, window, _| window.remove_window()).ok();
+            }
+            keep
+        });
+        for floating in wanted {
+            let panel = floating.panel;
+            if self.floats.iter().any(|(open, _)| *open == panel) {
+                continue;
+            }
+            let column = self.dock.read(cx).column_of(panel);
+            let (main, meters, slots) = (self.main.clone(), self.meters.clone(), self.meter_slots.clone());
+            let owner = self.native;
+            let shell = cx.weak_entity();
+            let options = floating::window_options(&floating, cx);
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
+                // Por encima de la principal, y se oculta con ella al minimizarla.
+                #[cfg(windows)]
+                if let (Some(owner), Some(hwnd)) = (owner, native_window(window)) {
+                    ::platform::process::set_window_owner(hwnd, owner);
+                }
+                #[cfg(not(windows))]
+                let _ = owner;
+                cx.new(|cx| floating::FloatingWindow::new(panel, main, column, meters, slots, shell, window, cx))
+            });
+            match opened {
+                Ok((handle, _)) => self.floats.push((panel, handle)),
+                Err(e) => {
+                    // Mejor en su sitio que perdido.
+                    log::warn!("No se pudo abrir la ventana del panel {panel:?}: {e:#}");
+                    self.main.update(cx, |m, cx| m.dock_panel(panel, cx));
+                }
+            }
+        }
+    }
+
+    /// Altura del panel inferior, 0 si todos sus paneles están fuera.
+    fn dock_height(&self, window: &Window, cx: &App) -> f32 {
+        let ui = &self.main.read(cx).config.ui;
+        if docked_panels(ui).is_empty() {
+            return 0.;
+        }
+        let wanted = if ui.simple && ui.dock_height <= 0. { SIMPLE_DOCK_HEIGHT } else { ui.dock_height };
+        clamp_dock_height(wanted, window.viewport_size().height.into())
+    }
+
+    /// Dónde se sueltan los paneles para que vuelvan: el panel inferior, o el
+    /// sitio que tendría si están todos fuera.
+    fn dock_zone(&self, window: &Window, cx: &App) -> Bounds<Pixels> {
+        let viewport = window.viewport_size();
+        let height = match self.dock_height(window, cx) {
+            0. => clamp_dock_height(0., viewport.height.into()),
+            height => height,
+        };
+        let height = px(height + STATUS_HEIGHT);
+        Bounds { origin: point(px(0.), viewport.height - height), size: size(viewport.width, height) }
+    }
+
+    /// Dónde está el puntero en la ventana principal, aunque esté fuera de ella.
+    #[cfg(windows)]
+    pub(super) fn pointer(&self, cx: &mut App) -> Option<Point<Pixels>> {
+        let (x, y) = ::platform::process::pointer_in_window(self.native?)?;
+        let home = self.main.read(cx).window?;
+        let scale = home.update(cx, |_, window, _| window.scale_factor()).ok()?;
+        Some(point(px(x as f32 / scale), px(y as f32 / scale)))
+    }
+
+    fn over_dock(&self, position: Option<Point<Pixels>>, cx: &mut App) -> bool {
+        let (Some(position), Some(home)) = (position, self.main.read(cx).window) else { return false };
+        home.update(cx, |_, window, cx| self.dock_zone(window, cx).contains(&position)).unwrap_or(false)
+    }
+
+    /// Se arrastra una ventana flotante: con el puntero en la zona de los
+    /// paneles, se resalta.
+    pub(super) fn drag_float(&mut self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let over = self.over_dock(position, cx);
+        let insert = position.filter(|_| over).and_then(|at| self.insert_at(at, cx));
+        if (over, insert) != (self.redock, self.insert) {
+            self.redock = over;
+            self.insert = insert;
+            cx.notify();
+        }
+    }
+
+    /// El puesto entre los paneles que se ven que corresponde a `position`: cada
+    /// uno se parte por la mitad. `None` si no hay ninguno.
+    fn insert_at(&self, position: Point<Pixels>, cx: &App) -> Option<(usize, Pixels)> {
+        let dock = self.dock.read(cx);
+        let slots = dock.slots.borrow();
+        let bounds: Vec<_> = dock.docked.iter().map(|panel| slots[*panel as usize]).collect::<Option<_>>()?;
+        let ix = bounds.iter().filter(|b| b.center().x < position.x).count();
+        let x = match (ix.checked_sub(1).map(|i| bounds[i].right()), bounds.get(ix).map(|b| b.left())) {
+            (Some(left), Some(right)) => (left + right) / 2.,
+            (Some(edge), None) | (None, Some(edge)) => edge,
+            (None, None) => return None,
+        };
+        Some((ix, x))
+    }
+
+    /// Como `insert_at` para un panel que ya está entre ellos: `None` si se
+    /// quedaría donde está.
+    fn reorder_at(&self, panel: DockPanel, position: Point<Pixels>, cx: &App) -> Option<(usize, Pixels)> {
+        let from = self.dock.read(cx).docked.iter().position(|p| *p == panel)?;
+        self.insert_at(position, cx).filter(|(ix, _)| *ix != from && *ix != from + 1)
+    }
+
+    /// Se suelta: en la zona de los paneles, el suyo vuelve a ese puesto.
+    pub(super) fn drop_float(&mut self, panel: DockPanel, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        self.redock = false;
+        self.insert = None;
+        cx.notify();
+        if self.over_dock(position, cx) {
+            let insert = position.and_then(|at| self.insert_at(at, cx));
+            let before = insert.map(|(ix, _)| self.dock.read(cx).docked.get(ix).copied());
+            self.main.update(cx, |m, cx| {
+                if let Some(before) = before {
+                    m.config.ui.move_panel(panel, before);
+                }
+                m.dock_panel(panel, cx);
+            });
+        }
+    }
+
+    /// Se suelta el título de un panel: en la zona de los paneles cambia de
+    /// puesto; fuera, pasa a su propia ventana en ese punto.
+    fn drop_panel(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel_drag.take() else { return };
+        if self.insert.take().is_some() {
+            cx.notify();
+        }
+        // Sin arrastre en curso (se canceló), no se suelta nada.
+        if !cx.has_active_drag() {
+            return;
+        }
+        if self.dock_zone(window, cx).contains(&position) {
+            if let Some((ix, _)) = self.reorder_at(panel, position, cx) {
+                let before = self.dock.read(cx).docked.get(ix).copied();
+                self.main.update(cx, |m, cx| m.move_panel(panel, before, cx));
+            }
+            return;
+        }
+        let origin = window.bounds().origin + position - floating::grab();
+        self.main.update(cx, |m, cx| m.float_panel(panel, origin, cx));
+    }
+}
+
+/// Paneles que siguen en la ventana principal, en orden.
+fn docked_panels(ui: &crate::config::UiSettings) -> Vec<DockPanel> {
+    ui.ordered_panels()
+        .into_iter()
+        .filter(|panel| panel.in_mode(ui.simple) && !ui.is_floating(*panel))
+        .collect()
+}
+
+/// El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
+pub(super) fn meter_levels(
+    main: &Entity<MainView>,
+    meters: &Entity<Meters>,
+    slots: &MeterSlots,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let slots = slots.clone();
+    let db = meters.read(cx).db;
+    let audio = &main.read(cx).config.audio;
+    let active = [audio.mic_enabled && !audio.mic_muted, audio.system_enabled && !audio.system_muted, true];
+    let gray = cx.theme().border;
+    canvas(|_, _, _| {}, move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray))
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 impl Shell {
@@ -1682,7 +2117,7 @@ impl Shell {
         self.close_state = CloseState::Confirming;
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr("¿Quieres salir de Midulive?", "Quit Midulive?"),
+            tr("¿Quieres salir de NEXARA LIVE?", "Quit NEXARA LIVE?"),
             Some(detail),
             &[
                 PromptButton::cancel(tr("Cancelar", "Cancel")),
@@ -1723,6 +2158,7 @@ impl Shell {
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let engine = self.shutdown(cx);
         window.close_all_dialogs(cx);
+        self.sync_floats(cx);
         cx.notify();
         let stopped = cx.background_spawn(async move { engine.wait_for_outputs() });
         window
@@ -1775,7 +2211,7 @@ impl Shell {
     /// Veces que se ha construido cada columna del panel inferior (escenas,
     /// fuentes, mezclador, destinos y controles).
     #[cfg(test)]
-    pub fn dock_panel_renders(&self, cx: &App) -> [usize; 5] {
+    pub fn dock_panel_renders(&self, cx: &App) -> [usize; 6] {
         self.dock.read(cx).panels.each_ref().map(|panel| panel.read(cx).renders)
     }
 
@@ -1808,12 +2244,12 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
-                .child(tr("Cerrando Midulive…", "Closing Midulive…")).into_any_element();
+                .child(tr("Cerrando NEXARA LIVE…", "Closing NEXARA LIVE…")).into_any_element();
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
-        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
-        v_flex()
+        let dock_height = self.dock_height(window, cx);
+        window_actions(v_flex(), main)
             .size_full()
             .bg(cx.theme().background)
             .key_context("Midulive")
@@ -1831,6 +2267,26 @@ impl Render for Shell {
                 });
                 cx.notify();
             }))
+            // Arrastre de un panel por su título: entre los demás cambia de
+            // puesto; fuera de su zona, se va a otra ventana.
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<floating::PanelDrag>, window, cx| {
+                let (panel, position) = (ev.drag(cx).0, ev.event.position);
+                this.panel_drag = Some(panel);
+                let insert = this
+                    .dock_zone(window, cx)
+                    .contains(&position)
+                    .then(|| this.reorder_at(panel, position, cx))
+                    .flatten();
+                if insert != this.insert {
+                    this.insert = insert;
+                    cx.notify();
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| this.drop_panel(ev.position, window, cx)))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| this.drop_panel(ev.position, window, cx)),
+            )
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
                 let only_cmd = if cfg!(target_os = "macos") {
@@ -1840,31 +2296,6 @@ impl Render for Shell {
                 };
                 this.dock.update(cx, |dock, cx| dock.set_scene_hints(only_cmd, cx));
             }))
-            .on_action(on(main, |m, _: &OpenSettings, window, cx| settings::open(m, window, cx)))
-            .on_action(on(main, |_, _: &ShowAbout, window, cx| super::about::open(window, cx)))
-            .on_action(on(main, |m, _: &ToggleStream, window, cx| m.toggle_stream(window, cx)))
-            .on_action(on(main, |m, _: &ToggleRecord, window, cx| m.toggle_record(window, cx)))
-            .on_action(on(main, |m, _: &DeleteSelected, _, cx| m.delete_selected(cx)))
-            .on_action(on(main, |m, _: &Undo, _, cx| m.undo(cx)))
-            .on_action(on(main, |m, _: &Redo, _, cx| m.redo(cx)))
-            .on_action(on(main, |m, _: &CopyItem, window, cx| m.copy_selection(window, cx)))
-            .on_action(on(main, |m, _: &PasteItem, _, cx| m.paste(cx)))
-            .on_action(on(main, |m, _: &ToggleChatPanel, _, cx| m.toggle_chat_panel(cx)))
-            .on_action(on(main, |m, _: &ChatZoomIn, _, cx| m.zoom_chat(1, cx)))
-            .on_action(on(main, |m, _: &ChatZoomOut, _, cx| m.zoom_chat(-1, cx)))
-            .on_action(on(main, |m, _: &NudgeLeft, _, cx| m.nudge(-1., 0., cx)))
-            .on_action(on(main, |m, _: &NudgeRight, _, cx| m.nudge(1., 0., cx)))
-            .on_action(on(main, |m, _: &NudgeUp, _, cx| m.nudge(0., -1., cx)))
-            .on_action(on(main, |m, _: &NudgeDown, _, cx| m.nudge(0., 1., cx)))
-            .on_action(on(main, |m, _: &Scene1, _, cx| m.select_scene_index(0, cx)))
-            .on_action(on(main, |m, _: &Scene2, _, cx| m.select_scene_index(1, cx)))
-            .on_action(on(main, |m, _: &Scene3, _, cx| m.select_scene_index(2, cx)))
-            .on_action(on(main, |m, _: &Scene4, _, cx| m.select_scene_index(3, cx)))
-            .on_action(on(main, |m, _: &Scene5, _, cx| m.select_scene_index(4, cx)))
-            .on_action(on(main, |m, _: &Scene6, _, cx| m.select_scene_index(5, cx)))
-            .on_action(on(main, |m, _: &Scene7, _, cx| m.select_scene_index(6, cx)))
-            .on_action(on(main, |m, _: &Scene8, _, cx| m.select_scene_index(7, cx)))
-            .on_action(on(main, |m, _: &Scene9, _, cx| m.select_scene_index(8, cx)))
             .child(AnyView::from(self.top.clone()).cached(top_style))
             .child(
                 div()
@@ -1890,32 +2321,15 @@ impl Render for Shell {
                     .flex_none()
                     .w_full()
                     .h(px(dock_height + STATUS_HEIGHT))
-                    .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().w_full().h(px(dock_height))))
+                    .when(dock_height > 0., |el| {
+                        el.child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().w_full().h(px(dock_height))))
+                    })
                     .child(
                         AnyView::from(self.status.clone())
                             .cached(StyleRefinement::default().w_full().flex_none().h(px(STATUS_HEIGHT))),
                     )
-                    // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
-                    .child({
-                        let slots = self.meter_slots.clone();
-                        let db = self.meters.read(cx).db;
-                        let audio = &main.read(cx).config.audio;
-                        let active = [
-                            audio.mic_enabled && !audio.mic_muted,
-                            audio.system_enabled && !audio.system_muted,
-                            true,
-                        ];
-                        let gray = cx.theme().border;
-                        canvas(
-                            |_, _, _| {},
-                            move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray),
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                    })
-                    .child(
+                    .when(!self.meters_away, |el| el.child(meter_levels(main, &self.meters, &self.meter_slots, cx)))
+                    .children((dock_height > 0.).then(||
                         resize_handle::<DockResize, DockResize>("dock-height", Axis::Vertical)
                             .with_appearance(divider_handle())
                             .on_drag(DockResize, |drag, _, _, cx| {
@@ -1926,11 +2340,76 @@ impl Render for Shell {
                             .on_double_click(on(main, |m, _: &ClickEvent, _, cx| {
                                 m.config.ui.dock_height = 0.;
                                 m.settings_changed(cx);
-                            })),
-                    ),
+                            }))
+                    )),
             )
+            .when(self.redock, |el| {
+                let zone = self.dock_zone(window, cx);
+                el.child(
+                    div()
+                        .debug_selector(|| "redock-zone".into())
+                        .absolute()
+                        .left_0()
+                        .top(zone.origin.y)
+                        .w_full()
+                        .h(zone.size.height)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(cx.theme().background.opacity(0.75))
+                        .border_2()
+                        .border_color(palette::accent())
+                        .text_sm()
+                        .font_semibold()
+                        .child(tr("Suelta aquí para devolver el panel", "Drop here to put the panel back")),
+                )
+            })
+            // Dónde quedaría el panel. Un arrastre cancelado (Esc) no avisa: se mira aquí.
+            .when_some(self.insert.filter(|_| self.redock || cx.has_active_drag()), |el, (_, x)| {
+                el.child(
+                    div()
+                        .debug_selector(|| "panel-insert".into())
+                        .absolute()
+                        .left(x - px(1.5))
+                        .top(self.dock_zone(window, cx).origin.y + px(8.))
+                        .w(px(3.))
+                        .h(px((dock_height - 16.).max(0.)))
+                        .rounded_full()
+                        .bg(palette::accent()),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// Atajos de teclado: los mismos en la ventana principal y en las flotantes.
+pub(super) fn window_actions(el: Div, main: &Entity<MainView>) -> Div {
+    el
+        .on_action(on(main, |m, _: &OpenSettings, window, cx| settings::open(m, window, cx)))
+        .on_action(on(main, |_, _: &ShowAbout, window, cx| super::about::open(window, cx)))
+        .on_action(on(main, |m, _: &ToggleStream, window, cx| m.toggle_stream(window, cx)))
+        .on_action(on(main, |m, _: &ToggleRecord, window, cx| m.toggle_record(window, cx)))
+        .on_action(on(main, |m, _: &DeleteSelected, _, cx| m.delete_selected(cx)))
+        .on_action(on(main, |m, _: &Undo, _, cx| m.undo(cx)))
+        .on_action(on(main, |m, _: &Redo, _, cx| m.redo(cx)))
+        .on_action(on(main, |m, _: &CopyItem, window, cx| m.copy_selection(window, cx)))
+        .on_action(on(main, |m, _: &PasteItem, _, cx| m.paste(cx)))
+        .on_action(on(main, |m, _: &ToggleChatPanel, _, cx| m.toggle_chat_panel(cx)))
+        .on_action(on(main, |m, _: &ChatZoomIn, _, cx| m.zoom_chat(1, cx)))
+        .on_action(on(main, |m, _: &ChatZoomOut, _, cx| m.zoom_chat(-1, cx)))
+        .on_action(on(main, |m, _: &NudgeLeft, _, cx| m.nudge(-1., 0., cx)))
+        .on_action(on(main, |m, _: &NudgeRight, _, cx| m.nudge(1., 0., cx)))
+        .on_action(on(main, |m, _: &NudgeUp, _, cx| m.nudge(0., -1., cx)))
+        .on_action(on(main, |m, _: &NudgeDown, _, cx| m.nudge(0., 1., cx)))
+        .on_action(on(main, |m, _: &Scene1, _, cx| m.select_scene_index(0, cx)))
+        .on_action(on(main, |m, _: &Scene2, _, cx| m.select_scene_index(1, cx)))
+        .on_action(on(main, |m, _: &Scene3, _, cx| m.select_scene_index(2, cx)))
+        .on_action(on(main, |m, _: &Scene4, _, cx| m.select_scene_index(3, cx)))
+        .on_action(on(main, |m, _: &Scene5, _, cx| m.select_scene_index(4, cx)))
+        .on_action(on(main, |m, _: &Scene6, _, cx| m.select_scene_index(5, cx)))
+        .on_action(on(main, |m, _: &Scene7, _, cx| m.select_scene_index(6, cx)))
+        .on_action(on(main, |m, _: &Scene8, _, cx| m.select_scene_index(7, cx)))
+        .on_action(on(main, |m, _: &Scene9, _, cx| m.select_scene_index(8, cx)))
 }
 
 /// Fuente que se arrastra en la lista para cambiar su orden.
@@ -2037,7 +2516,7 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("Midulive"))
+                    .child(div().font_bold().text_sm().child("NEXARA LIVE"))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -2146,6 +2625,15 @@ impl Render for TopBar {
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
+                    ))
+                    .child(own_clicks(
+                        div().debug_selector(|| "mode-toggle".into()).child(
+                            Button::new("mode-toggle")
+                                .ghost()
+                                .small()
+                                .label(if m.config.ui.simple { tr("Modo avanzado", "Advanced mode") } else { tr("Modo simple", "Simple mode") })
+                                .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.set_simple(!m.config.ui.simple, cx))),
+                        ),
                     ))
                     .child(own_clicks(
                         Button::new("open-settings")
@@ -2576,10 +3064,10 @@ impl Render for PreviewView {
                                 .text_color(muted)
                                 .child(AppIcon::Layers.icon().with_size(px(28.)))
                                 .child(div().text_sm().child(tr("Escena vacía", "Empty scene")))
-                                .child(div().text_xs().child(tr(
+                                .child(div().text_xs().child(if self.main.read(cx).config.ui.simple { tr("Elige abajo una pantalla o una cámara", "Choose a screen or a camera below") } else { tr(
                                     "Añade una fuente con «+» en el panel Fuentes",
                                     "Add a source with “+” in the Sources panel",
-                                ))),
+                                ) })),
                         )
                     })
                     .child(
@@ -2645,8 +3133,17 @@ impl Render for PreviewView {
 struct Dock {
     main: Entity<MainView>,
     columns: Entity<ResizableState>,
+    /// Las columnas que se ven: las que no están en su propia ventana.
+    docked: Vec<DockPanel>,
+    /// Dónde está cada columna en la ventana, según el último repintado.
+    slots: PanelSlots,
+    columns_subs: [Subscription; 2],
     /// Cada columna es una vista cacheada propia (ver `DockColumn`).
-    panels: [Entity<DockColumn>; 5],
+    panels: [Entity<DockColumn>; 6],
+    /// «Qué emitir», la columna propia del modo simple.
+    setup: Entity<DockColumn>,
+    /// Modo del último repintado: al cambiar se olvidan los huecos de los vúmetros.
+    simple: bool,
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -2665,22 +3162,15 @@ struct Dock {
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
     renders: usize,
-    _subs: [Subscription; 4],
+    _subs: [Subscription; 2],
 }
 
-/// Qué muestra cada columna del panel inferior.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DockPanel {
-    Scenes,
-    Sources,
-    Mixer,
-    Destinations,
-    Controls,
-}
+type PanelSlots = Rc<std::cell::RefCell<[Option<Bounds<Pixels>>; 7]>>;
 
-impl DockPanel {
-    const ALL: [DockPanel; 5] =
-        [DockPanel::Scenes, DockPanel::Sources, DockPanel::Mixer, DockPanel::Destinations, DockPanel::Controls];
+/// Anota en `slots` dónde queda la columna de `panel`.
+fn track_slot(slots: &PanelSlots, panel: DockPanel) -> impl IntoElement {
+    let slots = slots.clone();
+    canvas(move |bounds, _, _| slots.borrow_mut()[panel as usize] = Some(bounds), |_, _, _, _| {}).absolute().inset_0()
 }
 
 /// Una columna del panel inferior como vista cacheada propia. Cada una se
@@ -2688,7 +3178,7 @@ impl DockPanel {
 /// segundo rehace destinos y controles, no escenas, fuentes ni mezclador.
 /// (GPUI rehace todas las vistas que contienen a una que cambia, así que con
 /// el panel entero en una sola vista se reconstruían las cinco columnas.)
-struct DockColumn {
+pub(super) struct DockColumn {
     dock: WeakEntity<Dock>,
     main: Entity<MainView>,
     panel: DockPanel,
@@ -2708,6 +3198,10 @@ impl DockColumn {
         if panel == DockPanel::Mixer {
             let audio = main.read(cx).audio_signal.clone();
             _subs.push(cx.observe(&audio, |_, _, cx| cx.notify()));
+        }
+        if panel == DockPanel::Activity {
+            let activity = main.read(cx).activity.clone();
+            _subs.push(cx.observe(&activity, |_, _, cx| cx.notify()));
         }
         Self {
             dock,
@@ -2736,6 +3230,8 @@ impl Render for DockColumn {
             DockPanel::Sources => d.sources_panel(m, cx),
             DockPanel::Mixer => d.mixer_panel(m, cx),
             DockPanel::Destinations => d.destinations_panel(m, cx),
+            DockPanel::Activity => d.activity_panel(m, cx),
+            DockPanel::Setup => d.setup_panel(m, cx),
             DockPanel::Controls => {
                 // Relleno del botón de emisión: mientras se anima, un frame tras otro.
                 let hold = d.hold.progress(cx.background_executor().now());
@@ -2791,7 +3287,7 @@ impl Hold {
 /// modos). Así los vúmetros (~60 Hz) no reconstruyen el panel: GPUI repinta
 /// una vista cacheada si cambia cualquiera de sus descendientes, y entonces
 /// rehace también todas las que contiene.
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
+pub(super) type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -2836,11 +3332,12 @@ struct Column {
     fixed: bool,
 }
 
-/// Escenas, fuentes, mezclador, destinos y controles.
-const COLUMNS: [Column; 5] = [
+/// En el orden de `DockPanel::ALL`.
+const COLUMNS: [Column; 6] = [
     Column { default: Some(190.), min: 140., max: 420., fixed: true },
     Column { default: None, min: 180., max: f32::MAX, fixed: false },
     Column { default: None, min: 220., max: f32::MAX, fixed: false },
+    Column { default: None, min: 180., max: f32::MAX, fixed: false },
     Column { default: None, min: 180., max: f32::MAX, fixed: false },
     Column { default: Some(236.), min: 200., max: 360., fixed: true },
 ];
@@ -2852,9 +3349,20 @@ impl Dock {
         let columns = cx.new(|_| ResizableState::default());
         let dock = cx.weak_entity();
         let panels = DockPanel::ALL.map(|panel| cx.new(|cx| DockColumn::new(dock.clone(), main.clone(), panel, cx)));
+        let setup = cx.new(|cx| DockColumn::new(dock.clone(), main.clone(), DockPanel::Setup, cx));
+        let simple = main.read(cx).config.ui.simple;
         let _subs = [
-            // Los anchos guardados de las columnas.
-            cx.observe(&main, |_, _, cx| cx.notify()),
+            // Los anchos guardados de las columnas, y cuáles se ven.
+            cx.observe(&main, |this: &mut Self, main, cx| {
+                let docked = docked_panels(&main.read(cx).config.ui);
+                if docked != this.docked {
+                    // Los anchos van por posición: con otras columnas se empieza de nuevo.
+                    this.docked = docked;
+                    this.columns = cx.new(|_| ResizableState::default());
+                    this.columns_subs = Self::watch_columns(&this.columns, cx);
+                }
+                cx.notify();
+            }),
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
@@ -2864,22 +3372,18 @@ impl Dock {
                     this.notify_panel(DockPanel::Mixer, cx);
                 }
             }),
-            cx.observe(&columns, |_, _, cx| cx.notify()),
-            // Recuerda los anchos al soltar un divisor.
-            cx.subscribe(&columns, |this: &mut Self, columns, _: &ResizablePanelEvent, cx| {
-                let sizes: Vec<f32> = columns.read(cx).sizes().iter().map(|w| f32::from(*w).round()).collect();
-                this.main.update(cx, |m, cx| {
-                    if sizes.len() == COLUMNS.len() && m.config.ui.dock_columns != sizes {
-                        m.config.ui.dock_columns = sizes;
-                        m.settings_changed(cx);
-                    }
-                });
-            }),
         ];
+        let docked = docked_panels(&main.read(cx).config.ui);
+        let columns_subs = Self::watch_columns(&columns, cx);
         Self {
             main,
             columns,
+            docked,
+            slots: PanelSlots::default(),
+            columns_subs,
             panels,
+            setup,
+            simple,
             meters,
             meter_slots,
             live: (false, false, false),
@@ -2890,6 +3394,44 @@ impl Dock {
             #[cfg(test)]
             renders: 0,
             _subs,
+        }
+    }
+
+    fn watch_columns(columns: &Entity<ResizableState>, cx: &mut Context<Self>) -> [Subscription; 2] {
+        [
+            cx.observe(columns, |_, _, cx| cx.notify()),
+            // Recuerda los anchos al soltar un divisor.
+            cx.subscribe(columns, |this: &mut Self, columns, _: &ResizablePanelEvent, cx| {
+                let sizes: Vec<f32> = columns.read(cx).sizes().iter().map(|w| f32::from(*w).round()).collect();
+                if sizes.len() != this.docked.len() || this.docked.contains(&DockPanel::Setup) {
+                    return;
+                }
+                let docked = this.docked.clone();
+                this.main.update(cx, |m, cx| {
+                    let mut widths = m.config.ui.dock_columns.clone();
+                    if widths.len() != COLUMNS.len() {
+                        // Sin anchos guardados hacen falta los de todas.
+                        if docked.len() != COLUMNS.len() {
+                            return;
+                        }
+                        widths = sizes.clone();
+                    }
+                    for (panel, width) in docked.iter().zip(&sizes) {
+                        widths[*panel as usize] = *width;
+                    }
+                    if m.config.ui.dock_columns != widths {
+                        m.config.ui.dock_columns = widths;
+                        m.settings_changed(cx);
+                    }
+                });
+            }),
+        ]
+    }
+
+    fn column_of(&self, panel: DockPanel) -> Entity<DockColumn> {
+        match panel {
+            DockPanel::Setup => self.setup.clone(),
+            _ => self.panels[panel as usize].clone(),
         }
     }
 
@@ -2909,7 +3451,8 @@ impl Dock {
                     return;
                 }
                 dock.hold = Hold::Idle;
-                dock.main.update(cx, |m, cx| m.toggle_stream(window, cx));
+                let main = dock.main.clone();
+                in_main_window(&main, window, cx, |m, window, cx| m.toggle_stream(window, cx));
                 dock.notify_panel(DockPanel::Controls, cx);
             })
             .ok();
@@ -2944,20 +3487,24 @@ impl Dock {
         }
     }
 
-    /// Anchos con los que arrancan las columnas: los guardados, reajustados a
-    /// la ventana actual (las fijas se respetan; las demás, en proporción).
-    fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 5] {
+    /// Anchos con los que arrancan las columnas que se ven: los guardados,
+    /// reajustados a la ventana actual (las fijas se respetan; las demás, en
+    /// proporción).
+    fn initial_widths(saved: &[f32], available: f32, docked: &[DockPanel]) -> Vec<Option<f32>> {
+        let indices = || docked.iter().map(|panel| *panel as usize);
         if saved.len() != COLUMNS.len() || saved.iter().any(|w| !w.is_finite() || *w <= 0.) {
-            return COLUMNS.each_ref().map(|c| c.default);
+            return indices().map(|ix| COLUMNS[ix].default).collect();
         }
         let width = |ix: usize| saved[ix].clamp(COLUMNS[ix].min, COLUMNS[ix].max);
-        let fixed: f32 = (0..COLUMNS.len()).filter(|&ix| COLUMNS[ix].fixed).map(width).sum();
-        let flexible: f32 = (0..COLUMNS.len()).filter(|&ix| !COLUMNS[ix].fixed).map(width).sum();
-        let scale = ((available - fixed) / flexible).max(0.);
-        std::array::from_fn(|ix| {
-            let c = &COLUMNS[ix];
-            Some(if c.fixed { width(ix) } else { (width(ix) * scale).max(c.min) })
-        })
+        let fixed: f32 = indices().filter(|&ix| COLUMNS[ix].fixed).map(width).sum();
+        let flexible: f32 = indices().filter(|&ix| !COLUMNS[ix].fixed).map(width).sum();
+        let scale = if flexible > 0. { ((available - fixed) / flexible).max(0.) } else { 1. };
+        indices()
+            .map(|ix| {
+                let c = &COLUMNS[ix];
+                Some(if c.fixed { width(ix) } else { (width(ix) * scale).max(c.min) })
+            })
+            .collect()
     }
 }
 
@@ -2989,26 +3536,47 @@ fn divider_handle() -> ResizeHandleRenderer {
     })
 }
 
-fn column(ix: usize, width: Option<f32>, content: Div) -> ResizablePanel {
+/// `stretch`: no queda ninguna columna flexible, así que las fijas llenan el hueco.
+fn column(ix: usize, width: Option<f32>, stretch: bool, content: Div) -> ResizablePanel {
     let c = &COLUMNS[ix];
+    let max = if stretch { f32::MAX } else { c.max };
     resizable_panel()
         .px(px(COLUMN_GAP / 2.))
-        .size_range(px(c.min)..px(c.max))
+        .size_range(px(c.min)..px(max))
         .when_some(width, |panel, w| panel.size(px(w)))
-        .when(c.fixed, |panel| panel.fixed())
+        .when(c.fixed && !stretch, |panel| panel.fixed())
         .child(content.flex_1())
 }
 
-/// `title` y `title_en`: el título en español y en inglés. El selector de los
-/// tests usa siempre el español.
+/// Un panel con su cabecera. El título se arrastra para sacarlo a su propia
+/// ventana; ahí, el botón lo devuelve. El selector de los tests usa siempre el
+/// título en español.
 fn panel(
-    title: &'static str,
-    title_en: &'static str,
+    kind: DockPanel,
+    main: &Entity<MainView>,
     actions: impl IntoElement,
     body: impl IntoElement,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let (title, title_en) = kind.title();
+    let floating = main.read(cx).config.ui.is_floating(kind);
+    let (icon, tip) = if floating {
+        (lucide("panel-bottom"), tr("Volver a la ventana principal", "Back to the main window"))
+    } else {
+        (Icon::default().path("midulive/picture-in-picture-2.svg"), tr("Abrir en su propia ventana", "Open in its own window"))
+    };
+    let toggle = Button::new(("float-panel", kind as usize)).ghost().xsmall().icon(icon).tooltip(tip).on_click(on(
+        main,
+        move |m, _: &ClickEvent, window, cx| {
+            if m.config.ui.is_floating(kind) {
+                return m.dock_panel(kind, cx);
+            }
+            // En escalera, para que varias seguidas no se tapen.
+            let step = px(40. + 36. * (m.config.ui.floating.len() + 1) as f32);
+            m.float_panel(kind, window.bounds().origin + point(step, step), cx);
+        },
+    ));
     v_flex()
         // El selector sólo existe para comprobar en los tests que ocupa toda su columna.
         .debug_selector(move || format!("panel-{title}"))
@@ -3022,14 +3590,31 @@ fn panel(
                 .pl_3()
                 .pr_1()
                 .justify_between()
+                // En su ventana, el título ya está en la barra.
+                .child(div().flex_1().min_w_0().when(!floating, |el| {
+                    el.child(
+                        div()
+                            .id(("panel-title", kind as usize))
+                            .debug_selector(move || format!("panel-title-{title}"))
+                            .w_full()
+                            .truncate()
+                            .cursor_grab()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child(tr(title, title_en).to_uppercase())
+                            .on_drag(floating::PanelDrag(kind), |drag, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.new(|_| *drag)
+                            }),
+                    )
+                }))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child(tr(title, title_en).to_uppercase()),
-                )
-                .child(actions),
+                    h_flex()
+                        .flex_none()
+                        .child(actions)
+                        .child(div().debug_selector(move || format!("panel-float-{title}")).child(toggle)),
+                ),
         )
         .child(div().flex_1().min_h_0().child(body))
 }
@@ -3051,7 +3636,9 @@ fn menu_item(
 ) -> PopupMenuItem {
     let main = main.clone();
     PopupMenuItem::new(label).on_click(move |_, window, cx| {
-        main.update(cx, |m, cx| f(m, window, cx)).ok();
+        if let Some(main) = main.upgrade() {
+            in_main_window(&main, window, cx, &f);
+        }
     })
 }
 
@@ -3109,8 +3696,8 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     } else if audio.mic_enabled && !mic_live {
         problems.push(
             tr(
-                "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
-                "The microphone has no signal: check that it's connected and that Midulive has permission.",
+                "El micrófono no recibe señal: revisa que esté conectado y que NEXARA LIVE tenga permiso.",
+                "The microphone has no signal: check that it's connected and that NEXARA LIVE has permission.",
             )
             .into(),
         );
@@ -3222,6 +3809,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Chat(_) => AppIcon::MessageSquare.icon(),
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
         SourceKind::Browser(_) => lucide("globe"),
+        SourceKind::TwitchAlerts(style) if style.everywhere => AppIcon::Sparkles.icon(),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
     }
 }
@@ -3282,7 +3870,7 @@ impl Dock {
                     .item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
             }
         });
-        panel("Escenas", "Scenes", actions, body, cx)
+        panel(DockPanel::Scenes, &self.main, actions, body, cx)
     }
 
     fn sources_panel(&self, m: &MainView, cx: &App) -> Div {
@@ -3295,7 +3883,9 @@ impl Dock {
                 let item = |label: &'static str, icon: Icon, kind: dialogs::NewSource| {
                     let weak = weak.clone();
                     PopupMenuItem::new(label).icon(icon.mr_1()).on_click(move |_, window, cx| {
-                        weak.update(cx, |m, cx| dialogs::add_source(m, kind, window, cx)).ok();
+                        if let Some(main) = weak.upgrade() {
+                            in_main_window(&main, window, cx, |m, window, cx| dialogs::add_source(m, kind, window, cx));
+                        }
                     })
                 };
                 menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
@@ -3309,7 +3899,7 @@ impl Dock {
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
-                    .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
+                    .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
                     .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );
@@ -3440,7 +4030,7 @@ impl Dock {
             let weak = main.downgrade();
             move |menu, _, _| menu.item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
         });
-        panel("Fuentes", "Sources", actions, body, cx)
+        panel(DockPanel::Sources, &self.main, actions, body, cx)
     }
 
     /// Tramos de la escala de color de `meters::segments` hasta `db`, con opacidad `alpha`.
@@ -3527,6 +4117,16 @@ impl Dock {
                 }
                 menu
             })
+    }
+
+    fn setup_panel(&self, m: &MainView, cx: &App) -> Div {
+        let main = &self.main;
+        let refresh = tool("simple-refresh", lucide("refresh-cw"), tr("Volver a buscar dispositivos", "Look for devices again"))
+            .on_click(on(main, |m, _: &ClickEvent, _, cx| m.refresh_devices(cx)));
+        let audio = &m.config.audio;
+        let meter = self.meter(0, audio.mic_enabled && !audio.mic_muted, cx).into_any_element();
+        let body = simple::setup_body(main, m, self.mic_device_menu(m).into_any_element(), meter, cx);
+        panel(DockPanel::Setup, &self.main, refresh, body, cx)
     }
 
     fn mixer_panel(&self, m: &MainView, cx: &App) -> Div {
@@ -3651,13 +4251,13 @@ impl Dock {
                     .truncate()
                     .child(if cfg!(windows) {
                         tr(
-                            "Todo lo que suena en el equipo (excepto Midulive)",
-                            "Everything playing on this PC (except Midulive)",
+                            "Todo lo que suena en el equipo (excepto NEXARA LIVE)",
+                            "Everything playing on this PC (except NEXARA LIVE)",
                         )
                     } else {
                         tr(
-                            "Todo lo que suena en el Mac (excepto Midulive)",
-                            "Everything playing on the Mac (except Midulive)",
+                            "Todo lo que suena en el Mac (excepto NEXARA LIVE)",
+                            "Everything playing on the Mac (except NEXARA LIVE)",
                         )
                     })
                     .into_any_element(),
@@ -3681,7 +4281,7 @@ impl Dock {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
                     .child(self.meter(4, true, cx)),
             );
-        panel("Mezclador de audio", "Audio mixer", div(), body, cx)
+        panel(DockPanel::Mixer, &self.main, div(), body, cx)
     }
 
     fn destination_row(&self, ix: usize, dest: &Destination, m: &MainView, cx: &App) -> Stateful<Div> {
@@ -3698,7 +4298,7 @@ impl Dock {
             && canvas == Canvas::Main
             && m.config.output.encoder.is_hevc()
             && !dest.platform.supports_hevc();
-        let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > dest.platform.max_bitrate_kbps();
+        let over_bitrate = !enhanced && m.config.feed_bitrate(m.config.dest_feed(dest)) > dest.platform.max_bitrate_kbps();
         let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| Some((s, s.state.clone()?))) {
             Some((s, DestState::Live)) => {
                 let dropped = if s.dropped_frames > 0 {
@@ -3751,7 +4351,7 @@ impl Dock {
                 trf!(
                     "Listo · el directo irá a {} kbps",
                     "Ready · will stream at {} kbps",
-                    m.config.stream_bitrate(canvas)
+                    m.config.stream_bitrate(m.config.dest_feed(dest))
                 ),
                 palette::warn(),
                 None,
@@ -3836,7 +4436,15 @@ impl Dock {
             );
         let rows: Vec<_> =
             m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
-        panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
+        panel(DockPanel::Destinations, &self.main, actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
+    }
+
+    fn activity_panel(&self, m: &MainView, cx: &App) -> Div {
+        let activity = m.activity.read(cx);
+        let actions = tool("activity-clear", IconName::Delete, tr("Vaciar la actividad", "Clear activity"))
+            .disabled(activity.is_empty())
+            .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| m.activity.update(cx, |a, cx| a.clear(cx))));
+        panel(DockPanel::Activity, &self.main, actions, activity::body(activity, m.has_chat_accounts() || m.tips.read(cx).is_set(), cx), cx)
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
@@ -3861,12 +4469,18 @@ impl Dock {
             .label(if recording { tr("Detener grabación", "Stop recording") } else { tr("Iniciar grabación", "Start recording") })
             .map(|b| if recording { b.danger() } else { b.outline() })
             .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_record(window, cx)));
-        let summary = format!(
-            "{} · {} kbps · AAC {} kbps",
+        let simple = m.config.ui.simple;
+        let summary = if simple { simple::cost_label(&simple::cost(&m.config)) } else { format!(
+            "{} · {} kbps{} · AAC {} kbps",
             if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" },
             m.config.output.video_bitrate_kbps,
+            if m.config.output.youtube_separate {
+                format!(" · YouTube {} kbps", m.config.output.youtube_bitrate_kbps)
+            } else {
+                String::new()
+            },
             m.config.output.audio_bitrate_kbps
-        );
+        ) };
         let transition = m.config.transition;
         let transition_label = match transition.kind {
             TransitionKind::Cut => transition.kind.label().to_string(),
@@ -3946,21 +4560,23 @@ impl Dock {
                 body.child(div().w_full().debug_selector(|| "resync-stream".into()).child(resync))
             })
             .child(record)
-            .child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu))
+            .when(!simple, |body| body.child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu)))
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))
             .child(
+                div().w_full().debug_selector(|| "open-controls-settings".into()).child(
                 Button::new("controls-settings")
                     .ghost()
                     .small()
                     .w_full()
                     .icon(IconName::Settings)
                     .label(tr("Ajustes", "Settings"))
-                    .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx)))
+                ),
             )
             // Si la columna es demasiado estrecha y el texto ocupa más líneas, se desplaza en vez de recortarse.
             .overflow_y_scrollbar();
-        panel("Controles", "Controls", div(), body, cx)
+        panel(DockPanel::Controls, &self.main, div(), body, cx)
     }
 
 }
@@ -4131,7 +4747,11 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
             )
         })
         .children(s.bitrates.iter().filter(|b| b.current < b.target).map(|b| {
-            let canvas = if m.config.vertical.enabled { format!(" ({})", b.canvas.label().to_lowercase()) } else { String::new() };
+            let canvas = match b.feed {
+                Feed::YouTube => " (YouTube)".to_string(),
+                feed if m.config.vertical.enabled => format!(" ({})", feed.canvas().label().to_lowercase()),
+                _ => String::new(),
+            };
             item(
                 Some(Icon::new(IconName::Network)),
                 trf!("Bitrate reducido{canvas}: {} / {} kbps", "Reduced bitrate{canvas}: {} / {} kbps", b.current, b.target),
@@ -4238,11 +4858,42 @@ impl Render for Dock {
             self.renders += 1;
         }
         let main = self.main.clone();
+        let simple = main.read(cx).config.ui.simple;
+        if simple != self.simple {
+            // El panel del otro modo ya no se pinta: su vúmetro quedaría suelto.
+            self.simple = simple;
+            self.meter_slots.borrow_mut().fill(None);
+        }
+        if simple {
+            let column = |view: &Entity<DockColumn>| {
+                div()
+                    .h_full()
+                    .min_w_0()
+                    .child(AnyView::from(view.clone()).cached(StyleRefinement::default().size_full()))
+            };
+            return v_flex().size_full().child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_start()
+                    .px(px(COLUMN_GAP / 2.))
+                    .py_2()
+                    .gap(px(COLUMN_GAP))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .children(self.docked.iter().map(|panel| {
+                        let column = column(&self.column_of(*panel)).relative().child(track_slot(&self.slots, *panel));
+                        if *panel == DockPanel::Controls { column.flex_none().w(px(280.)) } else { column.flex_1() }
+                    })),
+            );
+        }
         let m = main.read(cx);
         let cx: &App = cx;
         // Sólo cuentan hasta que la columna tiene tamaño propio (primer frame).
         let available = f32::from(window.viewport_size().width) - COLUMN_GAP;
-        let widths = Self::initial_widths(&m.config.ui.dock_columns, available);
+        let widths = Self::initial_widths(&m.config.ui.dock_columns, available, &self.docked);
+        let stretch = self.docked.iter().all(|panel| COLUMNS[*panel as usize].fixed);
         v_flex().size_full().child(
             div()
                 .flex_1()
@@ -4256,9 +4907,9 @@ impl Render for Dock {
                     h_resizable("dock-columns")
                         .with_state(&self.columns)
                         .with_handle_appearance(divider_handle())
-                        .children(self.panels.iter().enumerate().map(|(ix, panel)| {
-                            let view = AnyView::from(panel.clone()).cached(StyleRefinement::default().size_full());
-                            column(ix, widths[ix], v_flex().size_full().child(view))
+                        .children(self.docked.iter().zip(widths).map(|(panel, width)| {
+                            let view = AnyView::from(self.column_of(*panel)).cached(StyleRefinement::default().size_full());
+                            column(*panel as usize, width, stretch, v_flex().relative().size_full().child(view).child(track_slot(&self.slots, *panel)))
                         })),
                 ),
         )

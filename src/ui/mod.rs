@@ -9,16 +9,22 @@ macro_rules! primary {
 }
 
 mod about;
+mod activity;
+mod alerts;
 mod clipboard;
 mod dialogs;
+mod floating;
 mod gpu;
 mod history;
+mod kick;
 mod main_view;
 mod measured;
 mod meters;
 mod settings;
+mod simple;
 mod chat;
 mod live_panel;
+mod tips;
 mod twitch;
 mod update;
 mod youtube;
@@ -138,6 +144,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
     "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
+    "picture-in-picture-2",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
@@ -329,15 +336,15 @@ pub fn set_menus(cx: &mut App) {
     let check_updates = crate::update::updates_itself()
         .then(|| MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates));
     cx.set_menus([
-        Menu::new("Midulive").items(
-            [Some(MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout)), check_updates]
+        Menu::new("NEXARA LIVE").items(
+            [Some(MenuItem::action(tr("Acerca de NEXARA LIVE", "About NEXARA LIVE"), ShowAbout)), check_updates]
                 .into_iter()
                 .flatten()
                 .chain([
                     MenuItem::separator(),
                     MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+                    MenuItem::action(tr("Salir de NEXARA LIVE", "Quit NEXARA LIVE"), Quit),
                 ]),
         ),
         Menu::new(tr("Edición", "Edit")).items([
@@ -372,7 +379,7 @@ pub fn run() {
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1040.), px(640.))),
+                    window_min_size: Some(size(px(1120.), px(640.))),
                     titlebar: Some(TitlebarOptions {
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
@@ -442,6 +449,14 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un icono que no está incrustado no se ve y llena el registro de errores.
+    #[core::prelude::v1::test]
+    fn panel_icons_are_embedded() {
+        for path in ["midulive/picture-in-picture-2.svg", "icons/panel-bottom.svg", "icons/refresh-cw.svg"] {
+            assert!(matches!(AppAssets.load(path), Ok(Some(_))), "{path}");
+        }
+    }
 
     #[core::prelude::v1::test]
     fn shortcuts_read_with_the_platform_modifier() {

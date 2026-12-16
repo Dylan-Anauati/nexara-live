@@ -4,6 +4,7 @@
 use super::http::{self, Body, Response, form};
 use anyhow::{Result, anyhow, bail};
 use super::commands::Command;
+use crate::followers::Follower;
 use crate::i18n::tr;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ const HELIX: &str = "https://api.twitch.tv/helix";
 pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:read chat:edit \
     moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:chat_settings \
     moderator:manage:announcements moderator:manage:shoutouts channel:manage:raids \
-    channel:manage:moderators channel:manage:vips channel:edit:commercial";
+    channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers";
 
 /// Permisos de `SCOPES` que no concede el token.
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
@@ -317,6 +318,19 @@ impl Client {
         }
         let data: Data<Stream> = self.helix("GET", &format!("/streams?user_id={}", http::encode(user_id)), None)?.json()?;
         Ok(data.data.first().map(|s| s.viewer_count))
+    }
+
+    /// Los seguidores más recientes.
+    pub fn followers(&self, broadcaster_id: &str) -> Result<Vec<Follower>> {
+        #[derive(Deserialize)]
+        struct Item {
+            user_id: String,
+            user_name: String,
+            followed_at: String,
+        }
+        let path = format!("/channels/followers?broadcaster_id={}&first=100", http::encode(broadcaster_id));
+        let data: Data<Item> = self.helix("GET", &path, None)?.json()?;
+        Ok(data.data.into_iter().map(|f| Follower { id: f.user_id, name: f.user_name, at: f.followed_at }).collect())
     }
 
     pub fn channel(&self, broadcaster_id: &str) -> Result<ChannelInfo> {

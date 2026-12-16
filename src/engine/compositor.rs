@@ -823,7 +823,7 @@ impl Compositor {
             }
             let frame = match &source.kind {
                 SourceKind::TwitchAlerts(style) => {
-                    self.compose_twitch_alerts(source, style);
+                    self.compose_twitch_alerts(source, style, &mut layers);
                     continue;
                 }
                 SourceKind::ChatFeed(style) => {
@@ -2171,7 +2171,7 @@ fn countdown_font(style: &CountdownStyle) -> Retained<NSFont> {
         CountdownWeight::Black => NSFontWeightBlack(),
     };
     let design = match style.font {
-        CountdownFont::System => return NSFont::monospacedDigitSystemFontOfSize_weight(size, weight),
+        CountdownFont::System | CountdownFont::Technical => return NSFont::monospacedDigitSystemFontOfSize_weight(size, weight),
         CountdownFont::Mono => return NSFont::monospacedSystemFontOfSize_weight(size, weight),
         CountdownFont::Rounded => NSFontDescriptorSystemDesignRounded(),
         CountdownFont::Serif => NSFontDescriptorSystemDesignSerif(),
@@ -2321,7 +2321,7 @@ mod chat_tests {
         // Con `MIDULIVE_CHAT_IMAGE=/ruta.png`, esa imagen hace de avatar y de emoji.
         let image: Option<std::sync::Arc<[u8]>> =
             std::env::var("MIDULIVE_CHAT_IMAGE").ok().map(|path| std::fs::read(path).unwrap().into());
-        let text = "¿Alguien ha probado :a: ya el nuevo modo de Midulive para enseñar mensajes del chat en el directo? 🚀 :a::a:";
+        let text = "¿Alguien ha probado :a: ya el nuevo modo de NEXARA LIVE para enseñar mensajes del chat en el directo? 🚀 :a::a:";
         let chat = ChatHighlight {
             name: "midudev".into(),
             color: 0x9146FF,
@@ -2477,7 +2477,7 @@ mod core_image_parity {
             let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
             comp.set_canvas(16, 16);
             for (text, size, rgb) in [
-                ("Midulive en directo", 120.0, 0xFFFFFF),
+                ("NEXARA LIVE en directo", 120.0, 0xFFFFFF),
                 ("Hola", 13.0, 0xFF8800),
                 ("Línea uno\nlínea dos más larga", 48.0, 0x22CC88),
                 ("emoji 🚀 ñ", 40.0, 0xFFFFFF),

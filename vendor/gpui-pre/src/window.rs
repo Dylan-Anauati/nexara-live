@@ -1146,6 +1146,7 @@ impl FrameIndex for PaintIndex {
             self.cursor_styles_index,
             self.accessed_element_states_index,
             self.tab_handle_index,
+            self.window_controls_index,
         ]
     }
 
@@ -1168,6 +1169,7 @@ impl FrameIndex for PaintIndex {
                 new.accessed_element_states_index,
             ),
             tab_handle_index: at(self.tab_handle_index, old.tab_handle_index, new.tab_handle_index),
+            window_controls_index: at(self.window_controls_index, old.window_controls_index, new.window_controls_index),
             line_layout_index: self.line_layout_index.moved(&old.line_layout_index, &new.line_layout_index),
         }
     }
@@ -1183,6 +1185,7 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    window_controls_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -2360,12 +2363,7 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        window.window_control_at_mouse()
                     })
                     .with_context(|| {
                         format!(
@@ -4468,6 +4466,7 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            window_controls_index: self.next_frame.window_control_hitboxes.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -4509,6 +4508,13 @@ impl Window {
         self.next_frame.tab_stops.replay(
             &self.rendered_frame.tab_stops.insertion_history
                 [range.start.tab_handle_index..range.end.tab_handle_index],
+        );
+        // Midulive: sin esto, una barra de título cacheada deja de mover la ventana.
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes
+                [range.start.window_controls_index..range.end.window_controls_index]
+                .iter()
+                .cloned(),
         );
 
         self.text_system
@@ -5735,6 +5741,15 @@ impl Window {
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// Midulive: zona de control de la ventana (arrastrar, cerrar…) bajo el puntero.
+    pub fn window_control_at_mouse(&self) -> Option<WindowControlArea> {
+        self.rendered_frame
+            .window_control_hitboxes
+            .iter()
+            .find(|(_, hitbox)| self.mouse_hit_test.ids.contains(&hitbox.id))
+            .map(|(area, _)| *area)
     }
 
     /// Set a hitbox which will act as a control area of the platform window.

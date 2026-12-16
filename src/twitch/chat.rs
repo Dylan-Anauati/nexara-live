@@ -51,6 +51,8 @@ pub enum NoticeKind {
     Gift { bundled: bool },
     Raid,
     Streak,
+    /// Bits.
+    Cheer,
     Other,
 }
 
@@ -531,7 +533,11 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 text,
                 action,
                 badges: badges(msg.tag("badges")),
-                notice: None,
+                notice: msg
+                    .tag("bits")
+                    .and_then(|bits| bits.parse::<u32>().ok())
+                    .filter(|bits| *bits > 0)
+                    .map(|bits| (NoticeKind::Cheer, if bits == 1 { "1 bit".into() } else { format!("{bits} bits") })),
             }))
         }
         // Suscripciones, regalos, raids, anuncios…
@@ -622,6 +628,18 @@ mod tests {
         assert_eq!(m.badges, [("broadcaster".into(), "1".into()), ("premium".into(), "1".into())]);
         assert_eq!(m.id, "abc-1");
         assert!(!m.action);
+    }
+
+    #[test]
+    fn bits_come_as_a_notice() {
+        let message = |line: &str| match to_event(&parse(line).unwrap(), "midudev") {
+            Some(ChatEvent::Message(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let m = message("@bits=100;display-name=Ana;id=1 :ana!ana@ana.tmi.twitch.tv PRIVMSG #midudev :cheer100 hola");
+        assert_eq!(m.notice, Some((NoticeKind::Cheer, "100 bits".into())));
+        let m = message("@display-name=Ana;id=2 :ana!ana@ana.tmi.twitch.tv PRIVMSG #midudev :hola");
+        assert_eq!(m.notice, None);
     }
 
     #[test]

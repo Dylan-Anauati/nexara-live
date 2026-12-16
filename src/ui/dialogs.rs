@@ -40,7 +40,7 @@ pub enum NewSource {
     ChatFeed,
     Chat,
     Browser,
-    TwitchAlerts,
+    Alerts,
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -73,10 +73,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             let id = m.add_source("Chat".into(), SourceKind::ChatFeed(ChatFeed::default()), cx);
             edit_source(m, id, window, cx);
         }
-        NewSource::TwitchAlerts => {
-            let kind = SourceKind::TwitchAlerts(TwitchAlertStyle::default());
-            let id = m.add_source(tr("Alertas de Twitch", "Twitch alerts").into(), kind, cx);
-            edit_source(m, id, window, cx);
+        // Se personalizan en Ajustes, para todas las escenas.
+        NewSource::Alerts => {
+            m.add_source(tr("Alertas", "Alerts").into(), SourceKind::TwitchAlerts(m.config.alerts.clone()), cx);
+            super::settings::open_tab(m, super::settings::ALERTS_TAB, window, cx);
         }
         // Se ve al elegir un mensaje en el panel de chat.
         NewSource::Chat => {
@@ -143,8 +143,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 devices::request_screen_permission();
                 window.push_notification(
                     Notification::warning(tr(
-                        "Activa Midulive en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
-                        "Turn on Midulive in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
+                        "Activa NEXARA LIVE en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
+                        "Turn on NEXARA LIVE in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
                     ))
                     .title(tr("Falta el permiso de grabación de pantalla", "Screen recording permission missing"))
                     .autohide(false),
@@ -535,7 +535,7 @@ impl SourceEditor {
         let mut bg_opacity = match &source.kind {
             SourceKind::Countdown(c) => Some(c.style.bg_opacity),
             SourceKind::ChatFeed(feed) => Some(feed.bg_opacity),
-            SourceKind::TwitchAlerts(style) => Some(style.bg_opacity),
+            SourceKind::TwitchAlerts(style) if !style.everywhere => Some(style.bg_opacity),
             _ => None,
         }
         .map(|value| {
@@ -931,8 +931,15 @@ impl SourceEditor {
     }
 
     fn alert_rows(&self, style: &TwitchAlertStyle, cx: &Context<Self>) -> Vec<Div> {
-        let Some(f) = &self.alerts else { return Vec::new() };
         let app: &App = cx;
+        if style.everywhere {
+            let text = tr(
+                "Salen en todos los destinos y en la grabación. Sus textos, colores y sonidos se cambian en Ajustes → Alertas.",
+                "They go to every destination and the recording. Change their texts, colors and sounds in Settings → Alerts.",
+            );
+            return vec![row(tr("Aspecto", "Look"), div().text_xs().text_color(app.theme().muted_foreground).child(text), app)];
+        }
+        let Some(f) = &self.alerts else { return Vec::new() };
         let muted = app.theme().muted_foreground;
         let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
         let main = self.main.upgrade();

@@ -2,6 +2,7 @@
 //! la parte de la API de YouTube que usa Midulive. Todo es bloqueante.
 
 use super::pkce::{Pkce, random_state};
+use crate::followers::Follower;
 use crate::i18n::tr;
 use crate::twitch::http::{self, Body, Response, encode, form};
 use anyhow::{Context, Result, anyhow, bail};
@@ -197,7 +198,7 @@ impl Authorization {
     }
 }
 
-const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Midulive</title>\
+const PAGE: &str = "<!doctype html><meta charset=utf-8><title>NEXARA LIVE</title>\
 <body style=\"font:16px -apple-system,sans-serif;background:#0e0f13;color:#e6e8ee;display:grid;place-items:center;height:90vh\">\
 <div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>";
 
@@ -232,7 +233,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     };
     let mut parts = request_line.split_whitespace();
     if parts.next() != Some("GET") {
-        respond(&mut stream, "405 Method Not Allowed", "Midulive", "");
+        respond(&mut stream, "405 Method Not Allowed", "NEXARA LIVE", "");
         return Ok(None);
     }
     let target = parts.next().unwrap_or("/");
@@ -240,7 +241,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let (code, error) = (param("code"), param("error"));
     if code.is_none() && error.is_none() {
-        respond(&mut stream, "404 Not Found", "Midulive", "");
+        respond(&mut stream, "404 Not Found", "NEXARA LIVE", "");
         return Ok(None);
     }
     if param("state").as_deref() != Some(state) {
@@ -249,7 +250,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
             &mut stream,
             "400 Bad Request",
             tr("Petición no válida", "Invalid request"),
-            tr("Vuelve a Midulive e inténtalo de nuevo.", "Go back to Midulive and try again."),
+            tr("Vuelve a NEXARA LIVE e inténtalo de nuevo.", "Go back to NEXARA LIVE and try again."),
         );
         return Ok(None);
     }
@@ -269,7 +270,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
         &mut stream,
         "200 OK",
         tr("YouTube conectado", "YouTube connected"),
-        tr("Ya puedes cerrar esta pestaña y volver a Midulive.", "You can now close this tab and go back to Midulive."),
+        tr("Ya puedes cerrar esta pestaña y volver a NEXARA LIVE.", "You can now close this tab and go back to NEXARA LIVE."),
     );
     Ok(code)
 }
@@ -503,6 +504,22 @@ impl Client {
             id: item["id"].as_str().unwrap_or_default().to_string(),
             title: item["snippet"]["title"].as_str().unwrap_or_default().to_string(),
         })
+    }
+
+    /// Los suscriptores más recientes, de los que tienen la suscripción pública.
+    pub fn subscribers(&self) -> Result<Vec<Follower>> {
+        let data = self.call("GET", "/subscriptions?part=snippet,subscriberSnippet&myRecentSubscribers=true&maxResults=50", None)?;
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        Ok(data["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| Follower {
+                id: text(&item["subscriberSnippet"]["channelId"]),
+                name: text(&item["subscriberSnippet"]["title"]),
+                at: text(&item["snippet"]["publishedAt"]),
+            })
+            .collect())
     }
 
     /// Servidor y clave de emisión: la emisión por defecto o, si no, la primera.

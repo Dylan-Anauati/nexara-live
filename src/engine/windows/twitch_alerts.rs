@@ -9,8 +9,9 @@ use super::chat::{
     chat_lines, rich_text, ui_font,
 };
 use super::{Compositor, Content, FULL_REGION, Fx, Layer, Raster, Shape, TwitchLayers};
-use crate::config::{CountdownFont, Source, TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
+use crate::config::{AlertShape, CountdownFont, Source, TwitchAlert, TwitchAlertStyle};
 use platform::text::{Font, Rect};
+use platform::wic::Image;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -105,14 +106,14 @@ impl Compositor {
 
     /// There is an alert to paint (or going away).
     pub fn shows_twitch_alert(&self) -> bool {
-        self.alert.shown(self.clock).is_some()
+        self.alert.shown(self.clock).is_some_and(|(alert, _)| alert.test || !alert.everywhere)
     }
 
-    pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle) {
+    pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle, shared: &mut Vec<Layer>) {
         let shown = self
             .alert
             .shown(self.clock)
-            .filter(|(alert, _)| alert.test || style.shows(alert.event));
+            .filter(|(alert, _)| alert.shows_in(style));
         let Some((alert, pose)) = shown else {
             // It is gone (or there was none): its card is not needed.
             self.alerts.remove(&source.id);
@@ -163,12 +164,17 @@ impl Compositor {
         // Centered in its rectangle; scaled down if it does not fit.
         let fit = (source.w / iw).min(source.h / ih).min(1.0);
         let (w, h) = (iw * fit, ih * fit);
-        let x = source.x + (source.w - w) / 2.0;
-        let y = source.y + (source.h - h) / 2.0 + pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        let (from_x, from_y) = style.entrance.offset();
+        let travel = pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        let x = source.x + (source.w - w) / 2.0 + from_x * travel;
+        let y = source.y + (source.h - h) / 2.0 + from_y * travel;
         let opacity = source.opacity * pose.opacity;
         let size = style.size.clamp(8.0, 400.0) * fit;
         let blur = (size * 0.6).clamp(6.0, 48.0);
-        self.twitch_layers.push(Layer {
+        // Las de todas las plataformas van en la salida común; una prueba, nunca.
+        let aside = alert.test || !alert.everywhere;
+        let layers = if aside { &mut self.twitch_layers } else { shared };
+        layers.push(Layer {
             content: Content::Color(0),
             x: x - blur * 1.5,
             y: y - blur * 1.5 + blur * 0.45,
@@ -180,7 +186,7 @@ impl Compositor {
                 shape: Some(Shape {
                     w,
                     h,
-                    radius: size * CHAT_RADIUS,
+                    radius: style.radius.map_or(size * CHAT_RADIUS, |r| (r * fit).min(h / 2.0)),
                     border: 0.0,
                     border_rgb: 0,
                 }),
@@ -188,7 +194,7 @@ impl Compositor {
                 person: None,
             },
         });
-        self.twitch_layers.push(Layer {
+        layers.push(Layer {
             content: Content::Raster(raster),
             x,
             y,
@@ -202,12 +208,24 @@ impl Compositor {
     }
 }
 
+/// The card as a picture (width, height, premultiplied BGRA), for the preview in
+/// the settings.
+pub fn alert_image(
+    alert: &TwitchAlert,
+    style: &TwitchAlertStyle,
+    max_width: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let image = alert_card(alert, style, max_width)?.draw().ok()?;
+    Some((image.width, image.height, image.data))
+}
+
 /// Font of the alert: the closest Windows family to the chosen design.
 fn alert_font(font: CountdownFont, size: f32, weight: i32) -> Font {
     let family = match font {
         CountdownFont::System | CountdownFont::Rounded => "Segoe UI",
         CountdownFont::Serif => "Cambria",
         CountdownFont::Mono => "Consolas",
+        CountdownFont::Technical => "Bahnschrift",
     };
     Font {
         family: family.into(),
@@ -216,28 +234,60 @@ fn alert_font(font: CountdownFont, size: f32, weight: i32) -> Font {
     }
 }
 
+/// The part of `image` that covers a card of `size` (its right side and middle),
+/// faint under the text, which ends at `text_end` (0 to 1 of the width).
+fn backdrop(image: &Image, size: (f32, f32), text_end: f32) -> Option<Image> {
+    let (iw, ih) = (image.width as f32, image.height as f32);
+    if iw < 1.0 || ih < 1.0 || size.0 < 1.0 || size.1 < 1.0 {
+        return None;
+    }
+    let scale = (size.0 / iw).max(size.1 / ih);
+    let width = ((size.0 / scale).round() as usize).clamp(1, image.width as usize);
+    let height = ((size.1 / scale).round() as usize).clamp(1, image.height as usize);
+    let left = image.width as usize - width;
+    let top = (image.height as usize - height) / 2;
+    let mut data = Vec::with_capacity(width * height * 4);
+    for y in top..top + height {
+        let start = (y * image.width as usize + left) * 4;
+        for (x, pixel) in image.data.get(start..start + width * 4)?.chunks_exact(4).enumerate() {
+            let t = ((x as f32 / width as f32 - text_end) / (1.0 - text_end).max(0.01) * 2.0 + 0.4).clamp(0.0, 1.0);
+            let shown = 0.12 + 0.83 * t * t * (3.0 - 2.0 * t);
+            data.extend(pixel.iter().map(|&c| (f32::from(c) * shown) as u8));
+        }
+    }
+    Some(Image {
+        width: width as u32,
+        height: height as u32,
+        data,
+    })
+}
+
 /// The alert card: the author's picture (or a circle of their color with their
 /// initial), their name and what they did, and below it their message in lines
 /// of at most `max_width` pixels.
 fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<Card> {
     let size = style.size.clamp(8.0, 400.0);
     let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
-    let avatar = (size * 1.9).round();
+    let scale = if alert.everywhere { style.picture_scale.clamp(0.5, 3.0) } else { 1.0 };
+    let avatar = (size * 1.9 * scale).round();
     let (beside, below) = ((size * 0.45).round(), (size * 0.4).round());
     let name_font = alert_font(style.font, size, 700);
     let title_font = alert_font(style.font, size * 0.62, 600);
     let text_size = size * 0.72;
     let text_font = alert_font(style.font, text_size, 500);
     let initial_font = ui_font(700, size * 0.95);
-    let name = block(alert.name.trim(), &name_font, style.rgb)?;
-    let icon = match alert.event {
-        TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
-        TwitchAlertEvent::Gift => "🎁",
+    let tactical = alert.everywhere && style.shape == AlertShape::Tactical;
+    let name = if tactical {
+        block(&alert.name.trim().to_uppercase(), &name_font, style.rgb)?
+    } else {
+        block(alert.name.trim(), &name_font, style.rgb)?
     };
+    let icon = if alert.everywhere { alert.icon.trim() } else { alert.event.icon() };
+    let title_rgb = if alert.everywhere { alert.color } else { style.rgb };
     let title = block(
-        &format!("{icon} {}", alert.title.trim()),
+        format!("{icon} {}", alert.title.trim()).trim(),
         &title_font,
-        style.rgb,
+        title_rgb,
     );
     let (name_w, name_h) = (name.w.ceil(), name.h.ceil());
     let (title_w, title_h) = title
@@ -257,8 +307,15 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
     let lines_w = lines.iter().map(|line| line.width).fold(0.0, f32::max);
     let lines_h: f32 = lines.iter().map(|line| line.height).sum();
     let spacing = if lines.is_empty() { 0.0 } else { below };
+    let picture = alert
+        .background
+        .as_deref()
+        .and_then(|bytes| platform::wic::decode(bytes).ok());
+    // The background picture gets its own room, to the right of the text.
+    let text_end = pad_x + header_w.max(lines_w);
+    let room = if picture.is_some() { (size * 4.0).round() } else { 0.0 };
     let (w, h) = (
-        (header_w.max(lines_w) + pad_x * 2.0).ceil(),
+        (text_end + pad_x + room).ceil(),
         (header_h + spacing + lines_h + pad_y * 2.0).ceil(),
     );
     let alpha = style.bg_opacity.clamp(0.0, 1.0);
@@ -268,21 +325,41 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
             Rect::new(0.0, 0.0, w, h),
             style.bg_rgb,
             alpha,
-            size * CHAT_RADIUS,
+            style.radius.unwrap_or(size * CHAT_RADIUS).min(h / 2.0),
         )],
+        backdrop: picture
+            .and_then(|image| backdrop(&image, (w, h), text_end / w))
+            .map(|image| (image, style.radius.unwrap_or(size * CHAT_RADIUS).min(h / 2.0))),
         images: Vec::new(),
         texts: Vec::new(),
         shadow: 0.0,
     };
     let circle_top = pad_y + ((header_h - avatar) / 2.0).round();
     let circle = Rect::new(pad_x, circle_top, avatar, avatar);
-    card.fills.push((circle, alert.color, 1.0, avatar / 2.0));
+    let rounding = if tactical { (size * 0.1).round() } else { avatar / 2.0 };
+    if tactical {
+        // A stripe of the alert's color on the left and marks on the right corners.
+        let (thin, long) = ((size * 0.07).max(2.0).round(), (size * 0.4).round());
+        let gap = (size * 0.2).round();
+        let right = w - gap;
+        card.fills.extend(
+            [
+                Rect::new(0.0, 0.0, (size * 0.18).round(), h),
+                Rect::new(right - long, gap, long, thin),
+                Rect::new(right - thin, gap, thin, long),
+                Rect::new(right - long, h - gap - thin, long, thin),
+                Rect::new(right - thin, h - gap - long, thin, long),
+            ]
+            .map(|rect| (rect, alert.color, 1.0, 0.0)),
+        );
+    }
+    card.fills.push((circle, alert.color, 1.0, rounding));
     let picture = alert
         .avatar
         .as_deref()
         .and_then(|bytes| platform::wic::decode(bytes).ok());
     if let Some(image) = picture {
-        card.images.push((image, circle, avatar / 2.0));
+        card.images.push((image, circle, rounding));
     } else if let Some(letter) =
         chat_initial(&alert.name).and_then(|c| block(&c, &initial_font, CHAT_BACKGROUND))
     {
@@ -433,5 +510,42 @@ mod tests {
         };
         let (lw, lh) = alert_size(&long, &style, 800.0);
         assert!(lw <= 800.0 && lh > h, "split into lines: {lw}x{lh}");
+    }
+
+    #[test]
+    fn backdrop_covers_the_card_and_fades_under_the_text() {
+        let image = Image { width: 40, height: 40, data: vec![200; 40 * 40 * 4] };
+        let cut = backdrop(&image, (400.0, 100.0), 0.6).unwrap();
+        assert_eq!((cut.width, cut.height, cut.data.len()), (40, 10, 40 * 10 * 4));
+        assert!(cut.data[0] < 40 && cut.data[39 * 4] > 150, "{} {}", cut.data[0], cut.data[39 * 4]);
+        assert!(backdrop(&Image { width: 0, height: 0, data: Vec::new() }, (10.0, 10.0), 0.6).is_none());
+    }
+
+    /// Las de todas las plataformas salen en la salida común; sus pruebas, no.
+    #[test]
+    fn alerts_for_every_platform_go_to_the_shared_output() {
+        let mut comp = compositor();
+        let source = Source::new(
+            "Alertas",
+            SourceKind::TwitchAlerts(TwitchAlertStyle::everywhere()),
+            (640, 360),
+        );
+        let style = TwitchAlertStyle::everywhere();
+        let mut clock = Instant::now();
+        for (key, test, everywhere, shared) in [
+            (1, false, true, 2),
+            (2, true, false, 0),
+            (3, false, false, 0),
+        ] {
+            let alert = TwitchAlert { test, everywhere, ..(*alert(key)).clone() };
+            comp.set_clock(clock);
+            comp.set_twitch_alert(Some(Arc::new(alert)));
+            clock += std::time::Duration::from_secs(3);
+            comp.set_clock(clock);
+            let mut layers = Vec::new();
+            comp.compose_twitch_alerts(&source, &style, &mut layers);
+            assert_eq!(layers.len(), shared, "alerta {key}");
+            assert_eq!(comp.take_twitch_layers().is_some(), test, "alerta {key}");
+        }
     }
 }

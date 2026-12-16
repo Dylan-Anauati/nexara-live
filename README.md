@@ -1,3 +1,5 @@
+> **This is the source code of NEXARA LIVE**, an unofficial modified version (2026) for Windows. Based on Midulive by midudev (https://github.com/midudev/midulive), including the Windows port by ElegantCatterpillar. Package it with `scripts/package.ps1`. What follows is the README of the original project.
+
 <p align="center">
   <img src="docs/icon.png" width="128" height="128" alt="Midulive icon">
 </p>

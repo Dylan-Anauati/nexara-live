@@ -2,12 +2,14 @@
 //! de Twitch y YouTube y la información del stream de Twitch.
 
 use super::chat::{self, Chat};
+use super::kick::Kick;
 use super::main_view::MainView;
 use super::twitch::{Twitch, languages, lucide};
 use super::youtube::YouTube;
 use super::{AppIcon, palette};
 use crate::config::Platform;
 use crate::i18n::tr;
+use crate::kick::Status as KickStatus;
 use crate::twitch::api;
 use crate::twitch::chat::ChatStatus;
 use crate::twitch::commands;
@@ -78,6 +80,7 @@ pub struct LivePanel {
     chat: Entity<Chat>,
     twitch: Entity<Twitch>,
     youtube: Entity<YouTube>,
+    kick: Entity<Kick>,
     tab: usize,
     target: SendTarget,
     message: Entity<InputState>,
@@ -110,6 +113,7 @@ impl LivePanel {
         chat: Entity<Chat>,
         twitch: Entity<Twitch>,
         youtube: Entity<YouTube>,
+        kick: Entity<Kick>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -121,6 +125,7 @@ impl LivePanel {
         let _subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
+            cx.observe(&kick, |_, _, cx| cx.notify()),
             cx.observe_in(&twitch, window, |this: &mut Self, twitch, window, cx| {
                 this.sync_form(&twitch, window, cx);
                 cx.notify();
@@ -150,6 +155,7 @@ impl LivePanel {
             chat,
             twitch: twitch.clone(),
             youtube,
+            kick,
             tab: 0,
             target: SendTarget::All,
             message,
@@ -368,6 +374,16 @@ impl LivePanel {
                 _ if y.expired => statuses.push((Platform::YouTube, session_expired().into(), palette::warn())),
                 YtStatus::Live { .. } | YtStatus::Waiting => {}
                 YtStatus::Error(error) => statuses.push((Platform::YouTube, error.clone(), palette::warn())),
+            }
+        }
+        let k = self.kick.read(cx);
+        if !k.channel.is_empty() {
+            match &k.status {
+                KickStatus::Connected => {}
+                KickStatus::Connecting => {
+                    statuses.push((Platform::Kick, tr("Conectando al chat…", "Connecting to chat…").into(), muted))
+                }
+                KickStatus::Error(error) => statuses.push((Platform::Kick, error.clone(), palette::warn())),
             }
         }
         statuses
@@ -879,6 +895,8 @@ impl Render for LivePanel {
         let twitch_dot = dot(t.chat_status == ChatStatus::Connected, t.expired);
         let y = self.youtube.read(cx);
         let youtube_dot = dot(y.is_live(), y.expired);
+        let k = self.kick.read(cx);
+        let (kick_on, kick_dot) = (!k.channel.is_empty(), dot(k.status == KickStatus::Connected, false));
         let platform = |platform: Platform, color: Hsla| {
             h_flex()
                 .gap_1()
@@ -896,6 +914,7 @@ impl Render for LivePanel {
             .child(div().flex_1().min_w_0().text_sm().font_semibold().child("Chat"))
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
+            .when(kick_on, |el| el.child(platform(Platform::Kick, kick_dot)))
             .child(
                 Button::new("chat-panel-close")
                     .ghost()
@@ -1268,6 +1287,114 @@ mod tests {
         main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
+    /// Kick y los avisos de Twitch y YouTube llegan al chat y a «Actividad».
+    #[gpui_kit::test]
+    #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+    fn activity_panel_collects_every_platform(cx: &mut TestAppContext) {
+        use crate::kick::{Event, Message};
+        use crate::ui::activity::Kind;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut config = config_with_accounts();
+        (config.twitch, config.youtube) = (None, None);
+        config.kick_channel = "https://kick.com/Mi_Canal".into();
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx)))
+            })
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        assert!(shell.read_with(cx, |s, _| s.chat_panel().is_some()), "basta con Kick para ver el chat");
+        let (twitch, youtube, kick, chat, activity) = main
+            .read_with(cx, |m, _| (m.twitch.clone(), m.youtube.clone(), m.kick.clone(), m.chat.clone(), m.activity.clone()));
+        assert_eq!(kick.read_with(cx, |k, _| k.channel.clone()), "mi_canal");
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| frame(window, cx));
+        };
+        draw(&mut cx);
+        assert!(cx.debug_bounds("activity-empty").is_some());
+
+        let message = |id: &str, user: &str| {
+            Event::Message(Message {
+                id: id.into(),
+                user_id: user.into(),
+                name: format!("user{user}"),
+                color: None,
+                text: "hola".into(),
+                emotes: Vec::new(),
+                roles: Vec::new(),
+            })
+        };
+        kick.update(&mut cx, |k, cx| {
+            k.on_events(
+                [
+                    message("a", "1"),
+                    message("b", "2"),
+                    Event::Banned("1".into()),
+                    Event::Followers(2),
+                    Event::GiftedSubscriptions { name: "ana".into(), count: 5 },
+                ],
+                cx,
+            )
+        });
+        twitch.update(&mut cx, |t, cx| t.fake_session(cx));
+        youtube.update(&mut cx, |y, cx| y.fake_session(cx));
+        let tips = main.read_with(&cx, |m, _| m.tips.clone());
+        tips.update(&mut cx, |t, cx| {
+            let tip = crate::tips::Tip { id: "t".into(), name: "Eva".into(), amount: "4.20 USD".into(), message: "¡Vamos!".into() };
+            t.on_event(crate::tips::Event::Tip(tip), cx)
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("activity-empty").is_none());
+        let entries = activity.read_with(&cx, |a, _| a.entries());
+        let got: Vec<_> = entries.iter().map(|e| (e.platform, e.kind, e.who.as_str())).collect();
+        assert_eq!(
+            got,
+            [(Platform::Custom, Kind::Money, "Eva"), (Platform::YouTube, Kind::Money, "Pedro"), (Platform::Kick, Kind::Gift, "ana"), (Platform::Kick, Kind::Follow, "")],
+            "lo último, primero"
+        );
+        chat.read_with(&cx, |c, _| assert!(c.lines()[0].deleted && !c.lines()[1].deleted));
+
+        // Con la fuente «Alertas», lo siguiente sale en el directo, venga de donde venga.
+        assert!(chat.read_with(&cx, |c, _| c.shown_twitch_alert()).is_none(), "sin la fuente no hay alertas");
+        let mut style = crate::config::TwitchAlertStyle::everywhere();
+        style.looks.raid.enabled = false;
+        assert!(!SourceKind::TwitchAlerts(style.clone()).twitch_only());
+        let source = main.update(&mut cx, |m, cx| m.add_source("Alertas".into(), SourceKind::TwitchAlerts(style), cx));
+        kick.update(&mut cx, |k, cx| {
+            k.on_events([Event::Host { name: "raider".into(), viewers: 3 }, Event::Followers(2), Event::Subscription { name: "eva".into(), months: 3 }], cx)
+        });
+        cx.run_until_parked();
+        let alert = chat.read_with(&cx, |c, _| c.shown_twitch_alert()).expect("alerta");
+        assert!(alert.everywhere && !alert.test);
+        assert_eq!((alert.name.as_str(), alert.title.as_str()), ("2 seguidores nuevos", "Kick"));
+        assert_eq!(chat.read_with(&cx, |c, _| c.queued_twitch_alerts()), 1, "el raid está apagado");
+        main.update(&mut cx, |m, cx| {
+            m.config.active_scene_mut().sources.retain(|s| s.id != source);
+            m.scene_changed(cx);
+        });
+
+        // Con un mensaje de Kick en el directo, cambiar de canal en Ajustes lo quita.
+        let key = chat.read_with(&cx, |c, _| c.lines()[1].key);
+        chat.update(&mut cx, |c, cx| c.toggle_on_stream(key, cx));
+        let dest = main.read_with(&cx, |m, _| m.config.primary_destination(Platform::Kick).unwrap().id);
+        cx.update(|window, cx| main.update(cx, |m, cx| crate::ui::settings::open_destination(m, dest, window, cx)));
+        draw(&mut cx);
+        draw(&mut cx);
+        let field = cx.debug_bounds("kick-channel").expect("campo del canal").center();
+        cx.simulate_click(field, gpui_kit::Modifiers::none());
+        cx.simulate_input("x");
+        draw(&mut cx);
+        assert_ne!(kick.read_with(&cx, |k, _| k.channel.clone()), "mi_canal");
+        assert!(main.read_with(&cx, |m, _| m.chat_highlight.is_none()));
+        assert!(chat.read_with(&cx, |c, _| !c.lines().iter().any(|l| matches!(&l.line, Line::Message(m) if m.platform == Platform::Kick))));
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+
     #[gpui_kit::test]
     fn combined_chat_info_on_stream_and_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1347,7 +1474,7 @@ mod tests {
 
         // El formulario se rellena con la información del canal de Twitch.
         panel.read_with(cx, |p, cx| {
-            assert_eq!(p.title.read(cx).value().as_ref(), "Programando Midulive");
+            assert_eq!(p.title.read(cx).value().as_ref(), "Programando NEXARA LIVE");
             assert_eq!(p.tags.read(cx).value().as_ref(), "Español, programacion");
             assert_eq!(p.category_pick.as_ref().map(|c| c.id.as_str()), Some("1469308723"));
         });

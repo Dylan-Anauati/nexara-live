@@ -4,6 +4,12 @@ version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
+default-run = "nexara-live"
+
+# Los módulos internos conservan el nombre del proyecto original.
+[[bin]]
+name = "nexara-live"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -41,6 +47,7 @@ rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 platform_windows = { package = "midulive-platform-windows", path = "crates/platform-windows" }
+raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false }
 
 [workspace]

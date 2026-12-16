@@ -523,6 +523,42 @@ fn pick_camera(
         .cloned()
 }
 
+/// Chosen cameras that give no image now, one entry per capture.
+static SILENT_CAMERAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether the camera with this id is in use but gives no image.
+pub fn camera_silent(id: &str) -> bool {
+    SILENT_CAMERAS.lock().is_ok_and(|list| list.iter().any(|c| c == id))
+}
+
+/// Keeps `SILENT_CAMERAS` up to date for one capture.
+struct CameraHealth {
+    id: String,
+    silent: bool,
+}
+
+impl CameraHealth {
+    fn set(&mut self, silent: bool) {
+        if self.silent == silent {
+            return;
+        }
+        self.silent = silent;
+        if let Ok(mut list) = SILENT_CAMERAS.lock() {
+            if silent {
+                list.push(self.id.clone());
+            } else if let Some(ix) = list.iter().position(|c| *c == self.id) {
+                list.swap_remove(ix);
+            }
+        }
+    }
+}
+
+impl Drop for CameraHealth {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// Shows `wanted` (or the first camera) until cancelled, reopening it when it
 /// goes away. Without a consumer it delivers one frame a second.
 fn run_camera(
@@ -534,6 +570,7 @@ fn run_camera(
 ) {
     let mut warned = false;
     let mut name = None::<String>;
+    let mut health = CameraHealth { id: wanted.clone().unwrap_or_default(), silent: false };
     while !cancelled.load(Ordering::Relaxed) {
         let list = platform::camera::cameras();
         let device = pick_camera(&list, wanted.as_deref(), name.as_deref());
@@ -551,6 +588,7 @@ fn run_camera(
                 camera
             }
             Err(e) => {
+                health.set(true);
                 if !warned {
                     log::warn!("Camera could not start, retrying: {e}");
                     warned = true;
@@ -569,9 +607,15 @@ fn run_camera(
                 }
             });
             match read {
-                Ok(true) if due => last = Some(Instant::now()),
-                Ok(_) => {}
+                Ok(true) => {
+                    health.set(false);
+                    if due {
+                        last = Some(Instant::now());
+                    }
+                }
+                Ok(false) => {}
                 Err(e) => {
+                    health.set(true);
                     log::warn!("Camera failed, reopening: {e}");
                     // Without a pause a camera that opens but fails every
                     // read would spin through open, read, close.
@@ -753,6 +797,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "abre el micrófono de verdad: puede dejar colgado el audio de Windows"]
     fn microphone_feeds_the_audio_input() {
         let Some(default) = default_microphone() else {
             return; // No microphone on this machine.
@@ -771,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "abre el micrófono de verdad: puede dejar colgado el audio de Windows"]
     fn missing_microphone_falls_back_to_the_default() {
         let Some(default) = default_microphone() else {
             return;

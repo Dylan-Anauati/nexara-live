@@ -18,7 +18,7 @@ use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
+    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, Feed, H264Profile, RateControl, Scene, Source,
     SourceKind, TransitionKind, TransitionSettings, VideoSettings,
 };
 use crate::i18n::tr;
@@ -138,7 +138,7 @@ impl AudioFanout {
     }
 }
 
-/// Codificador y reparto de un lienzo.
+/// Codificador y reparto de un lienzo (o el propio de YouTube).
 struct Pipeline {
     encoder: Arc<VideoEncoder>,
     kind: EncoderKind,
@@ -149,8 +149,8 @@ struct Pipeline {
 }
 
 struct Session {
-    /// Por lienzo: [principal, vertical].
-    pipelines: [Option<Pipeline>; 2],
+    /// Por `Feed`: [principal, vertical, YouTube].
+    pipelines: [Option<Pipeline>; 3],
     /// Codificador propio para grabación local cuando no reutiliza el de emisión.
     recording: Option<Pipeline>,
     /// Twitch Enhanced Broadcasting: sus calidades y su conexión.
@@ -163,6 +163,14 @@ fn ix(canvas: Canvas) -> usize {
     match canvas {
         Canvas::Main => 0,
         Canvas::Vertical => 1,
+    }
+}
+
+fn feed_ix(feed: Feed) -> usize {
+    match feed {
+        Feed::Main => 0,
+        Feed::Vertical => 1,
+        Feed::YouTube => 2,
     }
 }
 
@@ -252,11 +260,11 @@ pub struct Levels {
     pub mic_clipping: bool,
 }
 
-/// Bitrate de vídeo de un lienzo en marcha: el configurado y el que usa ahora
+/// Bitrate de vídeo de una codificación en marcha: el configurado y el que usa ahora
 /// (menor si el bitrate dinámico lo ha bajado por congestión).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CanvasBitrate {
-    pub canvas: Canvas,
+pub struct FeedBitrate {
+    pub feed: Feed,
     pub current: u32,
     pub target: u32,
 }
@@ -274,7 +282,7 @@ pub struct Stats {
     pub frames_failed: u64,
     pub total_kbps: u32,
     pub dests: Vec<DestStats>,
-    pub bitrates: Vec<CanvasBitrate>,
+    pub bitrates: Vec<FeedBitrate>,
     pub record_bytes: u64,
     pub record_error: Option<String>,
     pub cpu_percent: f32,
@@ -885,7 +893,7 @@ impl Engine {
             let audio = Arc::new(AudioFanout::default());
             let sink = audio.clone();
             let started = self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| sink.push(pkt)))?;
-            *guard = Some(Session { pipelines: [None, None], recording: None, enhanced: None, audio, started });
+            *guard = Some(Session { pipelines: [None, None, None], recording: None, enhanced: None, audio, started });
         }
         Ok(guard.as_mut().expect("sesión creada"))
     }
@@ -900,15 +908,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Codificador y reparto del lienzo `canvas`, creándolos si hace falta.
+    /// Codificador y reparto de `feed`, creándolos si hace falta.
     /// El codificador se abre y precalienta fuera de `session.lock()` para no
     /// bloquear las consultas de estadísticas desde la interfaz.
-    fn ensure_pipeline(&self, canvas: Canvas, config: &Config) -> Result<Arc<Hub>> {
+    fn ensure_pipeline(&self, feed: Feed, config: &Config) -> Result<Arc<Hub>> {
+        let canvas = feed.canvas();
         let _init = self.inner.pipeline_init.lock();
         {
             let guard = self.inner.session.lock();
             if let Some(session) = guard.as_ref()
-                && let Some(pipeline) = &session.pipelines[ix(canvas)]
+                && let Some(pipeline) = &session.pipelines[feed_ix(feed)]
             {
                 return Ok(pipeline.hub.clone());
             }
@@ -936,8 +945,8 @@ impl Engine {
             Canvas::Vertical if out.encoder.is_hevc() => EncoderKind::H264Hardware,
             _ => out.encoder,
         };
-        let video_kbps = config.stream_bitrate(canvas);
-        if video_kbps < config.canvas_bitrate(canvas) {
+        let video_kbps = config.stream_bitrate(feed);
+        if video_kbps < config.feed_bitrate(feed) {
             log::info!("{width}×{height}: {video_kbps} kbps, el máximo que admiten todos sus destinos");
         }
         let info = SessionInfo {
@@ -968,7 +977,7 @@ impl Engine {
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
         let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(video_kbps, 1)));
-        session.pipelines[ix(canvas)] = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor });
+        session.pipelines[feed_ix(feed)] = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor });
         self.inner.publish_encoders(Some(session));
         drop(guard);
         // Fuerza recomposición a resolución completa en el siguiente tick.
@@ -999,12 +1008,12 @@ impl Engine {
     fn ensure_recording_pipeline(&self, config: &Config) -> Result<(Arc<Hub>, StreamInfo, KeyframeRequester)> {
         let video = self.inner.video.lock().clone();
         let Some(video_kbps) = config.output.record_quality.bitrate_kbps(video.width, video.height, video.fps) else {
-            let hub = self.ensure_pipeline(Canvas::Main, config)?;
+            let hub = self.ensure_pipeline(Feed::Main, config)?;
             let info = self.inner.session.lock().as_ref()
                 .and_then(|s| s.pipelines[0].as_ref())
                 .map(|p| p.info.stream_info());
             let Some(info) = info else { bail!(tr("No hay sesión de codificación", "No encoding session")) };
-            return Ok((hub, info, self.keyframe_requester(Canvas::Main)));
+            return Ok((hub, info, self.keyframe_requester(Feed::Main)));
         };
         let _init = self.inner.pipeline_init.lock();
         {
@@ -1053,9 +1062,9 @@ impl Engine {
         Ok((hub, stream_info, requester))
     }
 
-    fn keyframe_requester(&self, canvas: Canvas) -> KeyframeRequester {
+    fn keyframe_requester(&self, feed: Feed) -> KeyframeRequester {
         let encoder = self.inner.session.lock().as_ref()
-            .and_then(|s| s.pipelines[ix(canvas)].as_ref())
+            .and_then(|s| s.pipelines[feed_ix(feed)].as_ref())
             .map(|p| Arc::downgrade(&p.encoder));
         Arc::new(move |_, need| {
             if let Some(encoder) = encoder.as_ref().and_then(Weak::upgrade) {
@@ -1064,8 +1073,8 @@ impl Engine {
         })
     }
 
-    fn hub(&self, canvas: Canvas) -> Option<Arc<Hub>> {
-        self.inner.session.lock().as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()).map(|p| p.hub.clone())
+    fn hub(&self, feed: Feed) -> Option<Arc<Hub>> {
+        self.inner.session.lock().as_ref().and_then(|s| s.pipelines[feed_ix(feed)].as_ref()).map(|p| p.hub.clone())
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -1078,7 +1087,7 @@ impl Engine {
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
         if !self.inner.running.load(Ordering::Relaxed) {
-            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
+            bail!(tr("NEXARA LIVE se está cerrando", "NEXARA LIVE is closing"));
         }
         if self.is_streaming() {
             return Ok(());
@@ -1097,14 +1106,14 @@ impl Engine {
         for dest in &destinations {
             super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         }
-        let groups: Vec<(Canvas, Vec<_>)> = Canvas::ALL
+        let groups: Vec<(Feed, Vec<_>)> = Feed::ALL
             .into_iter()
-            .map(|canvas| (canvas, destinations.iter().filter(|d| config.dest_canvas(d) == canvas).cloned().collect::<Vec<_>>()))
+            .map(|feed| (feed, destinations.iter().filter(|d| config.dest_feed(d) == feed).cloned().collect::<Vec<_>>()))
             .filter(|(_, dests)| !dests.is_empty())
             .collect();
         let mut hubs = Vec::with_capacity(groups.len());
-        for (canvas, _) in &groups {
-            match self.ensure_pipeline(*canvas, config) {
+        for (feed, _) in &groups {
+            match self.ensure_pipeline(*feed, config) {
                 Ok(hub) => hubs.push(hub),
                 Err(e) => {
                     self.end_idle_pipelines();
@@ -1116,14 +1125,14 @@ impl Engine {
             self.end_idle_pipelines();
             return Err(e);
         }
-        for ((canvas, dests), hub) in groups.iter().zip(hubs) {
+        for ((feed, dests), hub) in groups.iter().zip(hubs) {
             let headers = hub.headers.lock().clone();
             let broadcaster = Broadcaster::start(
                 self.inner.output_workers.clone(),
                 dests,
-                self.broadcast_options(*canvas, config),
+                self.broadcast_options(*feed, config),
                 headers,
-                self.keyframe_requester(*canvas),
+                self.keyframe_requester(*feed),
             );
             *hub.broadcaster.write() = Some(broadcaster);
             hub.sync_headers();
@@ -1137,19 +1146,23 @@ impl Engine {
             names.join(", "), video.width, video.height, video.fps,
             config.output.encoder.label(), config.output.video_bitrate_kbps, config.output.audio_bitrate_kbps,
         );
+        for (feed, dests) in &groups {
+            let names: Vec<&str> = dests.iter().map(|d| d.name.as_str()).collect();
+            log::info!("Codificación {feed:?}: {} kbps → {}", config.stream_bitrate(*feed), names.join(", "));
+        }
         if let Some(dest) = enhanced.first() {
             self.start_enhanced(dest, config);
         }
         Ok(())
     }
 
-    fn broadcast_options(&self, canvas: Canvas, config: &Config) -> BroadcastOptions {
+    fn broadcast_options(&self, feed: Feed, config: &Config) -> BroadcastOptions {
         let hevc = self
             .inner
             .session
             .lock()
             .as_ref()
-            .and_then(|s| s.pipelines[ix(canvas)].as_ref())
+            .and_then(|s| s.pipelines[feed_ix(feed)].as_ref())
             .is_some_and(|p| p.info.hevc);
         BroadcastOptions {
             hevc,
@@ -1184,15 +1197,15 @@ impl Engine {
             return Ok(());
         }
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
-        let canvas = config.dest_canvas(dest);
-        let hub = self.ensure_pipeline(canvas, config)?;
+        let feed = config.dest_feed(dest);
+        let hub = self.ensure_pipeline(feed, config)?;
         if let Err(e) = self.ensure_audio_rates(std::slice::from_ref(dest), config) {
             self.end_idle_pipelines();
             return Err(e);
         }
-        self.limit_bitrate(canvas, dest.platform.max_bitrate_kbps());
-        let options = self.broadcast_options(canvas, config);
-        let requester = self.keyframe_requester(canvas);
+        self.limit_bitrate(feed, dest.platform.max_bitrate_kbps());
+        let options = self.broadcast_options(feed, config);
+        let requester = self.keyframe_requester(feed);
         let mut broadcaster = hub.broadcaster.write();
         match broadcaster.as_mut() {
             Some(b) => b.add(dest),
@@ -1208,9 +1221,9 @@ impl Engine {
 
     /// Baja el bitrate de un lienzo que ya emite si supera `max` (el de un
     /// destino que se suma en pleno directo).
-    fn limit_bitrate(&self, canvas: Canvas, max: u32) {
+    fn limit_bitrate(&self, feed: Feed, max: u32) {
         let guard = self.inner.session.lock();
-        let Some(pipeline) = guard.as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()) else { return };
+        let Some(pipeline) = guard.as_ref().and_then(|s| s.pipelines[feed_ix(feed)].as_ref()) else { return };
         if let Some(governor) = &pipeline.governor {
             governor.lock().limit(max);
         }
@@ -1228,8 +1241,8 @@ impl Engine {
             return;
         }
         let mut emptied = false;
-        for canvas in Canvas::ALL {
-            let Some(hub) = self.hub(canvas) else { continue };
+        for feed in Feed::ALL {
+            let Some(hub) = self.hub(feed) else { continue };
             let mut slot = hub.broadcaster.write();
             if let Some(b) = slot.as_mut()
                 && b.remove(id)
@@ -1268,8 +1281,8 @@ impl Engine {
         if let Some(session) = self.inner.session.lock().as_mut() {
             session.stop_enhanced();
         }
-        for canvas in Canvas::ALL {
-            if let Some(hub) = self.hub(canvas)
+        for feed in Feed::ALL {
+            if let Some(hub) = self.hub(feed)
                 && let Some(b) = hub.broadcaster.write().take()
             {
                 b.stop();
@@ -1285,7 +1298,7 @@ impl Engine {
     /// Graba el lienzo principal.
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
-            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
+            bail!(tr("NEXARA LIVE se está cerrando", "NEXARA LIVE is closing"));
         }
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
@@ -1365,18 +1378,18 @@ impl Engine {
         let session = inner.session.lock();
         self.enhanced_stats(session.as_ref(), &mut stats);
         if let Some(session) = session.as_ref() {
-            for (canvas, pipeline) in Canvas::ALL.into_iter().zip(&session.pipelines) {
+            for (feed, pipeline) in Feed::ALL.into_iter().zip(&session.pipelines) {
                 let Some(pipeline) = pipeline else { continue };
                 stats.frames_encoded += pipeline.encoder.frames_encoded();
                 stats.frames_failed += pipeline.encoder.frames_failed();
                 stats.encoders.push(EncoderStatus {
-                    canvas,
+                    canvas: feed.canvas(),
                     kind: pipeline.kind,
                     hardware: pipeline.encoder.hardware(),
-                    detail: None,
+                    detail: (feed == Feed::YouTube).then(|| "YouTube".into()),
                 });
-                stats.bitrates.push(CanvasBitrate {
-                    canvas,
+                stats.bitrates.push(FeedBitrate {
+                    feed,
                     current: pipeline.encoder.bitrate_kbps(),
                     target: pipeline.info.video_kbps,
                 });

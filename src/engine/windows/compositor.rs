@@ -14,6 +14,7 @@ mod chat_feed;
 mod compose_gpu;
 #[path = "twitch_alerts.rs"]
 mod twitch_alerts;
+pub use twitch_alerts::alert_image;
 
 use crate::config::{
     ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
@@ -384,7 +385,7 @@ impl Compositor {
                     continue;
                 }
                 SourceKind::TwitchAlerts(style) => {
-                    self.compose_twitch_alerts(source, style);
+                    self.compose_twitch_alerts(source, style, &mut layers);
                     continue;
                 }
             };
@@ -966,6 +967,7 @@ fn countdown_font(style: &CountdownStyle) -> platform::text::Font {
         CountdownFont::System | CountdownFont::Rounded => "Segoe UI",
         CountdownFont::Serif => "Cambria",
         CountdownFont::Mono => "Consolas",
+        CountdownFont::Technical => "Bahnschrift",
     };
     let weight = match style.weight {
         CountdownWeight::Regular => 400,

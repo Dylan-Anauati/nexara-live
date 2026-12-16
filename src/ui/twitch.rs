@@ -1,6 +1,7 @@
 //! Twitch en la interfaz: la sesión (entidad `Twitch`) y el bloque «Conectar
 //! con Twitch» de Ajustes → Emisión. Sus mensajes van al chat combinado.
 
+use super::activity::{self, Activity};
 use super::chat::{self as combined, Badge, BadgeKey, Chat, Line};
 use super::main_view::MainView;
 use super::{AppIcon, palette};
@@ -26,6 +27,10 @@ use std::time::{Duration, Instant};
 const VALIDATE_EVERY: Duration = Duration::from_secs(3600);
 /// Cada cuánto se leen los espectadores mientras se emite.
 const VIEWERS_EVERY: Duration = Duration::from_secs(20);
+/// Cada cuánto se buscan seguidores nuevos (el chat no avisa de ellos)…
+const FOLLOWERS_EVERY: Duration = Duration::from_secs(15);
+/// …y tras un error.
+const FOLLOWERS_RETRY: Duration = Duration::from_secs(120);
 
 /// Idiomas de emisión más habituales (códigos ISO 639-1 que acepta Twitch),
 /// con su nombre en el idioma de la interfaz.
@@ -120,6 +125,7 @@ pub struct Twitch {
     pub chat_status: ChatStatus,
     /// Chat combinado donde se añaden los mensajes.
     chat: Entity<Chat>,
+    activity: Entity<Activity>,
     me: Option<Me>,
     /// Insignias disponibles: (set, versión) → (título, URL). `None` hasta que se cargan.
     badge_info: Option<HashMap<BadgeKey, (String, String)>>,
@@ -138,7 +144,7 @@ pub struct Twitch {
 }
 
 impl Twitch {
-    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>) -> Self {
+    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>, activity: Entity<Activity>) -> Self {
         Self {
             main,
             window: None,
@@ -151,6 +157,7 @@ impl Twitch {
             irc: None,
             chat_status: ChatStatus::Connecting,
             chat,
+            activity,
             me: None,
             badge_info: None,
             emotes: HashMap::new(),
@@ -218,7 +225,7 @@ impl Twitch {
         self.on_chat_event(ChatEvent::Notice("viewer se ha suscrito con Prime".into()), cx);
         self.on_chat_event(ChatEvent::Clear(Some("troll".into())), cx);
         self.channel = Some(api::ChannelInfo {
-            title: "Programando Midulive".into(),
+            title: "Programando NEXARA LIVE".into(),
             game_id: "1469308723".into(),
             game_name: "Software and Game Development".into(),
             broadcaster_language: "es".into(),
@@ -270,6 +277,7 @@ impl Twitch {
         self.badge_failed.clear();
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::Twitch, cx));
         self.start_chat(cx);
+        self.watch_followers(cx);
         self.load_channel(cx);
         self.load_badges(cx);
         if fresh {
@@ -334,6 +342,42 @@ impl Twitch {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Añade a «Actividad» los seguidores que lleguen durante la sesión.
+    fn watch_followers(&mut self, cx: &mut Context<Self>) {
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let mut tracker = crate::followers::Tracker::default();
+            loop {
+                let request = this.update(cx, |this, _| {
+                    let alive = this.session == session && !this.expired;
+                    this.client.clone().zip(this.user.clone()).filter(|_| alive)
+                });
+                let Ok(Some((client, user))) = request else { break };
+                let result = blocking(move || client.followers(&user.id)).await;
+                let wait = if result.is_ok() { FOLLOWERS_EVERY } else { FOLLOWERS_RETRY };
+                let updated = this.update(cx, |this, cx| {
+                    if this.session != session {
+                        return;
+                    }
+                    match result {
+                        Ok(list) => {
+                            this.sync_tokens(cx);
+                            let fresh = tracker.fresh(list);
+                            let entries = fresh.into_iter().map(|f| activity::Entry::follow(Platform::Twitch, f.name));
+                            this.activity.update(cx, |a, cx| a.push(entries, cx));
+                        }
+                        Err(e) => this.api_error(e, cx),
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(wait).await;
+            }
+        })
+        .detach();
     }
 
     /// Valida el token (renovándolo si hace falta) y, opcionalmente, actualiza la clave de emisión.
@@ -553,6 +597,7 @@ impl Twitch {
     fn on_chat_batch(&mut self, events: impl IntoIterator<Item = ChatEvent>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
         let mut alerts = Vec::new();
+        let mut entries = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -571,6 +616,7 @@ impl Twitch {
                     for badge in &message.badges {
                         self.ensure_badge(badge, cx);
                     }
+                    entries.extend(activity_entry(&message));
                     let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
                     let message = to_message(message);
                     if let Some(event) = alert {
@@ -605,6 +651,9 @@ impl Twitch {
             }
         }
         flush(&self.chat, &mut lines, cx);
+        if !entries.is_empty() {
+            self.activity.update(cx, |a, cx| a.push(entries, cx));
+        }
         if !alerts.is_empty() {
             self.chat.update(cx, |c, cx| c.queue_twitch_alerts(alerts, cx));
         }
@@ -956,6 +1005,27 @@ fn alert_event(kind: NoticeKind) -> Option<TwitchAlertEvent> {
     }
 }
 
+/// Lo que un aviso del chat añade a «Actividad», si algo.
+fn activity_entry(message: &ChatMessage) -> Option<activity::Entry> {
+    let (kind, what) = message.notice.as_ref()?;
+    let kind = match kind {
+        NoticeKind::Subscription { renewal: false } => activity::Kind::Subscription,
+        NoticeKind::Subscription { renewal: true } => activity::Kind::Resubscription,
+        NoticeKind::Gift { bundled: false } => activity::Kind::Gift,
+        NoticeKind::Cheer => activity::Kind::Money,
+        NoticeKind::Raid => activity::Kind::Raid,
+        // Las de un regalo múltiple ya se cuentan en el total.
+        NoticeKind::Gift { bundled: true } | NoticeKind::Announcement | NoticeKind::Streak | NoticeKind::Other => return None,
+    };
+    Some(activity::Entry {
+        platform: Platform::Twitch,
+        kind,
+        who: message.display_name.clone(),
+        what: what.clone(),
+        note: if kind == activity::Kind::Money { crate::speech::without_cheers(&message.text) } else { message.text.clone() },
+    })
+}
+
 /// Mensaje de Twitch en el formato del chat combinado.
 fn to_message(m: ChatMessage) -> combined::Message {
     combined::Message {
@@ -974,7 +1044,7 @@ fn to_message(m: ChatMessage) -> combined::Message {
                 NoticeKind::Gift { .. } => AppIcon::Gift,
                 NoticeKind::Raid => AppIcon::Users,
                 NoticeKind::Streak => AppIcon::Flame,
-                NoticeKind::Other => AppIcon::Sparkles,
+                NoticeKind::Cheer | NoticeKind::Other => AppIcon::Sparkles,
             },
             text,
             color: 0xBF94FF,
@@ -1160,8 +1230,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive en la pestaña que se ha abierto en tu navegador.",
-                    "Authorize Midulive in the tab that opened in your browser.",
+                    "Autoriza NEXARA LIVE en la pestaña que se ha abierto en tu navegador.",
+                    "Authorize NEXARA LIVE in the tab that opened in your browser.",
                 )))
                 .child(
                     h_flex()

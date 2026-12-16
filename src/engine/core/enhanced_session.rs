@@ -77,6 +77,8 @@ impl Session {
     pub(super) fn canvas_encoders(&self) -> CanvasEncoders {
         [0, 1].map(|i| {
             let pipeline = self.pipelines[i].as_ref();
+            // La misma imagen que el principal, con su propio bitrate.
+            let youtube = (i == 0).then_some(self.pipelines[2].as_ref()).flatten();
             let recording = (i == 0).then_some(self.recording.as_ref()).flatten();
             let tracks: Vec<_> = self
                 .enhanced
@@ -86,14 +88,16 @@ impl Session {
                 .map(|t| (t.encoder.clone(), t.divisor, true))
                 .collect();
             let size = pipeline
+                .or(youtube)
                 .or(recording)
                 .map(|p| (p.info.width, p.info.height))
                 .or_else(|| self.enhanced.as_ref().and_then(|e| e.canvases[i]))?;
-            if pipeline.is_none() && recording.is_none() && tracks.is_empty() {
+            if pipeline.is_none() && youtube.is_none() && recording.is_none() && tracks.is_empty() {
                 return None;
             }
             let encoders = pipeline
                 .into_iter()
+                .chain(youtube)
                 .chain(recording)
                 .map(|p| (p.encoder.clone(), 1, false))
                 .chain(tracks)
@@ -958,6 +962,51 @@ pub(super) mod tests {
         engine.add_destination(&kick, &config).unwrap();
         assert_eq!(bitrates(), (8_000, 8_000));
         engine.stop_stream();
+        engine.shutdown();
+    }
+
+    /// Con YouTube aparte hay dos codificaciones: la suya y la que comparten los
+    /// demás. Ni Kick le baja el bitrate ni quitarlo afecta a los otros.
+    #[test]
+    fn separate_youtube_uses_exactly_two_encoders() {
+        let mut config = stream_config();
+        config.output.video_bitrate_kbps = 10_000;
+        config.output.youtube_separate = true;
+        config.output.youtube_bitrate_kbps = 17_000;
+        config.destinations.clear();
+        let mut servers = Vec::new();
+        for platform in [Platform::YouTube, Platform::Twitch, Platform::Kick] {
+            let (port, received) = fake_server();
+            let mut dest = Destination::new(platform);
+            (dest.server, dest.key, dest.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "a".into(), true);
+            config.destinations.push(dest);
+            servers.push(received);
+        }
+        let (engine, _preview) = Engine::new(&config);
+        engine.start_stream(&config).unwrap();
+        let kbps = || {
+            let guard = engine.inner.session.lock();
+            let pipelines = &guard.as_ref().unwrap().pipelines;
+            [0, 1, 2].map(|i| pipelines[i].as_ref().map(|p| p.encoder.bitrate_kbps()))
+        };
+        assert_eq!(kbps(), [Some(8_000), None, Some(17_000)]);
+        {
+            let guard = engine.inner.session.lock();
+            let [main, vertical] = guard.as_ref().unwrap().canvas_encoders();
+            assert_eq!(main.expect("lienzo principal").0.len(), 2);
+            assert!(vertical.is_none());
+        }
+        // A los tres les llega vídeo.
+        for received in &servers {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while received.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap().type_id != 9 {}
+        }
+        engine.remove_destination(config.destinations[0].id);
+        assert_eq!(kbps(), [Some(8_000), None, None]);
+        engine.add_destination(&config.destinations[0], &config).unwrap();
+        assert_eq!(kbps(), [Some(8_000), None, Some(17_000)]);
+        engine.stop_stream();
+        assert!(engine.inner.session.lock().is_none(), "al parar se sueltan las dos");
         engine.shutdown();
     }
 

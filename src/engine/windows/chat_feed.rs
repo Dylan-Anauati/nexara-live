@@ -375,6 +375,7 @@ fn feed_font(font: CountdownFont, bold: bool, size: f32) -> Font {
         CountdownFont::System | CountdownFont::Rounded => "Segoe UI",
         CountdownFont::Serif => "Cambria",
         CountdownFont::Mono => "Consolas",
+        CountdownFont::Technical => "Bahnschrift",
     };
     Font {
         family: family.into(),
@@ -447,6 +448,7 @@ fn message_card(
 
     let fills = fill.map(|(rgb, alpha)| (Rect::new(0.0, 0.0, w, h), rgb, alpha, style.bg_radius));
     let mut card = Card {
+        backdrop: None,
         size: (w, h),
         fills: fills.into_iter().collect(),
         images: Vec::new(),

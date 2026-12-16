@@ -149,6 +149,8 @@ pub(super) struct Card {
     pub size: (f32, f32),
     /// Drawn in order, before images and texts: (rect, rgb, alpha, radius).
     pub fills: Vec<(Rect, u32, f32, f32)>,
+    /// Picture over the background and under everything else: (image, radius).
+    pub backdrop: Option<(Image, f32)>,
     /// (image, rect, radius).
     pub images: Vec<(Image, Rect, f32)>,
     /// Each text with the top-left corner of its box.
@@ -163,7 +165,7 @@ impl Card {
     }
 
     pub fn draw(&self) -> Result<Image, String> {
-        let fills = self
+        let mut fills = self
             .fills
             .iter()
             .map(|&(rect, rgb, alpha, radius)| Paint::Fill {
@@ -172,6 +174,12 @@ impl Card {
                 alpha,
                 radius,
             });
+        let background = fills.next();
+        let backdrop = self.backdrop.iter().map(|(image, radius)| Paint::Image {
+            image,
+            rect: Rect::new(0.0, 0.0, self.size.0, self.size.1),
+            radius: *radius,
+        });
         let images = self
             .images
             .iter()
@@ -187,7 +195,13 @@ impl Card {
             x: *x,
             y: *y,
         });
-        let paints: Vec<Paint> = fills.chain(images).chain(texts).collect();
+        let paints: Vec<Paint> = background
+            .into_iter()
+            .chain(backdrop)
+            .chain(fills)
+            .chain(images)
+            .chain(texts)
+            .collect();
         let (w, h) = self.pixel_size();
         platform::text::draw_card(w, h, &paints, self.shadow)
     }
@@ -319,6 +333,7 @@ pub(super) fn chat_card(
     // A Super Chat keeps its own color, without transparency.
     let alpha = if chat.background.is_some() { 1.0 } else { 0.92 };
     let mut card = Card {
+        backdrop: None,
         size: (w, h),
         fills: vec![(
             Rect::new(0.0, 0.0, w, h),

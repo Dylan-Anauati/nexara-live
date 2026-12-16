@@ -1,6 +1,6 @@
 # gpui-pre 0.3.12 parcheado
 
-Copia de `gpui-pre` 0.3.12 (crates.io) con dos cambios de rendimiento. Sólo incluye lo
+Copia de `gpui-pre` 0.3.12 (crates.io) con dos cambios de rendimiento y una corrección. Sólo incluye lo
 necesario para compilar la librería (sin ejemplos, tests ni benchmarks). Archivos tocados:
 `src/tab_stop.rs`, `src/view.rs`, `src/window.rs` y `src/text_system/line_layout.rs`.
 
@@ -46,6 +46,12 @@ Ahora:
 Lo comprueban los tests `live_tick_only_rebuilds_the_live_stats` (sólo se rehacen las
 columnas que cambian) y `a_reused_dock_column_keeps_its_clicks` (una columna reutilizada
 mientras se rehace el panel sigue recibiendo clics y abre su menú).
+
+## 3. Zonas de control de la ventana en vistas cacheadas (`window.rs`)
+
+`reuse_paint` no copiaba `window_control_hitboxes`: en Windows, una barra de título dentro
+de una vista cacheada dejaba de arrastrar la ventana (y de minimizar, maximizar o cerrar)
+en los frames que la reutilizaban. Lo comprueba `a_reused_top_bar_still_drags_the_window`.
 
 ## Al actualizar gpui-kit
 

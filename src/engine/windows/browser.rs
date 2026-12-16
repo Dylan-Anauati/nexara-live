@@ -80,7 +80,7 @@ fn css_script(css: &str) -> String {
 fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("midulive")
+        .join("NexaraLive")
         .join("WebView2")
 }
 

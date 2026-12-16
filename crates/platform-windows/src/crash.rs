@@ -92,8 +92,8 @@ fn dump_on_crash() {
         let path = dir.join(format!("{PREFIX}{secs}-{pid}.dmp"));
         let exception = (CRASHED_THREAD.load(Ordering::SeqCst), EXCEPTION.load(Ordering::SeqCst).cast_const());
         match write_minidump(&path, Some(exception)) {
-            Ok(()) => log::error!("Midulive crashed; dump written to {}", path.display()),
-            Err(e) => log::error!("Midulive crashed; could not write a dump: {e}"),
+            Ok(()) => log::error!("NEXARA LIVE crashed; dump written to {}", path.display()),
+            Err(e) => log::error!("NEXARA LIVE crashed; could not write a dump: {e}"),
         }
     }
     if let Some(after) = AFTER.get() {

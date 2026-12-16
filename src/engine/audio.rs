@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK_FRAMES: usize = 1024;
-const CHANNELS: usize = 2;
+pub const CHANNELS: usize = 2;
 /// Latencia máxima acumulada por entrada antes de descartar (≈170 ms).
 const MAX_BUFFERED: usize = BLOCK_FRAMES * 8;
 const PRIME_LEVEL: usize = BLOCK_FRAMES * 2;
