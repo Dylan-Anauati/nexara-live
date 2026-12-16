@@ -12,8 +12,15 @@ use std::time::{Duration, Instant};
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK_FRAMES: usize = 1024;
 pub const CHANNELS: usize = 2;
-/// Latencia máxima acumulada por entrada antes de descartar (≈170 ms).
-const MAX_BUFFERED: usize = BLOCK_FRAMES * 8;
+/// Cuánto se espera, terminado un bloque, antes de mezclarlo. Las capturas
+/// entregan con retraso (WASAPI: paquetes de 10 ms leídos cada 10 ms, más la
+/// latencia del dispositivo): sin este margen el final de cada bloque aún no ha
+/// llegado, se rellena con silencio y todo suena robótico (47 huecos por
+/// segundo). El PTS no cambia: la sincronía con el vídeo es la misma.
+const CAPTURE_MARGIN: Duration = Duration::from_millis(60);
+/// Latencia máxima acumulada por entrada antes de descartar (≈256 ms): caben
+/// el adelanto del audio de los vídeos (110 ms), `CAPTURE_MARGIN` y un bloque.
+const MAX_BUFFERED: usize = BLOCK_FRAMES * 12;
 const PRIME_LEVEL: usize = BLOCK_FRAMES * 2;
 /// Desfase máximo absorbido como flujo continuo (25 ms = 1200 muestras):
 /// evita insertar ceros o recortar muestras por el jitter de los relojes de captura.
@@ -729,7 +736,7 @@ impl Mixer {
                 let mut index = 0;
                 let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
                 loop {
-                    let deadline = boundary(index + 1);
+                    let deadline = boundary(index + 1) + CAPTURE_MARGIN;
                     let now = Instant::now();
                     if deadline > now {
                         std::thread::sleep(deadline - now);
@@ -742,7 +749,7 @@ impl Mixer {
                     let discontinuity = now.saturating_duration_since(deadline) > Duration::from_millis(250);
                     if discontinuity {
                         // Se retoma el último bloque completo, incluso tras la suspensión del Mac.
-                        let elapsed = now.saturating_duration_since(origin).as_nanos();
+                        let elapsed = now.saturating_duration_since(origin + CAPTURE_MARGIN).as_nanos();
                         index = ((elapsed * u128::from(SAMPLE_RATE) / block_ns) as u64).saturating_sub(1);
                     }
                     mixer.process(&mut mix, boundary(index), discontinuity);
@@ -1025,6 +1032,30 @@ mod tests {
             let mut resumed = [0.; 128];
             input.mix_into(&mut resumed, resume);
             assert!(resumed[0].abs() < 1e-6 && (resumed[126] - 0.9).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn late_wasapi_packets_leave_no_holes_in_the_mix() {
+        // Paquetes de 10 ms, leídos cada 11 ms, de un dispositivo con 15 ms de
+        // latencia: cada bloque se mezcla cuando lo hace el hilo de audio.
+        let input = AudioInput::default();
+        let origin = Instant::now();
+        let ms = Duration::from_millis;
+        let (mut packet, mut poll) = (0u32, ms(2));
+        for block in 0..400 {
+            let mixed_at = sample_duration((block + 1) * BLOCK_FRAMES) + CAPTURE_MARGIN;
+            while poll <= mixed_at {
+                while ms(10) * (packet + 1) + ms(15) <= poll {
+                    input.push_interleaved(&[0.5; 480], 1, Some(origin + ms(10) * packet));
+                    packet += 1;
+                }
+                poll += ms(11);
+            }
+            let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+            input.mix_into(&mut mix, origin + sample_duration(block * BLOCK_FRAMES));
+            let holes = mix.iter().filter(|v| (**v - 0.5).abs() > 1e-6).count();
+            assert_eq!(holes, 0, "hueco en el bloque {block}");
         }
     }
 

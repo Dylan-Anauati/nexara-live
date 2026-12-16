@@ -2165,6 +2165,8 @@ pub struct Config {
     pub scenes: Vec<Scene>,
     pub active_scene: u64,
     pub ui: UiSettings,
+    /// Título y categoría del último directo.
+    pub live_info: LiveInfo,
     /// Cuenta de Twitch conectada con «Conectar con Twitch».
     pub twitch: Option<TwitchAccount>,
     /// Canal de YouTube conectado con «Conectar con YouTube».
@@ -2175,6 +2177,9 @@ pub struct Config {
     pub twitch_client: String,
     /// Canal de Kick cuyo chat y actividad se muestran (ver `crate::kick`).
     pub kick_channel: String,
+    /// App y cuenta de Kick con las que se cambian título y categoría.
+    pub kick_client: KickClient,
+    pub kick: Option<KickAccount>,
     /// Token de StreamElements con el que llegan las donaciones (ver `crate::tips`).
     pub streamelements_token: String,
     /// Las alertas del directo; las fuentes «Alertas» llevan una copia.
@@ -2232,6 +2237,22 @@ pub struct YouTubeClient {
     pub secret: String,
 }
 
+/// App propia de kick.com/settings/developer, pegada en Ajustes → Emisión.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KickClient {
+    pub id: String,
+    pub secret: String,
+}
+
+/// Sesión de Kick (OAuth), para cambiar el título y la categoría.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KickAccount {
+    pub slug: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
 /// Sesión de YouTube (OAuth de Google). Se guarda con permisos 600, como el resto.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct YouTubeAccount {
@@ -2258,6 +2279,23 @@ pub struct TwitchAccount {
     pub display_name: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+/// Lo último que se puso en la ventana «Título y categoría» (ver `ui::go_live`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveInfo {
+    pub title: String,
+    /// Id de categoría de YouTube («20»: Videojuegos).
+    pub youtube_category: String,
+    /// `public`, `unlisted` o `private`.
+    pub youtube_privacy: String,
+}
+
+impl Default for LiveInfo {
+    fn default() -> Self {
+        Self { title: String::new(), youtube_category: "20".into(), youtube_privacy: "public".into() }
+    }
 }
 
 /// Preferencias de la ventana que se recuerdan entre sesiones.
@@ -2380,11 +2418,14 @@ impl Default for Config {
             scenes: vec![scene],
             active_scene,
             ui: UiSettings::default(),
+            live_info: LiveInfo::default(),
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
             twitch_client: String::new(),
             kick_channel: String::new(),
+            kick_client: KickClient::default(),
+            kick: None,
             streamelements_token: String::new(),
             alerts: TwitchAlertStyle::everywhere(),
             mouse_buttons: Vec::new(),

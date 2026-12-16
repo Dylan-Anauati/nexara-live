@@ -6,6 +6,7 @@
 use super::clipboard::{self, Clip};
 use super::dialogs;
 use super::floating;
+use super::go_live::{self, GoLive};
 use super::history::{self, History};
 use super::palette;
 use super::settings;
@@ -13,6 +14,7 @@ use super::simple::{self, Slot};
 use super::chat::Chat;
 use super::activity::{self, Activity};
 use super::kick::Kick;
+use super::kick_account::KickAccount;
 use super::live_panel::LivePanel;
 use super::tips::Tips;
 use super::meters::{self, Meters};
@@ -189,6 +191,7 @@ pub struct MainView {
     pub youtube: Entity<YouTube>,
     /// Chat y actividad de Kick.
     pub kick: Entity<Kick>,
+    pub kick_account: Entity<KickAccount>,
     /// Donaciones de StreamElements.
     pub tips: Entity<Tips>,
     /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
@@ -199,6 +202,8 @@ pub struct MainView {
     pub editing: Canvas,
     /// Espectadores en directo según cada plataforma (`None`: sin dato).
     pub viewers: Viewers,
+    /// Ventana «Título y categoría», mientras está abierta.
+    pub(super) go_live: WeakEntity<GoLive>,
     /// Se notifica cada segundo (CPU, memoria y fps de la barra de estado). El
     /// resto de vistas sólo se repinta si cambia algo más (ver `tick`).
     pub ticker: Entity<Ticker>,
@@ -294,6 +299,7 @@ impl MainView {
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone(), activity.clone()));
         let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone(), activity.clone()));
         let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
+        let kick_account = cx.new(|_| KickAccount::new(weak.clone()));
         let tips = cx.new(|_| Tips::new(activity.clone()));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
@@ -330,11 +336,13 @@ impl MainView {
             twitch,
             youtube,
             kick,
+            kick_account,
             tips,
             updater,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
+            go_live: WeakEntity::new_invalid(),
             ticker,
             preview_signal,
             live_signal,
@@ -1552,7 +1560,7 @@ impl MainView {
         }
         let problems = self.preflight();
         if problems.is_empty() {
-            self.start_stream(window, cx);
+            self.ask_info_and_start(window, cx);
             return;
         }
         let detail = problems.iter().map(|p| format!("• {p}")).collect::<Vec<_>>().join("\n");
@@ -1565,10 +1573,18 @@ impl MainView {
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                this.update_in(cx, |m, window, cx| m.start_stream(window, cx)).ok();
+                this.update_in(cx, |m, window, cx| m.ask_info_and_start(window, cx)).ok();
             }
         })
         .detach();
+    }
+
+    /// Pide título y categoría y emite al confirmar; sin cuentas conectadas no
+    /// hay dónde ponerlos y empieza directamente.
+    fn ask_info_and_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !go_live::open(self, true, window, cx) {
+            self.start_stream(window, cx);
+        }
     }
 
     /// Inicia la emisión sin más comprobaciones.
@@ -1816,6 +1832,8 @@ impl Shell {
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
         let (kick, channel) = main.read_with(cx, |m, _| (m.kick.clone(), m.config.kick_channel.clone()));
         kick.update(cx, |k, cx| k.follow(&channel, false, cx));
+        let (kick_account, saved) = main.read_with(cx, |m, _| (m.kick_account.clone(), m.config.kick.clone()));
+        kick_account.update(cx, |k, cx| k.start(saved, cx));
         let (tips, token) = main.read_with(cx, |m, _| (m.tips.clone(), m.config.streamelements_token.clone()));
         tips.update(cx, |t, cx| t.follow(&token, false, cx));
         let updater = main.read(cx).updater.clone();
@@ -4559,7 +4577,29 @@ impl Dock {
                     }));
                 body.child(div().w_full().debug_selector(|| "resync-stream".into()).child(resync))
             })
-            .child(record)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(record))
+                    .child(
+                        Button::new("go-live-info")
+                            .outline()
+                            .icon(AppIcon::Pencil.icon())
+                            .tooltip(tr("Título y categoría", "Title and category"))
+                            .on_click(on(main, |m, _: &ClickEvent, window, cx| {
+                                if !go_live::open(m, false, window, cx) {
+                                    window.push_notification(
+                                        Notification::info(tr(
+                                            "Conecta Twitch o YouTube en Ajustes → Emisión y activa su destino",
+                                            "Connect Twitch or YouTube in Settings → Stream and enable its destination",
+                                        )),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+            )
             .when(!simple, |body| body.child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu)))
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))

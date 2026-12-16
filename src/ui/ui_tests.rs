@@ -438,6 +438,29 @@ fn source_editing_flow(cx: &mut TestAppContext) {
     });
 }
 
+/// Con una cuenta conectada, iniciar pide antes título y categoría y no emite.
+#[gpui_kit::test]
+fn starting_asks_for_title_and_category(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            for dest in &mut m.config.destinations {
+                dest.enabled = matches!(dest.platform, Platform::Twitch | Platform::YouTube | Platform::Kick);
+                dest.key = "clave".into();
+            }
+            m.twitch.clone().update(cx, |t, cx| t.fake_session(cx));
+            m.youtube.clone().update(cx, |y, cx| y.fake_session(cx));
+            m.kick_account.clone().update(cx, |k, cx| k.fake_session(cx));
+            assert!(super::go_live::open(m, true, window, cx));
+            assert!(!m.engine.is_streaming(), "no emite hasta confirmar");
+        });
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn stream_requires_a_configured_destination(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
