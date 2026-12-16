@@ -7,6 +7,7 @@
 //! se suman.
 
 use super::api::{self, Client};
+use crate::followers::Tracker;
 use crate::i18n::tr;
 use crossbeam_channel::{Receiver, Sender};
 use serde_json::Value;
@@ -27,6 +28,8 @@ const SLOW: Duration = Duration::from_secs(12);
 const HISTORY: usize = 20;
 /// Cada cuánto se leen los espectadores del directo (1 unidad de cuota).
 const VIEWERS_EVERY: Duration = Duration::from_secs(60);
+/// Cada cuánto se buscan suscriptores nuevos durante el directo (1 unidad de cuota).
+const SUBSCRIBERS_EVERY: Duration = Duration::from_secs(180);
 /// Mientras se sigue un directo, cada cuánto se buscan otros (el vertical suele
 /// arrancar unos segundos después que el horizontal; 1 unidad de cuota)…
 const REFIND_EVERY: Duration = Duration::from_secs(30);
@@ -45,8 +48,8 @@ const BURST_UNITS: f64 = 600.0;
 const READ_COST: f64 = 5.0;
 /// Enviar un mensaje (`liveChatMessages.insert`).
 const SEND_COST: f64 = 50.0;
-/// Lo que gastan por hora, aparte de leer, los espectadores (60) y las
-/// búsquedas de otros directos (12), con margen.
+/// Lo que gastan por hora, aparte de leer, los espectadores (60), los
+/// suscriptores (20) y las búsquedas de otros directos (12), con margen.
 const OVERHEAD_PER_HOUR: f64 = 100.0;
 
 /// Presupuesto de cuota: un saldo que se repone al ritmo que permite cubrir
@@ -122,6 +125,10 @@ pub enum Event {
     Status(Status),
     Message(Message),
     Notice(String),
+    /// Miembro nuevo del canal o, con `gift`, membresías regaladas.
+    Member { name: String, text: String, gift: bool },
+    /// Se ha suscrito (gratis) al canal.
+    Subscriber(String),
     /// Un usuario ha sido baneado: se borran sus mensajes.
     Banned(String),
     /// Error al enviar un mensaje.
@@ -165,7 +172,7 @@ pub fn connect(client: Arc<Client>, events: async_channel::Sender<Event>) -> Cha
         .name("youtube-chat".into())
         .spawn(move || {
             let quota = Quota::new(Instant::now());
-            Poller { client, events, outgoing: rx, stop, look_now, seen: Seen::default(), errored: false, quota }.run()
+            Poller { client, events, outgoing: rx, stop, look_now, seen: Seen::default(), errored: false, quota, subscribers: Tracker::default() }.run()
         });
     if let Err(e) = spawned {
         log::error!("Chat de YouTube: no se pudo crear su hilo: {e}");
@@ -207,6 +214,7 @@ struct Poller {
     errored: bool,
     quota: Quota,
     look_now: Arc<AtomicBool>,
+    subscribers: Tracker,
 }
 
 enum Wait {
@@ -367,6 +375,7 @@ impl Poller {
         add_chats(&mut chats, broadcasts);
         self.emit_status(&chats);
         let mut viewers_at: Option<Instant> = None;
+        let mut subscribers_at: Option<Instant> = None;
         let mut found_at = Instant::now();
         let following_since = Instant::now();
         loop {
@@ -382,6 +391,18 @@ impl Poller {
                         Ok(viewers) => self.emit(Event::Viewers(viewers)),
                         Err(e) => log::warn!("YouTube: no se pudieron leer los espectadores: {e:#}"),
                     }
+                }
+            }
+            if subscribers_at.is_none_or(|t| t.elapsed() >= SUBSCRIBERS_EVERY) {
+                subscribers_at = Some(Instant::now());
+                self.quota.spend(1.0, Instant::now());
+                match self.client.subscribers() {
+                    Ok(list) => {
+                        for subscriber in self.subscribers.fresh(list) {
+                            self.emit(Event::Subscriber(subscriber.name));
+                        }
+                    }
+                    Err(e) => log::warn!("YouTube: no se pudieron leer los suscriptores: {e:#}"),
                 }
             }
             let refind = if following_since.elapsed() < REFIND_WINDOW { REFIND_EVERY } else { REFIND_LATER };
@@ -554,7 +575,10 @@ pub fn parse_item(item: &Value) -> Option<Event> {
             let comment = text(&snippet["memberMilestoneChatDetails"]["userComment"]);
             if comment.is_empty() { Some(Event::Notice(format!("{name}: {display}"))) } else { Some(message(comment, None)) }
         }
-        "newSponsorEvent" | "membershipGiftingEvent" | "giftMembershipReceivedEvent" => {
+        kind @ ("newSponsorEvent" | "membershipGiftingEvent") => {
+            (!display.is_empty()).then(|| Event::Member { name, text: display, gift: kind == "membershipGiftingEvent" })
+        }
+        "giftMembershipReceivedEvent" => {
             (!display.is_empty()).then(|| Event::Notice(format!("{name}: {display}")))
         }
         "userBannedEvent" => {

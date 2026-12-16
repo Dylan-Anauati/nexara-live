@@ -166,13 +166,13 @@ fn live_tick_only_rebuilds_the_live_stats(cx: &mut TestAppContext) {
     let counter = app_changes.clone();
     let _sub = cx.update(|cx| cx.observe(&main, move |_, _| counter.set(counter.get() + 1)));
     let (dock, status) = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
-    let [scenes, sources, mixer, dests, controls] = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
+    let [scenes, sources, mixer, dests, activity, controls] = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
     main.update(cx, |m, cx| m.tick(cx));
     draw(cx);
     assert_eq!(shell.read_with(cx, |shell, cx| shell.dock_renders(cx)), (dock + 1, status + 1), "panel y barra de estado");
     assert_eq!(
         shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx)),
-        [scenes, sources, mixer, dests + 1, controls + 1],
+        [scenes, sources, mixer, dests + 1, activity, controls + 1],
         "del panel, sólo destinos y controles",
     );
     assert_eq!(app_changes.get(), 0, "sin avisar a toda la ventana");
@@ -354,7 +354,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..6 {
+    for tab in 0..7 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);
@@ -653,12 +653,12 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
         f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
     };
     // Cada panel ocupa su columna menos 4 + 4 px de separación.
-    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"].into_iter().enumerate() {
+    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Actividad", "Controles"].into_iter().enumerate() {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
         assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
     }
     // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[5] - 32., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);
@@ -886,6 +886,63 @@ fn twitch_client_is_set_from_settings(cx: &mut TestAppContext) {
     main.read_with(&cx, |m, _| assert_eq!(m.config.twitch_client, "abc123"));
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Ajustes → Alertas: se activan en todas las escenas y lo que se cambia llega a todas.
+#[gpui_kit::test]
+fn alerts_are_customized_from_settings(cx: &mut TestAppContext) {
+    use crate::config::{Scene, TwitchAlertEvent};
+    let (handle, main) = open(cx);
+    main.update(cx, |m, cx| {
+        m.config.scenes.push(Scene::new("Otra"));
+        m.scene_changed(cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, settings::ALERTS_TAB, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let click = |cx: &mut gpui_kit::VisualTestContext, name: &'static str| {
+        let target = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}")).center();
+        cx.simulate_click(target, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| frame(window, cx));
+    };
+    #[cfg(windows)]
+    assert!(cx.debug_bounds("alert-preview").is_some(), "vista previa dibujada");
+    click(&mut cx, "alerts-show");
+    main.read_with(&cx, |m, _| assert!(m.config.scenes.iter().all(|s| s.sources.iter().filter(|s| s.kind.is_alerts()).count() == 1)));
+    // El estilo táctico cambia todas y se puede volver a lo anterior.
+    let before = main.read_with(&cx, |m, _| m.config.alerts.clone());
+    click(&mut cx, "alerts-tactical");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.alerts, crate::config::TwitchAlertStyle::tactical()));
+    click(&mut cx, "alerts-undo");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.alerts, before));
+    assert!(cx.debug_bounds("alerts-undo").is_none());
+    // Donaciones: el texto principal cambia en los ajustes y en cada escena.
+    click(&mut cx, "alert-kind-7");
+    // El campo queda más abajo: se desplaza el cuerpo de Ajustes.
+    let preview = cx.debug_bounds("alert-kind-7").unwrap().center();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: preview,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-300.))),
+        ..Default::default()
+    });
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "alert-title");
+    cx.simulate_input("!");
+    main.read_with(&cx, |m, _| {
+        let title = &m.config.alerts.look(TwitchAlertEvent::Money).title;
+        assert!(title.contains('!') && title.contains("nombre"), "{title}");
+        assert!(!m.config.alerts.look(TwitchAlertEvent::Follow).title.contains('!'), "sólo el tipo elegido");
+        for source in m.config.scenes.iter().flat_map(|s| &s.sources).filter(|s| s.kind.is_alerts()) {
+            assert_eq!(source.kind, SourceKind::TwitchAlerts(m.config.alerts.clone()));
+        }
+    });
+    main.update(&mut cx, |m, cx| m.show_alerts(false, cx));
+    main.read_with(&cx, |m, _| assert!(!m.config.has_alerts_source()));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

@@ -4,6 +4,8 @@ use super::main_view::{MainView, on};
 use super::twitch::lucide;
 use super::{AppIcon, palette};
 use crate::i18n::tr;
+use crate::kick::Status as KickStatus;
+use crate::tips::Status as TipsStatus;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl,
@@ -35,12 +37,19 @@ pub struct SettingsView {
     expanded: Option<u64>,
     dests: Vec<DestInputs>,
     bitrate: Entity<InputState>,
+    youtube_bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Client ID de Twitch.
     twitch_client: Entity<InputState>,
+    /// Canal de Kick.
+    kick_channel: Entity<InputState>,
+    /// Token de StreamElements.
+    streamelements: Entity<InputState>,
+    /// Sección «Alertas».
+    alerts: Entity<super::alerts::AlertsView>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -67,9 +76,11 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let config = m.config.clone();
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
+    let kick = m.kick.clone();
+    let tips = m.tips.clone();
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
+        let mut view = SettingsView::new(main, twitch, youtube, kick, tips, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
         view.expanded = expanded;
         view
@@ -89,7 +100,9 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     });
 }
 
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 7;
+/// Índice de la sección «Alertas».
+pub const ALERTS_TAB: usize = 5;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 const NAV_WIDTH: f32 = 208.;
@@ -103,6 +116,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Vídeo", "Video"),
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
+        tr("Alertas", "Alerts"),
         tr("General", "General"),
     ]
 }
@@ -115,6 +129,7 @@ fn section_lead(ix: usize) -> &'static str {
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
+        ALERTS_TAB => tr("Avisos de seguidores, suscripciones y donaciones en el directo.", "On-stream alerts for followers, subscriptions and donations."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
 }
@@ -126,6 +141,7 @@ fn section_icon(ix: usize) -> Icon {
         2 => AppIcon::Monitor.icon(),
         3 => AppIcon::Volume.icon(),
         4 => AppIcon::Record.icon(),
+        ALERTS_TAB => AppIcon::Sparkles.icon(),
         _ => lucide("settings"),
     }
 }
@@ -193,7 +209,7 @@ impl Render for SettingsNav {
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
             }))
             .child(div().flex_1())
-            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Midulive ", env!("CARGO_PKG_VERSION"))))
+            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("NEXARA LIVE ", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -202,6 +218,8 @@ impl SettingsView {
         main: Entity<MainView>,
         twitch: Entity<super::twitch::Twitch>,
         youtube: Entity<super::youtube::YouTube>,
+        kick: Entity<super::kick::Kick>,
+        tips: Entity<super::tips::Tips>,
         live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
         window: &mut Window,
@@ -216,6 +234,8 @@ impl SettingsView {
             }),
             cx.observe(&twitch, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
+            cx.observe(&kick, |_, _, cx| cx.notify()),
+            cx.observe(&tips, |_, _, cx| cx.notify()),
             // Estado de Enhanced Broadcasting durante el directo.
             cx.observe(&live, |_, _, cx| cx.notify()),
             // Al cerrar Ajustes deja de esperar el botón del ratón que se iba a asignar.
@@ -241,6 +261,22 @@ impl SettingsView {
                         m.settings_changed(cx);
                     });
                 }
+            }
+        }));
+        let youtube_bitrate = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.output.youtube_bitrate_kbps.to_string()).placeholder("17000")
+        });
+        subs.push(cx.subscribe(&youtube_bitrate, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) {
+                return;
+            }
+            if let Ok(kbps) = state.read(cx).value().trim().parse::<u32>()
+                && (200..=Platform::YouTube.max_bitrate_kbps()).contains(&kbps)
+            {
+                this.main.update(cx, |m, cx| {
+                    m.config.output.youtube_bitrate_kbps = kbps;
+                    m.settings_changed(cx);
+                });
             }
         }));
         let vertical_bitrate = cx.new(|cx| {
@@ -293,6 +329,40 @@ impl SettingsView {
             }));
             state
         });
+        let kick_channel =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.kick_channel.clone()).placeholder("kick.com/…"));
+        subs.push(cx.subscribe(&kick_channel, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = state.read(cx).value().trim().to_string();
+                // Fuera de `main.update`: quitar el chat anterior puede tocar `MainView`.
+                let kick = this.main.read(cx).kick.clone();
+                kick.update(cx, |k, cx| k.follow(&value, true, cx));
+                this.main.update(cx, |m, cx| {
+                    if m.config.kick_channel.is_empty() && !value.is_empty() {
+                        m.config.ui.twitch_panel = true;
+                    }
+                    m.config.kick_channel = value;
+                    m.settings_changed(cx);
+                });
+            }
+        }));
+        let alerts = cx.new(|cx| super::alerts::AlertsView::new(main.clone(), config.alerts.clone(), window, cx));
+        let streamelements = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.streamelements_token.clone())
+                .placeholder("JWT Token")
+                .masked(true)
+        });
+        subs.push(cx.subscribe(&streamelements, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = state.read(cx).value().trim().to_string();
+                this.main.update(cx, |m, cx| {
+                    m.tips.update(cx, |t, cx| t.follow(&value, true, cx));
+                    m.config.streamelements_token = value;
+                    m.settings_changed(cx);
+                });
+            }
+        }));
         let twitch_client =
             cx.new(|cx| InputState::new(window, cx).default_value(config.twitch_client.clone()).placeholder("Client ID"));
         subs.push(cx.subscribe(&twitch_client, |this: &mut Self, state, ev: &InputEvent, cx| {
@@ -310,10 +380,14 @@ impl SettingsView {
             expanded: None,
             dests: Vec::new(),
             bitrate,
+            youtube_bitrate,
             vertical_bitrate,
             record_dir,
             youtube_client,
             twitch_client,
+            kick_channel,
+            streamelements,
+            alerts,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -481,13 +555,13 @@ pub fn mic_choices(
 }
 
 /// Selector desplegable de una opción entre varias.
-fn choice<T: Clone + PartialEq + 'static>(
+pub(super) fn choice<T: Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
     main: &Entity<MainView>,
     options: Vec<(String, T)>,
     current: T,
     disabled: bool,
-    apply: fn(&mut MainView, T, &mut Context<MainView>),
+    apply: impl Fn(&mut MainView, T, &mut Context<MainView>) + Clone + 'static,
 ) -> AnyElement {
     let label = options.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_else(|| "—".into());
     let button = Button::new(id).outline().small().label(label).dropdown_caret(true);
@@ -498,7 +572,7 @@ fn choice<T: Clone + PartialEq + 'static>(
     button
         .dropdown_menu(move |mut menu, _, _| {
             for (label, value) in options.iter().cloned() {
-                let weak = weak.clone();
+                let (weak, apply) = (weak.clone(), apply.clone());
                 let checked = value == current;
                 menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
                     weak.update(cx, |m, cx| apply(m, value.clone(), cx)).ok();
@@ -525,12 +599,12 @@ fn card(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
 }
 
 /// Grupo de ajustes: su título y la tarjeta con sus filas.
-fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
+pub(super) fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
     v_flex().gap_2().child(group_title(title, cx)).child(card(rows, cx))
 }
 
 /// Fila de un ajuste: el nombre y su explicación a la izquierda, el control a la derecha.
-fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
+pub(super) fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
     h_flex()
         .gap_6()
         .px_4()
@@ -542,7 +616,7 @@ fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl
 }
 
 /// Fila de un ajuste con un control ancho (una ruta, por ejemplo): va debajo del nombre.
-fn row_stacked(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
+pub(super) fn row_stacked(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
     v_flex().gap_2p5().px_4().py_3().child(row_label(label, hint, cx)).child(control).into_any_element()
 }
 
@@ -563,7 +637,7 @@ fn labeled(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
 }
 
 /// Nota bajo un grupo.
-fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
+pub(super) fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
     div().px_1().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
 }
 
@@ -662,9 +736,9 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
         )
         .child(hint(tr(
-            "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+            "NEXARA LIVE codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
              tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-            "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+            "NEXARA LIVE encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
              together: your viewers pick a quality without relying on Twitch transcoding.",
         )))
         .when(dest.enhanced, |el| {
@@ -778,6 +852,21 @@ impl SettingsView {
                 "A second YouTube stream, with its own key, that gets the vertical canvas",
             ))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_vertical(Platform::YouTube, window, cx)));
+        let tips = main.read(cx).tips.read(cx);
+        let muted = cx.theme().muted_foreground;
+        let (tips_text, tips_color) = match &tips.status {
+            _ if !tips.is_set() => (
+                tr(
+                    "En streamelements.com, pulsa tu avatar, elige tu canal y copia el «JWT Token». No lo compartas: da acceso a tu cuenta.",
+                    "On streamelements.com, click your avatar, choose your channel and copy the “JWT Token”. Don't share it: it gives access to your account.",
+                )
+                .to_string(),
+                muted,
+            ),
+            TipsStatus::Connecting => (tr("Conectando…", "Connecting…").into(), muted),
+            TipsStatus::Connected => (tr("Conectado", "Connected").into(), palette::ok()),
+            TipsStatus::Error(error) => (error.clone(), palette::warn()),
+        };
         let cx: &App = cx;
         v_flex()
             .gap_6()
@@ -792,6 +881,21 @@ impl SettingsView {
                     )
                     .child(card(rows, cx))
                     .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
+            )
+            .child(
+                group(
+                    tr("Donaciones", "Donations"),
+                    [row_stacked(
+                        "StreamElements",
+                        Some(tr("Las donaciones aparecen en el panel Actividad.", "Donations show up in the Activity panel.")),
+                        div()
+                            .debug_selector(|| "streamelements-token".into())
+                            .child(Input::new(&self.streamelements).small().mask_toggle()),
+                        cx,
+                    )],
+                    cx,
+                )
+                .child(footnote(tips_text, cx).text_color(tips_color)),
             )
             .child(
                 group(
@@ -854,6 +958,7 @@ impl SettingsView {
         // Las cuentas se vinculan al destino principal de su plataforma.
         let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
         let linked = primary && dest.platform == Platform::Twitch;
+        let linked_kick = primary && dest.platform == Platform::Kick;
         let linked_youtube = primary && dest.platform == Platform::YouTube;
         // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
         let extra = !custom && !primary;
@@ -947,6 +1052,30 @@ impl SettingsView {
                     ))
                 })
                 .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when(linked_kick, |el| {
+                    let k = m.kick.read(cx);
+                    let (text, color) = match &k.status {
+                        _ if k.channel.is_empty() => (
+                            tr(
+                                "Escribe tu canal para ver su chat y su actividad, sin iniciar sesión. Desde aquí no se puede responder.",
+                                "Enter your channel to see its chat and activity, no sign-in needed. You can't reply from here.",
+                            )
+                            .to_string(),
+                            muted,
+                        ),
+                        KickStatus::Connecting => (tr("Conectando al chat…", "Connecting to chat…").into(), muted),
+                        KickStatus::Connected => (tr("Chat conectado", "Chat connected").into(), palette::ok()),
+                        KickStatus::Error(error) => (error.clone(), palette::warn()),
+                    };
+                    el.child(labeled(
+                        tr("Canal de Kick", "Kick channel"),
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().debug_selector(|| "kick-channel".into()).child(Input::new(&self.kick_channel).small()))
+                            .child(div().text_xs().text_color(color).child(text)),
+                        cx,
+                    ))
+                })
                 .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
                 .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
                 .when(!key_from_account, |el| {
@@ -1076,6 +1205,21 @@ impl SettingsView {
                         tr("Bitrate (kbps)", "Bitrate (kbps)"),
                         Some("1080p30: 4500–6000 · 1080p60: 6000–9000 · 720p30: 2500–4000"),
                         Input::new(&self.bitrate).small().w(px(120.)),
+                        cx,
+                    ),
+                    row(
+                        tr("YouTube aparte (kbps)", "Separate YouTube (kbps)"),
+                        Some(tr(
+                            "YouTube recibe su propio vídeo con este bitrate y los demás comparten el de arriba. Suma una codificación y más subida. 1080p60: 17000.",
+                            "YouTube gets its own video at this bitrate and the rest share the one above. Adds one encode and more upload. 1080p60: 17000.",
+                        )),
+                        h_flex()
+                            .gap_2()
+                            .when(out.youtube_separate, |el| el.child(Input::new(&self.youtube_bitrate).small().w(px(120.))))
+                            .child(Switch::new("youtube-separate").checked(out.youtube_separate).on_change(on(main, |m, on: &bool, _, cx| {
+                                m.config.output.youtube_separate = *on;
+                                m.settings_changed(cx);
+                            }))),
                         cx,
                     ),
                     row(
@@ -1323,13 +1467,13 @@ impl SettingsView {
                     tr("Audio del sistema", "System audio"),
                     Some(if cfg!(windows) {
                         tr(
-                            "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
-                            "Captures what plays on this PC. Midulive's own audio is left out.",
+                            "Captura lo que suena en el equipo. El audio de NEXARA LIVE se excluye.",
+                            "Captures what plays on this PC. NEXARA LIVE's own audio is left out.",
                         )
                     } else {
                         tr(
-                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de NEXARA LIVE se excluye.",
+                            "Captures what plays on the Mac (needs the screen recording permission). NEXARA LIVE's own audio is left out.",
                         )
                     }),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
@@ -1542,6 +1686,7 @@ impl SettingsView {
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
         let hide_notifications = m.config.hide_notifications;
+        let hide_window = m.config.ui.hide_window;
         let check_updates = m.config.check_updates;
         v_flex()
             .gap_6()
@@ -1563,6 +1708,17 @@ impl SettingsView {
                         Switch::new("hide-notifications")
                             .checked(hide_notifications)
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
+                        cx,
+                    )),
+                    cfg!(windows).then(|| row(
+                        tr("Ocultar esta app de las capturas", "Hide this app from captures"),
+                        Some(tr(
+                            "La ventana no sale en el directo ni en las grabaciones, y tampoco en las capturas de otros programas. Tú la sigues viendo.",
+                            "The window stays out of your stream and recordings, and out of other apps' captures too. You still see it.",
+                        )),
+                        Switch::new("hide-window")
+                            .checked(hide_window)
+                            .on_change(on(main, |m, on: &bool, window, cx| m.set_hide_window(*on, window, cx))),
                         cx,
                     )),
                     // Windows has no notification filter for screen captures: point to Do Not Disturb instead.
@@ -1606,8 +1762,8 @@ impl SettingsView {
                         el.child(
                             notice(
                                 tr(
-                                    "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema.",
-                                    "Accessibility permission missing: turn it on for Midulive in System Settings.",
+                                    "Falta el permiso de Accesibilidad: actívalo para NEXARA LIVE en Ajustes del Sistema.",
+                                    "Accessibility permission missing: turn it on for NEXARA LIVE in System Settings.",
                                 ),
                                 cx,
                             )
@@ -1702,6 +1858,7 @@ impl Render for SettingsView {
             2 => self.video_tab(cx),
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
+            ALERTS_TAB => div().child(self.alerts.clone()),
             _ => self.mouse_tab(cx),
         };
         let theme = cx.theme();

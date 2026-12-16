@@ -317,7 +317,7 @@ fn staging_dir(app: &Path) -> PathBuf {
     // Sin forma de comparar volúmenes, se prepara junto a la app.
     #[cfg(not(unix))]
     let device = |_: &Path| None::<u64>;
-    if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("Midulive/Update")) {
+    if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("NexaraLive/Update")) {
         let _ = std::fs::create_dir_all(&cache);
         if device(&cache).is_some() && device(&cache) == device(parent) {
             return cache;
@@ -656,7 +656,7 @@ fn reopen(app: &Path) -> i32 {
 }
 
 fn failure_marker() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("Midulive/update-failed.txt"))
+    Some(dirs::cache_dir()?.join("NexaraLive/update-failed.txt"))
 }
 
 /// Por qué falló la última instalación, si falló (sólo se cuenta una vez).

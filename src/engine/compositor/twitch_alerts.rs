@@ -85,11 +85,11 @@ impl Compositor {
 
     /// Hay una alerta que pintar (o que se está yendo).
     pub fn shows_twitch_alert(&self) -> bool {
-        self.alert.shown(self.clock).is_some()
+        self.alert.shown(self.clock).is_some_and(|(alert, _)| alert.test || !alert.everywhere)
     }
 
-    pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle) {
-        let shown = self.alert.shown(self.clock).filter(|(alert, _)| alert.test || style.shows(alert.event));
+    pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle, shared: &mut Vec<Layer>) {
+        let shown = self.alert.shown(self.clock).filter(|(alert, _)| alert.shows_in(style));
         let Some((alert, pose)) = shown else {
             // Ya se ha ido (o no había): sobra su tarjeta.
             self.cache.borrow_mut().remove(&source.id);
@@ -115,13 +115,18 @@ impl Compositor {
         // Centrada en su rectángulo; si no cabe, se reduce.
         let fit = (source.w / iw).min(source.h / ih).min(1.0);
         let (w, h) = (iw * fit, ih * fit);
-        let x = source.x + (source.w - w) / 2.0;
-        let y = source.y + (source.h - h) / 2.0 + pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        let (from_x, from_y) = style.entrance.offset();
+        let travel = pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        let x = source.x + (source.w - w) / 2.0 + from_x * travel;
+        let y = source.y + (source.h - h) / 2.0 + from_y * travel;
         let opacity = source.opacity * pose.opacity;
         let size = style.size.clamp(8.0, 400.0) * fit;
         let radius = (size as f64 * CHAT_RADIUS) as f32;
         let blur = (size * 0.6).clamp(6.0, 48.0);
-        self.twitch_layers.push(Layer {
+        // Las de todas las plataformas van en la salida común; una prueba, nunca.
+        let aside = alert.test || !alert.everywhere;
+        let layers = if aside { &mut self.twitch_layers } else { shared };
+        layers.push(Layer {
             content: LayerContent::Color(0),
             x: x - blur * 1.5,
             y: y - blur * 1.5 + blur * 0.45,
@@ -135,7 +140,7 @@ impl Compositor {
                 ..LayerFx::default()
             },
         });
-        self.twitch_layers.push(Layer {
+        layers.push(Layer {
             content: LayerContent::Frame(LayerFrame::Raster(frame)),
             x,
             y,
@@ -152,7 +157,7 @@ impl Compositor {
 fn alert_font(font: CountdownFont, size: f64, weight: f64) -> Retained<NSFont> {
     let base = NSFont::systemFontOfSize_weight(size, weight);
     let design = match font {
-        CountdownFont::System => return base,
+        CountdownFont::System | CountdownFont::Technical => return base,
         CountdownFont::Mono => NSFontDescriptorSystemDesignMonospaced(),
         CountdownFont::Rounded => NSFontDescriptorSystemDesignRounded(),
         CountdownFont::Serif => NSFontDescriptorSystemDesignSerif(),
@@ -175,11 +180,9 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
     let text_font = alert_font(style.font, text_size, NSFontWeightMedium());
     let initial_font = NSFont::boldSystemFontOfSize(size * 0.95);
     let name = text_block(alert.name.trim(), &name_font, style.rgb)?;
-    let icon = match alert.event {
-        TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
-        TwitchAlertEvent::Gift => "🎁",
-    };
-    let title = text_block(&format!("{icon} {}", alert.title.trim()), &title_font, style.rgb);
+    let icon = if alert.everywhere { alert.icon.trim() } else { alert.event.icon() };
+    let title_rgb = if alert.everywhere { alert.color } else { style.rgb };
+    let title = text_block(format!("{icon} {}", alert.title.trim()).trim(), &title_font, title_rgb);
     let dims = |block: &TextBlock| (block.extent.size.width.ceil(), block.extent.size.height.ceil());
     let (name_w, name_h) = dims(&name);
     let (title_w, title_h) = title.as_ref().map_or((0.0, 0.0), dims);

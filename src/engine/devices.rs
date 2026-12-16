@@ -390,6 +390,11 @@ fn to_info(device: platform::capture::Device) -> DeviceInfo {
     DeviceInfo { id: device.id, name: device.name }
 }
 
+/// Sólo en Windows se sabe si la cámara elegida no da imagen.
+pub fn camera_silent(_id: &str) -> bool {
+    false
+}
+
 pub fn list_cameras() -> Vec<DeviceInfo> {
     platform::capture::list_devices(true).into_iter().map(to_info).collect()
 }

@@ -1,0 +1,36 @@
+﻿NEXARA LIVE
+===========
+
+Transmite a varias plataformas a la vez con una sola codificación.
+
+REQUISITOS
+- Windows 10 (versión 2004 o posterior) o Windows 11, de 64 bits.
+- Conexión con subida suficiente: cada destino suma su propio envío. Por
+  ejemplo, 3 destinos a 6 Mbps necesitan unos 18 Mbps de subida.
+
+CÓMO EMPEZAR
+1. Extrae toda la carpeta del .zip; no abras el programa desde dentro del .zip.
+2. Abre nexara-live.exe. No hace falta instalar nada.
+3. Elige pantalla, cámara y micrófono.
+4. Agrega tus destinos con la clave de transmisión de cada plataforma.
+   La clave es como una contraseña: no la compartas ni la muestres en pantalla.
+
+SI WINDOWS AVISA AL ABRIRLO
+El programa no tiene firma digital, así que Windows puede mostrar un aviso de
+"editor desconocido". Ábrelo solo si recibiste el .zip directamente de alguien
+de confianza.
+
+SI LA CÁMARA NO SE VE
+Muchas cámaras funcionan en un solo programa a la vez: cierra los demás que la
+estén usando.
+
+ACTUALIZACIONES
+No se actualiza solo. Para pasar a una versión nueva, reemplaza esta carpeta:
+tus ajustes se guardan aparte, en %APPDATA%\NexaraLive.
+
+LICENCIA
+Based on Midulive by midudev (https://github.com/midudev/midulive)
+Versión modificada, no oficial. Incluye el port a Windows de
+ElegantCatterpillar. Software libre bajo la licencia GPL-3.0, sin garantía: ver
+LICENSE y NOTICE.md. El código fuente completo está en codigo-fuente.zip; si
+compartes el programa, inclúyelo también.

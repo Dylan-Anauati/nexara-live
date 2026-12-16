@@ -178,6 +178,27 @@ impl Canvas {
     }
 }
 
+/// Vídeo codificado que recibe un destino: el de su lienzo o, si se separa, el
+/// propio de YouTube (misma imagen que el principal, con otro bitrate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feed {
+    Main,
+    Vertical,
+    YouTube,
+}
+
+impl Feed {
+    pub const ALL: [Feed; 3] = [Feed::Main, Feed::Vertical, Feed::YouTube];
+
+    /// Lienzo del que sale la imagen.
+    pub fn canvas(self) -> Canvas {
+        match self {
+            Feed::Main | Feed::YouTube => Canvas::Main,
+            Feed::Vertical => Canvas::Vertical,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Destination {
     pub id: u64,
@@ -517,6 +538,10 @@ pub struct OutputSettings {
     pub rate_control: RateControl,
     pub profile: H264Profile,
     pub video_bitrate_kbps: u32,
+    /// YouTube recibe su propia codificación, a `youtube_bitrate_kbps`, y los
+    /// demás destinos horizontales comparten la otra.
+    pub youtube_separate: bool,
+    pub youtube_bitrate_kbps: u32,
     pub keyframe_interval_sec: u32,
     pub audio_bitrate_kbps: u32,
     pub record_dir: String,
@@ -544,6 +569,9 @@ impl Default for OutputSettings {
             rate_control: RateControl::Cbr,
             profile: H264Profile::High,
             video_bitrate_kbps: 6000,
+            youtube_separate: false,
+            // Lo que recomienda YouTube para 1080p a 60 fps en H.264.
+            youtube_bitrate_kbps: 17_000,
             keyframe_interval_sec: 2,
             audio_bitrate_kbps: 160,
             record_dir,
@@ -609,17 +637,25 @@ pub enum CountdownFont {
     Rounded,
     Serif,
     Mono,
+    /// Estrecha y recta, de rótulo técnico.
+    Technical,
 }
 
 impl CountdownFont {
-    pub const ALL: [CountdownFont; 4] =
-        [CountdownFont::System, CountdownFont::Rounded, CountdownFont::Serif, CountdownFont::Mono];
+    pub const ALL: [CountdownFont; 5] = [
+        CountdownFont::System,
+        CountdownFont::Rounded,
+        CountdownFont::Serif,
+        CountdownFont::Mono,
+        CountdownFont::Technical,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             CountdownFont::System => tr("Sistema", "System"),
             CountdownFont::Rounded => tr("Redondeada", "Rounded"),
             CountdownFont::Serif => "Serif",
             CountdownFont::Mono => tr("Monoespaciada", "Monospaced"),
+            CountdownFont::Technical => tr("Técnica", "Technical"),
         }
     }
 }
@@ -1054,7 +1090,7 @@ impl ChatPlatforms {
 
     pub fn label(self) -> &'static str {
         match self {
-            ChatPlatforms::Both => tr("Ambos", "Both"),
+            ChatPlatforms::Both => tr("Todos", "All"),
             ChatPlatforms::Twitch => "Twitch",
             ChatPlatforms::YouTube => "YouTube",
         }
@@ -1193,10 +1229,366 @@ pub enum TwitchAlertEvent {
     Resubscription,
     /// Regala una o varias suscripciones.
     Gift,
+    Follow,
+    /// Donaciones, fuera de las plataformas.
+    Money,
+    /// Los de Twitch.
+    Bits,
+    /// Los de YouTube.
+    SuperChat,
+    /// Los de Kick.
+    Kicks,
+    Raid,
 }
 
-/// Fuente «Alertas de Twitch»: las suscripciones y los regalos, sólo en la
-/// emisión de Twitch. Las medidas van en píxeles de lienzo.
+impl TwitchAlertEvent {
+    /// Las que se personalizan por separado en Ajustes → Alertas.
+    pub const KINDS: [Self; 9] = [
+        Self::Follow,
+        Self::Subscription,
+        Self::Resubscription,
+        Self::Gift,
+        Self::Bits,
+        Self::SuperChat,
+        Self::Kicks,
+        Self::Money,
+        Self::Raid,
+    ];
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Subscription | Self::Resubscription => "⭐",
+            Self::Gift => "🎁",
+            Self::Follow => "💜",
+            Self::Money => "💰",
+            Self::Bits => "💎",
+            Self::SuperChat => "💬",
+            Self::Kicks => "⚡",
+            Self::Raid => "🚀",
+        }
+    }
+}
+
+/// Sonido de una alerta (ver `engine::chime`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertSound {
+    None,
+    #[default]
+    Chime,
+    Coin,
+    Fanfare,
+    Pop,
+    Drone,
+    Radio,
+    Reload,
+    Metal,
+    Defuser,
+    Breach,
+    /// El de `AlertLook::sound_file`.
+    File,
+}
+
+impl AlertSound {
+    pub const ALL: [Self; 12] = [
+        Self::None,
+        Self::Chime,
+        Self::Coin,
+        Self::Fanfare,
+        Self::Pop,
+        Self::Drone,
+        Self::Radio,
+        Self::Reload,
+        Self::Metal,
+        Self::Defuser,
+        Self::Breach,
+        Self::File,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => tr("Sin sonido", "No sound"),
+            Self::Chime => tr("Campanas", "Chime"),
+            Self::Coin => tr("Moneda", "Coin"),
+            Self::Fanfare => tr("Fanfarria", "Fanfare"),
+            Self::Pop => "Pop",
+            Self::Drone => tr("Dron", "Drone"),
+            Self::Radio => "Radio",
+            Self::Reload => tr("Recarga", "Reload"),
+            Self::Metal => tr("Refuerzo metálico", "Metal reinforcement"),
+            Self::Defuser => tr("Desactivador", "Defuser"),
+            Self::Breach => tr("Brecha", "Breach"),
+            Self::File => tr("Archivo propio", "Own file"),
+        }
+    }
+}
+
+/// Dibujo de la app que ocupa el sitio de la inicial. Es oscuro y va sobre el
+/// color de la alerta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertBadge {
+    #[default]
+    None,
+    Drone,
+    Operator,
+    Wall,
+    Crate,
+    Ammo,
+    Radio,
+    Gadget,
+    Defuser,
+    Breach,
+}
+
+impl AlertBadge {
+    pub const ALL: [Self; 10] = [
+        Self::None,
+        Self::Drone,
+        Self::Operator,
+        Self::Wall,
+        Self::Crate,
+        Self::Ammo,
+        Self::Radio,
+        Self::Gadget,
+        Self::Defuser,
+        Self::Breach,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => tr("Inicial del nombre", "Name initial"),
+            Self::Drone => tr("Dron", "Drone"),
+            Self::Operator => tr("Operador", "Operator"),
+            Self::Wall => tr("Pared reforzada", "Reinforced wall"),
+            Self::Crate => tr("Suministros", "Supplies"),
+            Self::Ammo => tr("Munición", "Ammo"),
+            Self::Radio => "Radio",
+            Self::Gadget => "Gadget",
+            Self::Defuser => tr("Desactivador", "Defuser"),
+            Self::Breach => tr("Brecha", "Breach"),
+        }
+    }
+
+    /// El archivo PNG.
+    pub fn image(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::None => return None,
+            Self::Drone => include_bytes!("../resources/alerts/drone.png"),
+            Self::Operator => include_bytes!("../resources/alerts/operator.png"),
+            Self::Wall => include_bytes!("../resources/alerts/wall.png"),
+            Self::Crate => include_bytes!("../resources/alerts/crate.png"),
+            Self::Ammo => include_bytes!("../resources/alerts/ammo.png"),
+            Self::Radio => include_bytes!("../resources/alerts/radio.png"),
+            Self::Gadget => include_bytes!("../resources/alerts/gadget.png"),
+            Self::Defuser => include_bytes!("../resources/alerts/defuser.png"),
+            Self::Breach => include_bytes!("../resources/alerts/breach.png"),
+        })
+    }
+}
+
+/// Qué se lee en voz alta de una alerta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertRead {
+    #[default]
+    Nothing,
+    /// Lo que ha escrito quien la provoca.
+    Message,
+    /// El texto principal y el mensaje.
+    Title,
+    /// Las dos líneas y el mensaje.
+    All,
+}
+
+impl AlertRead {
+    pub const ALL: [Self; 4] = [Self::Nothing, Self::Message, Self::Title, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nothing => tr("No leer", "Don't read"),
+            Self::Message => tr("Sólo el mensaje", "Message only"),
+            Self::Title => tr("Texto principal y mensaje", "Main text and message"),
+            Self::All => tr("Todo", "Everything"),
+        }
+    }
+}
+
+/// Forma de la tarjeta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertShape {
+    #[default]
+    Classic,
+    /// Franja del color de la alerta, dibujo cuadrado, marcas en las esquinas y
+    /// el texto principal en mayúsculas.
+    Tactical,
+}
+
+impl AlertShape {
+    pub const ALL: [Self; 2] = [Self::Classic, Self::Tactical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => tr("Clásica", "Classic"),
+            Self::Tactical => tr("Táctica", "Tactical"),
+        }
+    }
+}
+
+/// Por dónde entra una alerta (y por dónde se va).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertEntrance {
+    #[default]
+    Below,
+    Above,
+    Left,
+    Right,
+    Fade,
+}
+
+impl AlertEntrance {
+    pub const ALL: [Self; 5] = [Self::Below, Self::Above, Self::Left, Self::Right, Self::Fade];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Below => tr("Desde abajo", "From below"),
+            Self::Above => tr("Desde arriba", "From above"),
+            Self::Left => tr("Desde la izquierda", "From the left"),
+            Self::Right => tr("Desde la derecha", "From the right"),
+            Self::Fade => tr("Sólo aparecer", "Just fade in"),
+        }
+    }
+
+    /// Hacia dónde está desplazada antes de entrar.
+    pub fn offset(self) -> (f32, f32) {
+        match self {
+            Self::Below => (0.0, 1.0),
+            Self::Above => (0.0, -1.0),
+            Self::Left => (-1.0, 0.0),
+            Self::Right => (1.0, 0.0),
+            Self::Fade => (0.0, 0.0),
+        }
+    }
+}
+
+/// Lo propio de cada tipo de alerta.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertLook {
+    pub enabled: bool,
+    /// Con `{nombre}`, `{detalle}` y `{plataforma}`.
+    pub title: String,
+    pub text: String,
+    /// Emoji antes de la segunda línea; vacío, ninguno.
+    pub icon: String,
+    pub rgb: u32,
+    pub badge: AlertBadge,
+    /// Archivo que sustituye al dibujo o a la inicial.
+    pub image: String,
+    /// Archivo detrás del texto; se funde con el fondo hacia la izquierda.
+    pub background: String,
+    pub sound: AlertSound,
+    pub sound_file: String,
+    pub read: AlertRead,
+}
+
+impl AlertLook {
+    fn new(event: TwitchAlertEvent, rgb: u32, sound: AlertSound) -> Self {
+        Self { icon: event.icon().into(), rgb, sound, ..Self::default() }
+    }
+
+    /// Cambia las variables de `template`. Lo que quede suelto en los extremos
+    /// («Donación · » sin plataforma) se quita.
+    pub fn fill(template: &str, name: &str, detail: &str, platform: &str) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        // De una pasada: un nombre como «{detalle}» no se vuelve a cambiar.
+        while let Some(start) = rest.find('{') {
+            let Some(end) = rest[start..].find('}') else { break };
+            out.push_str(&rest[..start]);
+            let variable = &rest[start..=start + end];
+            out.push_str(match variable {
+                "{nombre}" | "{name}" => name,
+                "{detalle}" | "{detail}" => detail,
+                "{plataforma}" | "{platform}" => platform,
+                other => other,
+            });
+            rest = &rest[start + end + 1..];
+        }
+        out.push_str(rest);
+        out.trim_matches([' ', '·', '-', '|']).to_string()
+    }
+}
+
+impl Default for AlertLook {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: "{nombre}".into(),
+            text: "{detalle} · {plataforma}".into(),
+            icon: String::new(),
+            rgb: 0xBF94FF,
+            badge: AlertBadge::None,
+            image: String::new(),
+            background: String::new(),
+            sound: AlertSound::Chime,
+            sound_file: String::new(),
+            read: AlertRead::Nothing,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertLooks {
+    pub follow: AlertLook,
+    pub subscription: AlertLook,
+    pub resubscription: AlertLook,
+    pub gift: AlertLook,
+    pub bits: AlertLook,
+    pub super_chat: AlertLook,
+    pub kicks: AlertLook,
+    pub money: AlertLook,
+    pub raid: AlertLook,
+}
+
+impl AlertLooks {
+    /// Con motivos de los shooters tácticos por equipos.
+    fn tactical() -> Self {
+        use {AlertBadge as B, AlertSound as S};
+        let look = |rgb, badge, sound, text: &str| AlertLook { rgb, badge, sound, text: text.into(), ..AlertLook::default() };
+        Self {
+            follow: look(0x4FB3FF, B::Drone, S::Drone, tr("Dron detectó un nuevo aliado · {plataforma}", "Drone spotted a new ally · {platform}")),
+            subscription: look(0xFF9A2E, B::Operator, S::Reload, tr("Nuevo operador · {detalle}", "New operator · {detail}")),
+            resubscription: look(0xE3C48B, B::Wall, S::Metal, tr("Pared reforzada · {detalle}", "Wall reinforced · {detail}")),
+            gift: look(0x7ED957, B::Crate, S::Reload, tr("Suministros para el equipo · {detalle}", "Team supplies · {detail}")),
+            bits: look(0xB98CFF, B::Ammo, S::Reload, tr("Munición recibida · {detalle}", "Ammo received · {detail}")),
+            super_chat: look(0xFF5C5C, B::Radio, S::Radio, tr("Mensaje por radio · {detalle}", "Radio message · {detail}")),
+            kicks: look(0x53FC18, B::Gadget, S::Radio, tr("Gadget desplegado · {detalle}", "Gadget deployed · {detail}")),
+            money: look(0xFFD23F, B::Defuser, S::Defuser, tr("Desactivador plantado · {detalle}", "Defuser planted · {detail}")),
+            raid: look(0xFF6A2B, B::Breach, S::Breach, tr("¡Brecha abierta! · {detalle}", "Wall breached! · {detail}")),
+        }
+    }
+}
+
+impl Default for AlertLooks {
+    fn default() -> Self {
+        use TwitchAlertEvent as E;
+        Self {
+            follow: AlertLook::new(E::Follow, 0x5E9BFF, AlertSound::Pop),
+            subscription: AlertLook::new(E::Subscription, 0xBF94FF, AlertSound::Chime),
+            resubscription: AlertLook::new(E::Resubscription, 0xBF94FF, AlertSound::Chime),
+            gift: AlertLook::new(E::Gift, 0xFF7EB6, AlertSound::Chime),
+            bits: AlertLook::new(E::Bits, 0xA970FF, AlertSound::Coin),
+            super_chat: AlertLook::new(E::SuperChat, 0xFF5C5C, AlertSound::Coin),
+            kicks: AlertLook::new(E::Kicks, 0x53FC18, AlertSound::Coin),
+            money: AlertLook::new(E::Money, 0xFFCA28, AlertSound::Coin),
+            raid: AlertLook::new(E::Raid, 0x4CD9A0, AlertSound::Fanfare),
+        }
+    }
+}
+
+/// Fuente «Alertas»: lo que llega a «Actividad» de todas las plataformas, en
+/// todas las salidas ([`Self::everywhere`]); o «Alertas de Twitch»: sus
+/// suscripciones y regalos, sólo en la emisión de Twitch. Las medidas van en
+/// píxeles de lienzo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TwitchAlertStyle {
@@ -1213,6 +1605,24 @@ pub struct TwitchAlertStyle {
     pub subscriptions: bool,
     pub resubscriptions: bool,
     pub gifts: bool,
+    /// De todas las plataformas y en todas las salidas; si no, sólo de Twitch y
+    /// en Twitch.
+    pub everywhere: bool,
+    // El resto, sólo con `everywhere` (se editan en Ajustes → Alertas).
+    pub looks: AlertLooks,
+    pub shape: AlertShape,
+    pub entrance: AlertEntrance,
+    /// Tamaño del dibujo o imagen: 1, el normal.
+    pub picture_scale: f32,
+    /// Sin valor, en proporción a la letra.
+    pub radius: Option<f32>,
+    pub volume: f32,
+    /// Voz de Windows; vacía, la del sistema.
+    pub voice: String,
+    /// 1, la velocidad normal.
+    pub voice_rate: f32,
+    /// Palabras que no se leen, separadas por comas.
+    pub muted_words: String,
 }
 
 impl Default for TwitchAlertStyle {
@@ -1228,18 +1638,92 @@ impl Default for TwitchAlertStyle {
             subscriptions: true,
             resubscriptions: true,
             gifts: true,
+            everywhere: false,
+            looks: AlertLooks::default(),
+            shape: AlertShape::default(),
+            entrance: AlertEntrance::default(),
+            picture_scale: 1.0,
+            radius: None,
+            volume: 0.6,
+            voice: String::new(),
+            voice_rate: 1.0,
+            muted_words: String::new(),
         }
     }
 }
 
 impl TwitchAlertStyle {
     pub const DURATION_SECS: std::ops::RangeInclusive<u32> = 2..=60;
+    pub const PICTURE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+
+    /// La de la fuente «Alertas», con los colores de la app.
+    pub fn everywhere() -> Self {
+        Self { everywhere: true, bg_rgb: 0x1B1B2F, bg_opacity: 0.92, radius: Some(18.0), ..Self::default() }
+    }
+
+    /// Estilo táctico completo: forma, textos, dibujos, colores y sonidos.
+    pub fn tactical() -> Self {
+        Self {
+            shape: AlertShape::Tactical,
+            font: CountdownFont::Technical,
+            bg_rgb: 0x12161C,
+            bg_opacity: 0.94,
+            radius: Some(4.0),
+            entrance: AlertEntrance::Left,
+            looks: AlertLooks::tactical(),
+            ..Self::everywhere()
+        }
+    }
+
+    pub fn look(&self, event: TwitchAlertEvent) -> &AlertLook {
+        match event {
+            TwitchAlertEvent::Follow => &self.looks.follow,
+            TwitchAlertEvent::Subscription => &self.looks.subscription,
+            TwitchAlertEvent::Resubscription => &self.looks.resubscription,
+            TwitchAlertEvent::Gift => &self.looks.gift,
+            TwitchAlertEvent::Bits => &self.looks.bits,
+            TwitchAlertEvent::SuperChat => &self.looks.super_chat,
+            TwitchAlertEvent::Kicks => &self.looks.kicks,
+            TwitchAlertEvent::Money => &self.looks.money,
+            TwitchAlertEvent::Raid => &self.looks.raid,
+        }
+    }
+
+    pub fn look_mut(&mut self, event: TwitchAlertEvent) -> &mut AlertLook {
+        match event {
+            TwitchAlertEvent::Follow => &mut self.looks.follow,
+            TwitchAlertEvent::Subscription => &mut self.looks.subscription,
+            TwitchAlertEvent::Resubscription => &mut self.looks.resubscription,
+            TwitchAlertEvent::Gift => &mut self.looks.gift,
+            TwitchAlertEvent::Bits => &mut self.looks.bits,
+            TwitchAlertEvent::SuperChat => &mut self.looks.super_chat,
+            TwitchAlertEvent::Kicks => &mut self.looks.kicks,
+            TwitchAlertEvent::Money => &mut self.looks.money,
+            TwitchAlertEvent::Raid => &mut self.looks.raid,
+        }
+    }
+
+    /// Valores que un archivo editado a mano pudiera traer fuera de rango.
+    fn normalize(&mut self) {
+        let default = Self::default();
+        let clamp = |v: f32, default: f32, min: f32, max: f32| if v.is_finite() { v.clamp(min, max) } else { default };
+        self.size = clamp(self.size, default.size, 8.0, 400.0);
+        self.bg_opacity = clamp(self.bg_opacity, default.bg_opacity, 0.0, 1.0);
+        self.picture_scale = clamp(self.picture_scale, 1.0, *Self::PICTURE_SCALE.start(), *Self::PICTURE_SCALE.end());
+        self.voice_rate = clamp(self.voice_rate, 1.0, 0.5, 3.0);
+        self.volume = clamp(self.volume, default.volume, 0.0, 1.0);
+        self.radius = self.radius.map(|r| clamp(r, 18.0, 0.0, 400.0));
+        self.duration_secs = self.duration_secs.clamp(*Self::DURATION_SECS.start(), *Self::DURATION_SECS.end());
+    }
 
     pub fn shows(&self, event: TwitchAlertEvent) -> bool {
         match event {
+            _ if self.everywhere => self.look(event).enabled,
             TwitchAlertEvent::Subscription => self.subscriptions,
             TwitchAlertEvent::Resubscription => self.resubscriptions,
             TwitchAlertEvent::Gift => self.gifts,
+            // Sólo de las de todas las plataformas.
+            _ => false,
         }
     }
 }
@@ -1263,12 +1747,29 @@ pub struct TwitchAlert {
     pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
     /// Prueba desde el editor de la fuente: se ve en el preview, pero no se emite.
     pub test: bool,
+    /// Para las fuentes «Alertas»; si no, para las «Alertas de Twitch».
+    pub everywhere: bool,
+    /// El de su `AlertLook`, con `everywhere`.
+    pub icon: String,
+    /// Los bytes de `AlertLook::background`.
+    pub background: Option<std::sync::Arc<[u8]>>,
+}
+
+impl TwitchAlert {
+    pub fn shows_in(&self, style: &TwitchAlertStyle) -> bool {
+        self.test || (self.everywhere == style.everywhere && style.shows(self.event))
+    }
 }
 
 impl SourceKind {
+    /// «Alertas», de todas las plataformas.
+    pub fn is_alerts(&self) -> bool {
+        matches!(self, SourceKind::TwitchAlerts(style) if style.everywhere)
+    }
+
     /// Sólo sale en la emisión de Twitch (y en el preview, marcada).
     pub fn twitch_only(&self) -> bool {
-        matches!(self, SourceKind::TwitchAlerts(_))
+        matches!(self, SourceKind::TwitchAlerts(style) if !style.everywhere)
     }
 
     /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
@@ -1315,6 +1816,7 @@ impl SourceKind {
             SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
+            SourceKind::TwitchAlerts(style) if style.everywhere => tr("Alertas", "Alerts"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
         }
     }
@@ -1671,6 +2173,12 @@ pub struct Config {
     pub youtube_client: YouTubeClient,
     /// Client ID de Twitch pegado en Ajustes, para las copias compiladas sin uno.
     pub twitch_client: String,
+    /// Canal de Kick cuyo chat y actividad se muestran (ver `crate::kick`).
+    pub kick_channel: String,
+    /// Token de StreamElements con el que llegan las donaciones (ver `crate::tips`).
+    pub streamelements_token: String,
+    /// Las alertas del directo; las fuentes «Alertas» llevan una copia.
+    pub alerts: TwitchAlertStyle,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
@@ -1771,6 +2279,87 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Modo simple: pantalla, cámara, micro, destinos y el botón de emitir (ver
+    /// `ui::simple`). Los perfiles nuevos empiezan en él (ver [`Config::load`]).
+    pub simple: bool,
+    /// La ventana de la app no sale en las capturas de pantalla, ni en las suyas
+    /// ni en las de otros programas (sólo Windows).
+    pub hide_window: bool,
+    /// Paneles sacados a su propia ventana (ver `ui::floating`).
+    pub floating: Vec<FloatingPanel>,
+    /// Orden de los paneles inferiores, de izquierda a derecha. Los que falten
+    /// van detrás, en el de por defecto (ver [`UiSettings::ordered_panels`]).
+    pub panel_order: Vec<DockPanel>,
+}
+
+impl UiSettings {
+    /// Todos los paneles, en el orden elegido.
+    pub fn ordered_panels(&self) -> Vec<DockPanel> {
+        let mut order = Vec::new();
+        for panel in self.panel_order.iter().copied().chain([DockPanel::Setup]).chain(DockPanel::ALL) {
+            if !order.contains(&panel) {
+                order.push(panel);
+            }
+        }
+        order
+    }
+
+    /// Pone `panel` justo delante de `before`, o el último.
+    pub fn move_panel(&mut self, panel: DockPanel, before: Option<DockPanel>) {
+        if before == Some(panel) {
+            return;
+        }
+        let mut order = self.ordered_panels();
+        order.retain(|p| *p != panel);
+        let at = before.and_then(|b| order.iter().position(|p| *p == b)).unwrap_or(order.len());
+        order.insert(at, panel);
+        self.panel_order = order;
+    }
+
+    pub fn is_floating(&self, panel: DockPanel) -> bool {
+        self.floating.iter().any(|f| f.panel == panel)
+    }
+}
+
+/// Paneles de la parte inferior de la ventana.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum DockPanel {
+    Scenes,
+    Sources,
+    Mixer,
+    Destinations,
+    /// Seguidores, suscripciones, regalos… (ver `ui::activity`).
+    Activity,
+    Controls,
+    /// Sólo en el modo simple (ver `ui::simple::setup_body`).
+    Setup,
+}
+
+/// Un panel en su propia ventana, y dónde está (px lógicos del escritorio).
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FloatingPanel {
+    pub panel: DockPanel,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl FloatingPanel {
+    pub fn new(panel: DockPanel, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -> Self {
+        Self {
+            panel,
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+        }
+    }
+
+    pub fn bounds(&self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        use gpui_kit::{point, px, size};
+        gpui_kit::Bounds { origin: point(px(self.x), px(self.y)), size: size(px(self.width), px(self.height)) }
+    }
 }
 
 impl Default for Config {
@@ -1795,6 +2384,9 @@ impl Default for Config {
             youtube: None,
             youtube_client: YouTubeClient::default(),
             twitch_client: String::new(),
+            kick_channel: String::new(),
+            streamelements_token: String::new(),
+            alerts: TwitchAlertStyle::everywhere(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
             check_updates: true,
@@ -1841,7 +2433,14 @@ impl Config {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join("NexaraLive").join("config.json")
+    }
+
+    /// Perfil con el que se estrena la app: el de por defecto, en modo simple.
+    fn first_run() -> Self {
+        let mut config = Config::default();
+        config.ui.simple = true;
+        config
     }
 
     pub fn load() -> Self {
@@ -1866,7 +2465,7 @@ impl Config {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     log::error!("No se pudo abrir {}: {e}", path.display());
                 }
-                Config::default()
+                Self::first_run()
             }
         };
         cfg.normalize();
@@ -1875,6 +2474,8 @@ impl Config {
 
     /// Garantiza invariantes: al menos una escena, valores finitos y una escena activa válida.
     pub fn normalize(&mut self) {
+        self.alerts.everywhere = true;
+        self.alerts.normalize();
         fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
             if v.is_finite() { v.clamp(min, max) } else { default }
         }
@@ -1894,6 +2495,8 @@ impl Config {
         self.vertical.height = self.vertical.height.clamp(160, 7680) & !1;
         self.vertical.bitrate_kbps = self.vertical.bitrate_kbps.clamp(200, 100_000);
         self.output.video_bitrate_kbps = self.output.video_bitrate_kbps.clamp(200, 150_000);
+        self.output.youtube_bitrate_kbps =
+            self.output.youtube_bitrate_kbps.clamp(200, Platform::YouTube.max_bitrate_kbps());
         self.output.keyframe_interval_sec = self.output.keyframe_interval_sec.clamp(1, 30);
         if !AUDIO_BITRATES.contains(&self.output.audio_bitrate_kbps) {
             self.output.audio_bitrate_kbps = 160;
@@ -1905,6 +2508,10 @@ impl Config {
         } else {
             0.0
         };
+        if self.ui.dock_columns.len() == 5 {
+            // De antes de que existiera «Actividad».
+            self.ui.dock_columns.insert(DockPanel::Activity as usize, 240.0);
+        }
         for col in &mut self.ui.dock_columns {
             *col = finite_clamp(*col, 220.0, 80.0, 2000.0);
         }
@@ -1979,11 +2586,7 @@ impl Config {
                         b.fps = b.fps.clamp(1, 60);
                     }
                     SourceKind::TwitchAlerts(style) => {
-                        let default = TwitchAlertStyle::default();
-                        style.size = finite_clamp(style.size, default.size, 8.0, 400.0);
-                        style.bg_opacity = finite_clamp(style.bg_opacity, default.bg_opacity, 0.0, 1.0);
-                        let durations = TwitchAlertStyle::DURATION_SECS;
-                        style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
+                        style.normalize();
                     }
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
@@ -2093,15 +2696,32 @@ impl Config {
         }
     }
 
-    /// Bitrate con el que se emite un lienzo: el suyo, sin pasar del máximo de
-    /// ninguno de sus destinos activos (todos reciben el mismo vídeo y Kick, por
+    /// Vídeo codificado que recibe un destino (sin contar Enhanced Broadcasting).
+    pub fn dest_feed(&self, dest: &Destination) -> Feed {
+        match self.dest_canvas(dest) {
+            Canvas::Vertical => Feed::Vertical,
+            Canvas::Main if self.output.youtube_separate && dest.platform == Platform::YouTube => Feed::YouTube,
+            Canvas::Main => Feed::Main,
+        }
+    }
+
+    /// Bitrate configurado de una codificación.
+    pub fn feed_bitrate(&self, feed: Feed) -> u32 {
+        match feed {
+            Feed::YouTube => self.output.youtube_bitrate_kbps,
+            Feed::Main | Feed::Vertical => self.canvas_bitrate(feed.canvas()),
+        }
+    }
+
+    /// Bitrate con el que se emite una codificación: el suyo, sin pasar del máximo
+    /// de ninguno de sus destinos activos (todos reciben el mismo vídeo y Kick, por
     /// ejemplo, puede cortar la emisión si lo supera).
-    pub fn stream_bitrate(&self, canvas: Canvas) -> u32 {
+    pub fn stream_bitrate(&self, feed: Feed) -> u32 {
         self.destinations
             .iter()
-            .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
+            .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_feed(d) == feed)
             .map(|d| d.platform.max_bitrate_kbps())
-            .fold(self.canvas_bitrate(canvas), u32::min)
+            .fold(self.feed_bitrate(feed), u32::min)
     }
 
     /// Con el lienzo vertical activo, da a cada fuente sin disposición vertical
@@ -2150,6 +2770,11 @@ impl Config {
         }
     }
 
+    /// Alguna escena muestra las alertas de todas las plataformas.
+    pub fn has_alerts_source(&self) -> bool {
+        self.scenes.iter().flat_map(|s| &s.sources).any(|s| s.kind.is_alerts())
+    }
+
     /// Alguna escena tiene fuentes que sólo salen en Twitch.
     pub fn has_twitch_only_sources(&self) -> bool {
         self.scenes.iter().flat_map(|s| &s.sources).any(|s| s.kind.twitch_only())
@@ -2168,6 +2793,25 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn alert_texts_replace_their_variables() {
+        let fill = |template: &str, platform: &str| AlertLook::fill(template, "{detalle}", "Donación · 5 USD", platform);
+        assert_eq!(fill("¡Gracias, {nombre}!", "Kick"), "¡Gracias, {detalle}!", "el nombre no se vuelve a cambiar");
+        assert_eq!(fill("{detail} · {platform}", "Kick"), "Donación · 5 USD · Kick");
+        assert_eq!(fill("{detalle} · {plataforma}", ""), "Donación · 5 USD");
+        assert_eq!(fill("{otra} {sin cerrar", ""), "{otra} {sin cerrar");
+        // Un perfil de antes, o con sólo algún dato, completa el resto.
+        let config: Config = serde_json::from_str(r#"{"alerts":{"looks":{"money":{"title":"x"}}}}"#).unwrap();
+        assert_eq!((config.alerts.looks.money.title.as_str(), config.alerts.looks.raid.sound), ("x", AlertSound::Fanfare));
+    }
+
+    #[test]
+    fn only_new_profiles_start_in_simple_mode() {
+        assert!(Config::first_run().ui.simple);
+        let saved: Config = serde_json::from_str(r#"{"ui":{"chat_zoom":1}}"#).unwrap();
+        assert!(!saved.ui.simple, "un perfil anterior conserva la interfaz completa");
+    }
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {
@@ -2192,10 +2836,32 @@ mod tests {
             d.enabled = matches!(d.platform, Platform::YouTube | Platform::X);
             (d.server, d.key) = ("rtmps://servidor/app".into(), "clave".into());
         }
-        assert_eq!(config.stream_bitrate(Canvas::Main), 10_000);
+        assert_eq!(config.stream_bitrate(Feed::Main), 10_000);
         config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap().enabled = true;
-        assert_eq!(config.stream_bitrate(Canvas::Main), 8_000);
-        assert_eq!(config.stream_bitrate(Canvas::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+        assert_eq!(config.stream_bitrate(Feed::Main), 8_000);
+        assert_eq!(config.stream_bitrate(Feed::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+    }
+
+    #[test]
+    fn separate_youtube_keeps_its_own_bitrate() {
+        let mut config = Config::default();
+        config.output.video_bitrate_kbps = 10_000;
+        for d in &mut config.destinations {
+            d.enabled = matches!(d.platform, Platform::YouTube | Platform::Twitch | Platform::Kick);
+            (d.server, d.key) = ("rtmps://servidor/app".into(), "clave".into());
+        }
+        let feed = |config: &Config, p| config.dest_feed(config.primary_destination(p).unwrap());
+        assert_eq!(feed(&config, Platform::YouTube), Feed::Main, "por defecto se comparte");
+        config.output.youtube_separate = true;
+        assert_eq!(feed(&config, Platform::YouTube), Feed::YouTube);
+        assert_eq!(feed(&config, Platform::Twitch), Feed::Main);
+        assert_eq!(feed(&config, Platform::Kick), Feed::Main);
+        assert_eq!(config.stream_bitrate(Feed::YouTube), 17_000, "el tope de Kick no le afecta");
+        assert_eq!(config.stream_bitrate(Feed::Main), 8_000);
+        // Una señal vertical de YouTube sigue con la del lienzo vertical.
+        config.vertical.enabled = true;
+        let vertical = config.add_vertical_destination(Platform::YouTube);
+        assert_eq!(config.dest_feed(&vertical), Feed::Vertical);
     }
 
     #[test]

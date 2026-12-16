@@ -15,10 +15,15 @@ extern crate platform_windows as platform;
 mod i18n;
 mod config;
 mod engine;
+mod followers;
+mod kick;
 mod logging;
 mod obs_import;
 mod selftest;
+mod speech;
+mod tips;
 mod twitch;
+mod websocket;
 mod update;
 mod youtube;
 mod ui;
@@ -63,7 +68,7 @@ fn main() {
         platform::crash::write_crash_dumps(dir, logging::flush);
     }
     log::info!(
-        "Midulive {} · {} {} · {}",
+        "NEXARA LIVE {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
         if cfg!(windows) { "Windows" } else { "macOS" },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
@@ -94,9 +99,9 @@ fn main() {
     // macOS keeps one instance through LaunchServices; on Windows a second
     // launch brings the open window forward and exits.
     #[cfg(windows)]
-    let Some(_instance) = platform::process::SingleInstance::acquire("Midulive.App") else {
+    let Some(_instance) = platform::process::SingleInstance::acquire("NexaraLive.App") else {
         let shown = platform::process::activate_other_instance();
-        log::info!("Midulive is already running (window brought forward: {shown})");
+        log::info!("NEXARA LIVE is already running (window brought forward: {shown})");
         logging::flush();
         return;
     };

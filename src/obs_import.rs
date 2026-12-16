@@ -492,7 +492,7 @@ impl Importer<'_> {
         self.canvas = (output.0 as f32, output.1 as f32);
         if base != output {
             self.note(format!(
-                "OBS componía a {}×{} y reescalaba a {}×{}: Midulive compone directamente a {}×{} (posiciones reescaladas)",
+                "OBS componía a {}×{} y reescalaba a {}×{}: NEXARA LIVE compone directamente a {}×{} (posiciones reescaladas)",
                 base.0, base.1, output.0, output.1, output.0, output.1
             ));
         }
@@ -568,7 +568,7 @@ impl Importer<'_> {
         if let Some(format) = format
             && format != "mp4"
         {
-            self.notes.push(format!("Grabación en «{format}» de OBS: Midulive graba en MP4"));
+            self.notes.push(format!("Grabación en «{format}» de OBS: NEXARA LIVE graba en MP4"));
         }
         if let Some(reconnect) = ini.flag("Output", "Reconnect") {
             out.auto_reconnect = reconnect;
@@ -594,7 +594,7 @@ impl Importer<'_> {
                     self.note(format!("Servicio principal «{name}»: no se conoce su servidor RTMP; no se importa"));
                 } else {
                     if settings["use_auth"].as_bool() == Some(true) {
-                        self.note("El servidor personalizado de OBS usa usuario y contraseña: Midulive no los admite");
+                        self.note("El servidor personalizado de OBS usa usuario y contraseña: NEXARA LIVE no los admite");
                     }
                     let label = if name.is_empty() { platform.label() } else { name };
                     targets.push((platform, label.to_string(), server.to_string(), key));
@@ -629,7 +629,7 @@ impl Importer<'_> {
             .flat_map(|c| c["stream_outputs"].as_array().into_iter().flatten())
             .count();
         if vertical_outputs > 0 {
-            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas (Midulive tiene un solo lienzo)"));
+            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas (NEXARA LIVE tiene un solo lienzo)"));
         }
         targets
     }
@@ -961,7 +961,7 @@ impl Importer<'_> {
                     self.note(format!("«{name}»: el volteo no se importa"));
                 }
                 if item.bounds_type == 1 || item.bounds_type == 3 {
-                    self.note(format!("«{name}»: Midulive encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
+                    self.note(format!("«{name}»: NEXARA LIVE encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
                 }
                 let (x, y, w, h) = rect;
                 let mut out = Source::new(name, kind, (self.canvas.0 as u32, self.canvas.1 as u32));
@@ -999,7 +999,7 @@ impl Importer<'_> {
             self.mic(source, config);
             if count < scenes.len() {
                 self.note(format!(
-                    "El micrófono estaba en {count} de {} escenas de OBS; en Midulive suena en todas",
+                    "El micrófono estaba en {count} de {} escenas de OBS; en NEXARA LIVE suena en todas",
                     scenes.len()
                 ));
             }
@@ -1016,7 +1016,7 @@ impl Importer<'_> {
         }
         for (canvas, names) in skipped {
             self.notes.push(format!(
-                "Lienzo «{canvas}» no importado (Midulive tiene un único lienzo): {}",
+                "Lienzo «{canvas}» no importado (NEXARA LIVE tiene un único lienzo): {}",
                 names.join(", ")
             ));
         }
@@ -1044,7 +1044,7 @@ impl Importer<'_> {
             self.note(format!("Filtros de audio no soportados en «{name}»: {}", unsupported.join(", ")));
         }
         if volume > 1.5 {
-            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de Midulive (150 %)"));
+            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de NEXARA LIVE (150 %)"));
         }
         if let Some(device) = device
             && !self.machine.microphones().iter().any(|m| m == device)
@@ -1132,7 +1132,7 @@ pub fn cli(args: &[String]) -> i32 {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if !dry_run && !args.iter().any(|a| a == "--force") && app_running() {
         eprintln!(
-            "Midulive está abierto: ciérralo antes de importar (al salir guarda su configuración y \
+            "NEXARA LIVE está abierto: ciérralo antes de importar (al salir guarda su configuración y \
              sobrescribiría la importada). Usa --force para importar igualmente."
         );
         return 1;
@@ -1177,7 +1177,7 @@ fn app_running() -> bool {
     let own = std::process::id().to_string();
     // CSV sin cabecera: "midulive.exe","1234",...
     std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq midulive.exe", "/FO", "CSV", "/NH"])
+        .args(["/FI", "IMAGENAME eq nexara-live.exe", "/FO", "CSV", "/NH"])
         .output()
         .map(|out| {
             String::from_utf8_lossy(&out.stdout)

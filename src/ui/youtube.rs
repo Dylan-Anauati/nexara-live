@@ -1,6 +1,7 @@
 //! YouTube en la interfaz: la sesión (entidad `YouTube`) y el bloque «Conectar
 //! con YouTube» de Ajustes → Emisión. Sus mensajes van al chat combinado.
 
+use super::activity::{self, Activity};
 use super::chat::{self as combined, Badge, Chat, Line};
 use super::main_view::MainView;
 use super::twitch::{blocking, lucide, status_box};
@@ -30,6 +31,7 @@ pub enum Login {
 pub struct YouTube {
     main: WeakEntity<MainView>,
     chat: Entity<Chat>,
+    activity: Entity<Activity>,
     window: Option<AnyWindowHandle>,
     client: Option<Arc<api::Client>>,
     pub channel: Option<api::Channel>,
@@ -44,10 +46,11 @@ pub struct YouTube {
 }
 
 impl YouTube {
-    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>) -> Self {
+    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>, activity: Entity<Activity>) -> Self {
         Self {
             main,
             chat,
+            activity,
             window: None,
             client: None,
             channel: None,
@@ -446,6 +449,7 @@ impl YouTube {
 
     fn on_event_batch(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
+        let mut entries = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -463,7 +467,22 @@ impl YouTube {
                     self.status = status;
                 }
                 Event::Viewers(viewers) => self.set_viewers(viewers, cx),
-                Event::Message(message) => lines.push(Line::Message(to_message(message))),
+                Event::Message(message) => {
+                    entries.extend(message.amount.as_ref().map(|amount| activity::Entry {
+                        platform: Platform::YouTube,
+                        kind: activity::Kind::Money,
+                        who: message.name.clone(),
+                        what: format!("Super Chat · {amount}"),
+                        note: message.text.clone(),
+                    }));
+                    lines.push(Line::Message(to_message(message)));
+                }
+                Event::Member { name, text, gift } => {
+                    lines.push(Line::Notice(format!("YouTube · {name}: {text}")));
+                    let kind = if gift { activity::Kind::Gift } else { activity::Kind::Subscription };
+                    entries.push(activity::Entry { platform: Platform::YouTube, kind, who: name, what: text, note: String::new() });
+                }
+                Event::Subscriber(name) => entries.push(activity::Entry::follow(Platform::YouTube, name)),
                 Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),
                 Event::Banned(channel_id) => {
                     flush(&self.chat, &mut lines, cx);
@@ -479,6 +498,9 @@ impl YouTube {
             }
         }
         flush(&self.chat, &mut lines, cx);
+        if !entries.is_empty() {
+            self.activity.update(cx, |a, cx| a.push(entries, cx));
+        }
     }
 
     fn set_viewers(&self, viewers: Option<u64>, cx: &mut App) {
@@ -715,8 +737,8 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive con tu cuenta de Google en el navegador.",
-                    "Authorize Midulive with your Google account in the browser.",
+                    "Autoriza NEXARA LIVE con tu cuenta de Google en el navegador.",
+                    "Authorize NEXARA LIVE with your Google account in the browser.",
                 )))
                 .child(
                     h_flex()

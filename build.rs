@@ -71,11 +71,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Midulive"
-      VALUE "ProductName", "Midulive"
+      VALUE "FileDescription", "NEXARA LIVE"
+      VALUE "ProductName", "NEXARA LIVE"
       VALUE "FileVersion", "{version}"
       VALUE "ProductVersion", "{version}"
-      VALUE "OriginalFilename", "midulive.exe"
+      VALUE "OriginalFilename", "nexara-live.exe"
     END
   END
   BLOCK "VarFileInfo"

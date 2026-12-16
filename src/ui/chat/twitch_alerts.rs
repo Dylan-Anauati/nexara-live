@@ -1,9 +1,11 @@
-//! Cola de las alertas de Twitch (suscripciones y regalos) que muestran las
-//! fuentes «Alertas de Twitch». Se ven de una en una, el tiempo que diga la
+//! Cola de las alertas que muestran las fuentes «Alertas» (la actividad de todas
+//! las plataformas) y «Alertas de Twitch» (sus suscripciones y regalos). Se ven de una en una, el tiempo que diga la
 //! fuente; las que llegan mientras tanto esperan su turno.
 
+use super::super::activity::{Activity, Entry, Kind};
 use super::*;
-use crate::config::{SourceKind, TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
+use crate::config::{AlertLook, SourceKind, TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
+use crate::engine::chime::Cue;
 use crate::i18n::tr;
 use std::collections::VecDeque;
 
@@ -28,12 +30,61 @@ pub(super) struct AlertQueue {
     _timer: Option<Task<()>>,
 }
 
+fn event_of(entry: &Entry) -> TwitchAlertEvent {
+    match entry.kind {
+        Kind::Follow => TwitchAlertEvent::Follow,
+        Kind::Subscription => TwitchAlertEvent::Subscription,
+        Kind::Resubscription => TwitchAlertEvent::Resubscription,
+        Kind::Gift => TwitchAlertEvent::Gift,
+        Kind::Money => match entry.platform {
+            Platform::Twitch => TwitchAlertEvent::Bits,
+            Platform::YouTube => TwitchAlertEvent::SuperChat,
+            Platform::Kick => TwitchAlertEvent::Kicks,
+            _ => TwitchAlertEvent::Money,
+        },
+        Kind::Raid => TwitchAlertEvent::Raid,
+    }
+}
+
+/// La alerta de algo que ha llegado a «Actividad», con los textos de `style`.
+pub fn activity_alert(style: &TwitchAlertStyle, entry: &Entry, key: u64) -> TwitchAlert {
+    /// Una imagen mayor no es para una alerta.
+    const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+    let event = event_of(entry);
+    let look = style.look(event);
+    // Una donación no viene de ninguna plataforma.
+    let platform = if entry.platform == Platform::Custom { "" } else { entry.platform.label() };
+    // Sin nombre (los seguidores de Kick), lo que ha pasado ocupa su sitio.
+    let (name, detail) = if entry.who.is_empty() { (entry.what.as_str(), "") } else { (entry.who.as_str(), entry.what.as_str()) };
+    let fill = |template: &str| AlertLook::fill(template, name, detail, platform);
+    let title = fill(&look.title);
+    let file = |path: &str| -> Option<Arc<[u8]>> {
+        let fits = !path.is_empty() && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_IMAGE);
+        fits.then(|| std::fs::read(path).ok()).flatten().map(Into::into)
+    };
+    let image = file(&look.image).or_else(|| look.badge.image().map(Into::into));
+    TwitchAlert {
+        key,
+        event,
+        // Sin texto principal no hay tarjeta.
+        name: if title.is_empty() { name.to_string() } else { title },
+        color: look.rgb,
+        title: fill(&look.text),
+        text: entry.note.trim().to_string(),
+        avatar: image,
+        everywhere: true,
+        icon: look.icon.clone(),
+        background: file(&look.background),
+        ..Default::default()
+    }
+}
+
 impl Chat {
     /// Encola las alertas que alguna fuente de la escena activa vaya a mostrar.
     pub fn queue_twitch_alerts(&mut self, alerts: Vec<(TwitchAlertEvent, Message)>, cx: &mut Context<Self>) {
         let styles = self.alert_styles(cx);
         for (event, message) in alerts {
-            if !styles.iter().any(|style| style.shows(event)) {
+            if !styles.iter().any(|style| !style.everywhere && style.shows(event)) {
                 continue;
             }
             if self.twitch_alerts.pending.len() >= MAX_QUEUED {
@@ -44,6 +95,41 @@ impl Chat {
             self.twitch_alerts.pending.push_back(queued);
         }
         if self.twitch_alerts.current.is_none() {
+            self.next_twitch_alert(cx);
+        }
+    }
+
+    /// Encola lo que llegue a «Actividad» para las fuentes «Alertas».
+    pub fn watch_activity(&mut self, activity: &Entity<Activity>, cx: &mut Context<Self>) {
+        cx.subscribe(activity, |this, _, entries: &Vec<Entry>, cx| this.queue_activity(entries, cx)).detach();
+    }
+
+    fn queue_activity(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
+        let styles = self.alert_styles(cx);
+        for entry in entries {
+            let event = event_of(entry);
+            let Some(style) = styles.iter().find(|style| style.everywhere && style.shows(event)) else { continue };
+            if self.twitch_alerts.pending.len() >= MAX_QUEUED {
+                break;
+            }
+            self.twitch_alerts.next_key += 1;
+            let alert = activity_alert(style, entry, self.twitch_alerts.next_key);
+            self.twitch_alerts.pending.push_back(Queued { alert, author: String::new(), emotes: Vec::new() });
+        }
+        if self.twitch_alerts.current.is_none() {
+            self.next_twitch_alert(cx);
+        }
+    }
+
+    /// Prueba desde Ajustes → Alertas: suena y se ve en el preview, sin emitirse.
+    pub fn test_alert(&mut self, event: TwitchAlertEvent, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let style = main.read(cx).config.alerts.clone();
+        self.twitch_alerts.next_key += 1;
+        let entry = super::super::alerts::sample(event);
+        let alert = TwitchAlert { test: true, ..activity_alert(&style, &entry, self.twitch_alerts.next_key) };
+        self.twitch_alerts.pending.push_front(Queued { alert, author: String::new(), emotes: Vec::new() });
+        if self.twitch_alerts.current.as_ref().is_none_or(|q| q.alert.test) {
             self.next_twitch_alert(cx);
         }
     }
@@ -139,6 +225,9 @@ impl Chat {
                 avatar: None,
                 emotes: Vec::new(),
                 test,
+                everywhere: false,
+                icon: String::new(),
+                background: None,
             },
             author: message.author.clone(),
             emotes: message.emotes.clone(),
@@ -156,24 +245,49 @@ impl Chat {
                 Picture::Failed => None,
             })
             .collect();
-        TwitchAlert { avatar: self.avatars.get(&queued.author).cloned(), emotes, ..queued.alert.clone() }
+        TwitchAlert { avatar: self.avatars.get(&queued.author).cloned().or_else(|| queued.alert.avatar.clone()), emotes, ..queued.alert.clone() }
     }
 
     /// Pasa a la siguiente alerta de la cola, o quita la que se ve si no quedan.
     fn next_twitch_alert(&mut self, cx: &mut Context<Self>) {
         let next = self.twitch_alerts.pending.pop_front();
+        let mut cue = None;
+        if let Some(Queued { alert, .. }) = &next
+            && alert.everywhere
+            && let Some(main) = self.main.upgrade()
+        {
+            let style = &main.read(cx).config.alerts;
+            let look = style.look(alert.event);
+            // Una prueba la oye quien emite, pero no llega al directo.
+            let mixer = (!alert.test).then(|| self.engine.mixer().clone());
+            let sounds = Cue {
+                sound: look.sound,
+                file: look.sound_file.clone(),
+                volume: style.volume,
+                speech: crate::speech::spoken(alert, look.read, &style.muted_words),
+                voice: style.voice.clone(),
+                voice_rate: style.voice_rate,
+            };
+            cue = Some((sounds, mixer));
+        }
         self.engine.set_twitch_alert(next.as_ref().map(|q| self.with_images(q)));
         self.twitch_alerts._timer = next.as_ref().map(|_| {
             let secs = self.alert_styles(cx).first().map_or(TwitchAlertStyle::default().duration_secs, |s| s.duration_secs);
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(secs.into())).await;
+                // No se va hasta que termine de oírse.
+                let heard = match cue {
+                    Some((cue, mixer)) => cx.background_executor().spawn(async move { cue.play(mixer) }).await,
+                    None => Duration::ZERO,
+                };
+                let shown = Duration::from_secs(secs.into()).max(heard + Duration::from_millis(500));
+                cx.background_executor().timer(shown).await;
                 this.update(cx, |this, cx| this.next_twitch_alert(cx)).ok();
             })
         });
         self.twitch_alerts.current = next;
     }
 
-    /// Estilos de las fuentes «Alertas de Twitch» de la escena activa.
+    /// Estilos de las fuentes de alertas de la escena activa.
     fn alert_styles(&self, cx: &App) -> Vec<TwitchAlertStyle> {
         let Some(main) = self.main.upgrade() else { return Vec::new() };
         let sources = &main.read(cx).config.active_scene().sources;

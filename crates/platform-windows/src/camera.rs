@@ -18,8 +18,14 @@ pub struct Device {
     pub name: String,
 }
 
-/// Cameras connected now.
+/// Cameras connected now, then the virtual ones (see `dshow`).
 pub fn cameras() -> Vec<Device> {
+    let mut list = connected();
+    list.extend(crate::dshow::cameras());
+    list
+}
+
+fn connected() -> Vec<Device> {
     match activates() {
         Ok(list) => list
             .iter()
@@ -89,8 +95,48 @@ fn fail() -> Error {
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 /// An open camera; frames come from `read`.
-pub struct Camera {
-    id: String,
+pub enum Camera {
+    Device(DeviceCamera),
+    Virtual(crate::dshow::Camera),
+}
+
+impl Camera {
+    /// Opens the camera with `id` at the format that best matches a canvas
+    /// `canvas_height` pixels tall running at `fps`.
+    pub fn open(id: &str, canvas_height: u32, fps: f64) -> Result<Self, Error> {
+        if id.starts_with(crate::dshow::PREFIX) {
+            crate::dshow::Camera::open(id, canvas_height, fps).map(Self::Virtual)
+        } else {
+            DeviceCamera::open(id, canvas_height, fps).map(Self::Device)
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Device(camera) => camera.size(),
+            Self::Virtual(camera) => camera.size(),
+        }
+    }
+
+    pub fn fps(&self) -> f64 {
+        match self {
+            Self::Device(camera) => camera.fps(),
+            Self::Virtual(camera) => camera.fps(),
+        }
+    }
+
+    /// Waits for the next frame and hands it to `deliver`. Returns `false`
+    /// when there was no frame this time (a gap in the stream).
+    pub fn read(&mut self, deliver: impl FnOnce(Frame<'_>)) -> Result<bool, Error> {
+        match self {
+            Self::Device(camera) => camera.read(deliver),
+            Self::Virtual(camera) => camera.read(deliver),
+        }
+    }
+}
+
+/// A camera opened through Media Foundation.
+pub struct DeviceCamera {
     source: IMFMediaSource,
     reader: IMFSourceReader,
     width: u32,
@@ -101,20 +147,20 @@ pub struct Camera {
 
 // SAFETY: the reader and source are free-threaded MTA objects (see
 // `mf::startup`) and are only used through `&mut self`.
-unsafe impl Send for Camera {}
+unsafe impl Send for DeviceCamera {}
 
 /// A native format the camera offers.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Mode {
-    width: u32,
-    height: u32,
-    fps: f64,
+pub(crate) struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
 }
 
 /// Picks the format closest to the canvas: the tallest one that fits its
 /// height (or the shortest above it), preferring at least 25 fps, then the
-/// frame rate closest to the canvas's.
-fn best_mode(modes: &[Mode], canvas_height: u32, fps: f64) -> Option<usize> {
+/// frame rate closest to the canvas's, then the widest.
+pub(crate) fn best_mode(modes: &[Mode], canvas_height: u32, fps: f64) -> Option<usize> {
     let key = |m: &Mode| {
         let fits = m.height <= canvas_height;
         let size = if fits {
@@ -124,7 +170,7 @@ fn best_mode(modes: &[Mode], canvas_height: u32, fps: f64) -> Option<usize> {
         };
         let smooth = m.fps >= 25.0;
         let rate = -((m.fps - fps).abs() * 100.0) as i64;
-        (smooth, fits, size, rate)
+        (smooth, fits, size, rate, m.width)
     };
     (0..modes.len()).max_by_key(|&i| key(&modes[i]))
 }
@@ -133,10 +179,8 @@ fn unpack(value: u64) -> (u32, u32) {
     ((value >> 32) as u32, value as u32)
 }
 
-impl Camera {
-    /// Opens the camera with `id` at the format that best matches a canvas
-    /// `canvas_height` pixels tall running at `fps`.
-    pub fn open(id: &str, canvas_height: u32, fps: f64) -> Result<Self, Error> {
+impl DeviceCamera {
+    fn open(id: &str, canvas_height: u32, fps: f64) -> Result<Self, Error> {
         mf::startup()?;
         let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
         // SAFETY: Media Foundation calls with valid attribute stores and
@@ -157,7 +201,6 @@ impl Camera {
                 }
             };
             Ok(Self {
-                id: id.to_string(),
                 source,
                 reader,
                 width: mode.width,
@@ -212,10 +255,6 @@ impl Camera {
                 },
             ))
         }
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -300,7 +339,7 @@ pub(crate) unsafe fn copy_rows(
     }
 }
 
-impl Drop for Camera {
+impl Drop for DeviceCamera {
     fn drop(&mut self) {
         // SAFETY: shutting down releases the device for other apps.
         unsafe {
@@ -340,6 +379,12 @@ mod tests {
         let modes = [mode(1280, 720, 30.0), mode(1280, 720, 60.0)];
         assert_eq!(best_mode(&modes, 720, 60.0), Some(1));
         assert_eq!(best_mode(&modes, 720, 30.0), Some(0));
+    }
+
+    #[test]
+    fn prefers_the_widest_of_equal_heights() {
+        let modes = [mode(1920, 1080, 30.0), mode(1440, 1080, 30.0)];
+        assert_eq!(best_mode(&modes, 1080, 30.0), Some(0));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Chat combinado (Twitch + YouTube) y el mensaje que se muestra en el directo.
+//! Chat combinado (Twitch + YouTube + Kick) y el mensaje que se muestra en el directo.
 //! Twitch y YouTube añaden aquí sus mensajes; el panel lateral los pinta.
 
 use super::main_view::MainView;
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod twitch_alerts;
+pub use twitch_alerts::activity_alert;
 
 /// Mensajes que se conservan (los más antiguos se descartan).
 const MAX_LINES: usize = 500;
@@ -249,7 +250,7 @@ impl Chat {
 
     /// Pasa los últimos mensajes a las fuentes «Chat» (que sólo trabajan si se ven).
     fn update_feeds(&self) {
-        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES)];
+        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES), (Platform::Kick, FEED_LINES)];
         let mut messages = Vec::new();
         for line in self.lines.iter().rev().filter(|line| !line.deleted) {
             let Line::Message(message) = &line.line else { continue };

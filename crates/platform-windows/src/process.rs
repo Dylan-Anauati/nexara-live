@@ -107,6 +107,56 @@ pub fn activate_other_instance() -> bool {
     true
 }
 
+/// Keeps a window of this process out of every screen capture (or lets it back
+/// in): what is behind it shows instead. `hwnd` is the raw window handle.
+pub fn exclude_from_capture(hwnd: isize, on: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let affinity = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // SAFETY: plain call; with a handle that is not a window of ours it fails.
+    let result = unsafe { SetWindowDisplayAffinity(HWND(hwnd as *mut _), affinity) };
+    if let Err(e) = &result {
+        log::warn!("Could not change whether the window is captured: {e}");
+    }
+    result.is_ok()
+}
+
+/// Whether the main mouse button is down now, also while Windows itself moves
+/// a window and the app gets no mouse events.
+pub fn mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain queries. The key state is the physical button, so it
+    // depends on whether the user swapped them.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0.into()) < 0
+    }
+}
+
+/// Where the pointer is inside `hwnd` (a raw window handle), in physical pixels
+/// from its client corner. It may be outside.
+pub fn pointer_in_window(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT::default();
+    // SAFETY: valid out pointer; a stale handle only makes the call fail.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        ScreenToClient(HWND(hwnd as *mut _), &mut point).as_bool().then_some((point.x, point.y))
+    }
+}
+
+/// Makes `owner` the owner of `hwnd` (raw handles of windows of this process):
+/// it stays above it and hides with it when it is minimized.
+pub fn set_window_owner(hwnd: isize, owner: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_HWNDPARENT, SetWindowLongPtrW};
+    // SAFETY: plain call; with a stale handle it fails and changes nothing.
+    unsafe { SetWindowLongPtrW(HWND(hwnd as *mut _), GWLP_HWNDPARENT, owner) };
+}
+
 /// Lower-case file name of the executable of process `pid`.
 fn image_file_name(pid: u32) -> Option<std::ffi::OsString> {
     // SAFETY: limited query access; the handle is closed below.
