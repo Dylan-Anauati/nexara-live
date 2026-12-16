@@ -6,6 +6,8 @@
 //! lo cambia, deja de funcionar hasta adaptarlo. Un hilo por conexión, que se
 //! reconecta solo.
 
+pub mod api;
+
 use crate::i18n::tr;
 use crate::twitch::http::{self, Body};
 use crate::websocket::{Socket, random};

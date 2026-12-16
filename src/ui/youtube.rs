@@ -357,6 +357,32 @@ impl YouTube {
         }
     }
 
+    /// Prepara el directo de cada clave con su título y categoría. `None` sin sesión.
+    pub(super) fn apply_info(
+        &mut self,
+        keys: Vec<String>,
+        info: api::BroadcastInfo,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<(), String>>> {
+        let client = self.client.clone()?;
+        let session = self.session;
+        Some(cx.spawn(async move |this, cx| {
+            let result = blocking(move || keys.iter().try_for_each(|key| client.prepare_broadcast(key, &info))).await;
+            let message = result.as_ref().err().map(|e| format!("{e:#}"));
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                match result {
+                    Ok(()) => this.sync_tokens(cx),
+                    Err(e) => this.api_error(e, cx),
+                }
+            })
+            .ok();
+            message.map_or(Ok(()), Err)
+        }))
+    }
+
     /// Empezó una emisión: el chat busca el directo enseguida.
     pub(super) fn stream_started(&self) {
         if let Some(poller) = &self.poller {

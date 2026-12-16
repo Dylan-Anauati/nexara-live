@@ -165,7 +165,7 @@ impl Authorization {
 
     /// Espera la vuelta del navegador (o `cancel`) y canjea el código por tokens.
     pub fn finish(self, client_id: &str, client_secret: Option<&str>, cancel: &AtomicBool) -> Result<Tokens> {
-        let code = self.wait_code(cancel)?;
+        let code = wait_code(&self.listener, &self.state, Provider::GOOGLE, cancel)?;
         let fields = vec![
             ("client_id", client_id),
             ("code", code.as_str()),
@@ -175,25 +175,38 @@ impl Authorization {
         ];
         token_request(&with_secret(fields, client_secret))
     }
+}
 
-    fn wait_code(&self, cancel: &AtomicBool) -> Result<String> {
-        let deadline = Instant::now() + Duration::from_secs(10 * 60);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("{}", tr("Cancelado", "Canceled"));
-            }
-            if Instant::now() > deadline {
-                bail!("{}", tr("No se completó el inicio de sesión a tiempo. Vuelve a intentarlo.", "Sign-in was not completed in time. Try again."));
-            }
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if let Some(code) = handle_redirect(stream, &self.state)? {
-                        return Ok(code);
-                    }
+/// Con quién se inicia sesión: lo que se conecta y quién lo autoriza.
+#[derive(Clone, Copy)]
+pub struct Provider {
+    service: &'static str,
+    issuer: &'static str,
+}
+
+impl Provider {
+    pub const GOOGLE: Self = Self { service: "YouTube", issuer: "Google" };
+    pub const KICK: Self = Self { service: "Kick", issuer: "Kick" };
+}
+
+/// Espera en el puerto local la vuelta del navegador con el código.
+pub fn wait_code(listener: &TcpListener, state: &str, provider: Provider, cancel: &AtomicBool) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", tr("Cancelado", "Canceled"));
+        }
+        if Instant::now() > deadline {
+            bail!("{}", tr("No se completó el inicio de sesión a tiempo. Vuelve a intentarlo.", "Sign-in was not completed in time. Try again."));
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Some(code) = handle_redirect(stream, state, provider)? {
+                    return Ok(code);
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return Err(e.into()),
             }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -202,8 +215,9 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>NEXARA LIVE</title
 <body style=\"font:16px -apple-system,sans-serif;background:#0e0f13;color:#e6e8ee;display:grid;place-items:center;height:90vh\">\
 <div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>";
 
-/// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta de Google.
-fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>> {
+/// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta del inicio de sesión.
+fn handle_redirect(mut stream: TcpStream, state: &str, provider: Provider) -> Result<Option<String>> {
+    let Provider { service, issuer } = provider;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -258,18 +272,18 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
         respond(
             &mut stream,
             "200 OK",
-            tr("No se ha conectado YouTube", "YouTube was not connected"),
+            &trf!("No se ha conectado {service}", "{service} was not connected"),
             tr("Puedes cerrar esta pestaña.", "You can close this tab."),
         );
         if error == "access_denied" {
-            bail!("{}", tr("Has rechazado el acceso en Google.", "You denied access on Google."));
+            bail!("{}", trf!("Has rechazado el acceso en {issuer}.", "You denied access on {issuer}."));
         }
-        bail!("{}", trf!("Google devolvió un error: {error}", "Google returned an error: {error}"));
+        bail!("{}", trf!("{issuer} devolvió un error: {error}", "{issuer} returned an error: {error}"));
     }
     respond(
         &mut stream,
         "200 OK",
-        tr("YouTube conectado", "YouTube connected"),
+        &trf!("{service} conectado", "{service} connected"),
         tr("Ya puedes cerrar esta pestaña y volver a NEXARA LIVE.", "You can now close this tab and go back to NEXARA LIVE."),
     );
     Ok(code)
@@ -391,6 +405,15 @@ pub struct Broadcast {
     pub id: String,
     pub title: String,
     pub live_chat_id: String,
+}
+
+/// Lo que se pone en el directo antes de emitir.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BroadcastInfo {
+    pub title: String,
+    pub category_id: String,
+    /// `public`, `unlisted` o `private`.
+    pub privacy: String,
 }
 
 pub struct ChatPage {
@@ -540,6 +563,73 @@ impl Client {
         Ok(parse_broadcasts(&data))
     }
 
+    /// Deja listo el directo que recibirá la señal de `key`, con su título y
+    /// categoría. Si ya hay uno esperando esa clave (o en marcha) se reutiliza;
+    /// si no, se crea uno que empieza y termina solo con la señal.
+    pub fn prepare_broadcast(&self, key: &str, info: &BroadcastInfo) -> Result<()> {
+        let streams = self.call("GET", "/liveStreams?part=cdn&mine=true&maxResults=50", None)?;
+        let stream = stream_id(&streams, key).ok_or_else(|| {
+            anyhow!(tr(
+                "la clave de emisión no es del canal conectado; copia la de YouTube Studio → Emitir en directo",
+                "the stream key doesn't belong to the connected channel; copy it from YouTube Studio → Go live",
+            ))
+        })?;
+        let list = |status: &str| {
+            let path =
+                format!("/liveBroadcasts?part=snippet,contentDetails,status&broadcastStatus={status}&broadcastType=all&maxResults=50");
+            self.call("GET", &path, None)
+        };
+        let video = if let Some(live) = bound_broadcast(&list("active")?, &stream, false) {
+            live.id
+        } else if let Some(waiting) = bound_broadcast(&list("upcoming")?, &stream, true) {
+            if waiting.privacy != info.privacy {
+                let body = serde_json::json!({ "id": waiting.id, "status": { "privacyStatus": info.privacy } });
+                self.call("PUT", "/liveBroadcasts?part=status", Some(&body))?;
+            }
+            waiting.id
+        } else {
+            self.create_broadcast(&stream, info)?
+        };
+        self.update_video(&video, info)
+    }
+
+    fn create_broadcast(&self, stream: &str, info: &BroadcastInfo) -> Result<String> {
+        let body = serde_json::json!({
+            "snippet": {
+                "title": info.title,
+                "scheduledStartTime": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            },
+            "status": { "privacyStatus": info.privacy, "selfDeclaredMadeForKids": false },
+            "contentDetails": {
+                "enableAutoStart": true,
+                "enableAutoStop": true,
+                "monitorStream": { "enableMonitorStream": false },
+            },
+        });
+        let created = self.call("POST", "/liveBroadcasts?part=snippet,status,contentDetails", Some(&body))?;
+        let id = created["id"].as_str().context(tr("YouTube no devolvió el directo creado", "YouTube didn't return the new broadcast"))?;
+        let path = format!("/liveBroadcasts/bind?part=id,contentDetails&id={}&streamId={}", encode(id), encode(stream));
+        if let Err(error) = self.call("POST", &path, None) {
+            // Sin clave no serviría: se quita para no dejar un directo suelto en el canal.
+            if let Err(e) = self.call("DELETE", &format!("/liveBroadcasts?id={}", encode(id)), None) {
+                log::warn!("YouTube: no se pudo quitar el directo sin clave: {e:#}");
+            }
+            return Err(error);
+        }
+        Ok(id.to_string())
+    }
+
+    /// Título y categoría del vídeo del directo, sin perder el resto de sus datos.
+    fn update_video(&self, id: &str, info: &BroadcastInfo) -> Result<()> {
+        let data = self.call("GET", &format!("/videos?part=snippet&id={}", encode(id)), None)?;
+        let current = data["items"]
+            .get(0)
+            .ok_or_else(|| anyhow!(tr("YouTube no encuentra el directo preparado", "YouTube can't find the prepared broadcast")))?;
+        let body = serde_json::json!({ "id": id, "snippet": video_snippet(&current["snippet"], info) });
+        self.call("PUT", "/videos?part=snippet", Some(&body))?;
+        Ok(())
+    }
+
     /// Espectadores simultáneos sumados de uno o varios directos (1 unidad de cuota).
     pub fn concurrent_viewers(&self, video_ids: &[&str]) -> Result<Option<u64>> {
         let ids = video_ids.iter().map(|id| encode(id)).collect::<Vec<_>>().join(",");
@@ -582,6 +672,45 @@ impl Client {
     }
 }
 
+/// Id de la emisión (`liveStreams`) que usa esa clave.
+fn stream_id(data: &Value, key: &str) -> Option<String> {
+    let key = key.trim();
+    let item = data["items"].as_array()?.iter().find(|i| i["cdn"]["ingestionInfo"]["streamName"].as_str() == Some(key))?;
+    item["id"].as_str().map(str::to_string)
+}
+
+#[derive(Debug, PartialEq)]
+struct Bound {
+    id: String,
+    privacy: String,
+}
+
+/// El directo asociado a la emisión `stream`; con `auto_start`, sólo los que
+/// empiezan solos al llegar la señal. De varios, el programado antes.
+fn bound_broadcast(data: &Value, stream: &str, auto_start: bool) -> Option<Bound> {
+    let item = data["items"]
+        .as_array()?
+        .iter()
+        .filter(|i| i["contentDetails"]["boundStreamId"].as_str() == Some(stream))
+        .filter(|i| !auto_start || i["contentDetails"]["enableAutoStart"].as_bool() == Some(true))
+        .min_by_key(|i| i["snippet"]["scheduledStartTime"].as_str().unwrap_or_default().to_string())?;
+    Some(Bound {
+        id: item["id"].as_str()?.to_string(),
+        privacy: item["status"]["privacyStatus"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// YouTube borra lo que no se le reenvía: se copia lo que ya tenía el vídeo.
+fn video_snippet(current: &Value, info: &BroadcastInfo) -> Value {
+    let mut snippet = serde_json::json!({ "title": info.title, "categoryId": info.category_id });
+    for field in ["description", "tags", "defaultLanguage", "defaultAudioLanguage"] {
+        if let Some(value) = current.get(field) {
+            snippet[field] = value.clone();
+        }
+    }
+    snippet
+}
+
 fn pick_ingest(data: &Value) -> Option<Ingest> {
     let items = data["items"].as_array()?;
     let item = items.iter().find(|i| i["snippet"]["isDefaultStream"].as_bool() == Some(true)).or(items.first())?;
@@ -620,7 +749,7 @@ mod tests {
         // Las dos peticiones ya están en la cola de accept cuando empieza la espera.
         let favicon = get("/favicon.ico");
         let redirect = get(&format!("/?state={}&code=4%2Fabc&scope=x", auth.state));
-        assert_eq!(auth.wait_code(&AtomicBool::new(false)).unwrap(), "4/abc");
+        assert_eq!(wait_code(&auth.listener, &auth.state, Provider::GOOGLE, &AtomicBool::new(false)).unwrap(), "4/abc");
         let response = |mut stream: TcpStream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut page = String::new();
@@ -629,6 +758,47 @@ mod tests {
         };
         assert!(response(favicon).starts_with("HTTP/1.1 404"));
         assert!(response(redirect).contains("YouTube conectado"));
+    }
+
+    #[test]
+    fn finds_the_stream_of_a_key() {
+        let data = serde_json::json!({ "items": [
+            { "id": "s1", "cdn": { "ingestionInfo": { "streamName": "una" } } },
+            { "id": "s2", "cdn": { "ingestionInfo": { "streamName": "otra" } } }
+        ]});
+        assert_eq!(stream_id(&data, " otra "), Some("s2".into()));
+        assert_eq!(stream_id(&data, "ajena"), None);
+    }
+
+    #[test]
+    fn reuses_only_broadcasts_bound_to_the_stream() {
+        let item = |id: &str, stream: &str, auto: bool, at: &str| {
+            serde_json::json!({
+                "id": id,
+                "snippet": { "scheduledStartTime": at },
+                "status": { "privacyStatus": "unlisted" },
+                "contentDetails": { "boundStreamId": stream, "enableAutoStart": auto }
+            })
+        };
+        let data = serde_json::json!({ "items": [
+            item("ajeno", "s1", true, "2026-01-01T00:00:00Z"),
+            item("manual", "s2", false, "2026-01-02T00:00:00Z"),
+            item("tarde", "s2", true, "2026-01-04T00:00:00Z"),
+            item("pronto", "s2", true, "2026-01-03T00:00:00Z")
+        ]});
+        assert_eq!(bound_broadcast(&data, "s2", true), Some(Bound { id: "pronto".into(), privacy: "unlisted".into() }));
+        assert_eq!(bound_broadcast(&data, "s2", false).unwrap().id, "manual");
+        assert_eq!(bound_broadcast(&data, "s3", false), None);
+    }
+
+    #[test]
+    fn video_update_keeps_the_other_fields() {
+        let current = serde_json::json!({ "title": "Viejo", "categoryId": "24", "description": "Mis redes", "tags": ["r6"], "channelId": "UC1" });
+        let info = BroadcastInfo { title: "Nuevo".into(), category_id: "20".into(), privacy: "public".into() };
+        assert_eq!(
+            video_snippet(&current, &info),
+            serde_json::json!({ "title": "Nuevo", "categoryId": "20", "description": "Mis redes", "tags": ["r6"] })
+        );
     }
 
     #[test]

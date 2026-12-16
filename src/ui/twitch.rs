@@ -933,6 +933,44 @@ impl Twitch {
         .detach();
     }
 
+    /// Pone título y categoría conservando etiquetas e idioma. `None` sin sesión.
+    pub fn apply_info(
+        &mut self,
+        title: String,
+        category: Option<api::Category>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<(), String>>> {
+        let (client, user) = (self.client.clone()?, self.user.clone()?);
+        let session = self.session;
+        Some(cx.spawn(async move |this, cx| {
+            let result = blocking(move || {
+                let mut info = client.channel(&user.id)?;
+                info.title = title;
+                (info.game_id, info.game_name) = category.map(|c| (c.id, c.name)).unwrap_or_default();
+                client.update_channel(&user.id, &info)?;
+                Ok(info)
+            })
+            .await;
+            let message = result.as_ref().err().map(|e| format!("{e:#}"));
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                match result {
+                    Ok(info) => {
+                        this.channel = Some(info);
+                        this.channel_revision += 1;
+                        this.sync_tokens(cx);
+                        cx.notify();
+                    }
+                    Err(e) => this.api_error(e, cx),
+                }
+            })
+            .ok();
+            message.map_or(Ok(()), Err)
+        }))
+    }
+
     pub fn search_categories(
         &self,
         query: String,
