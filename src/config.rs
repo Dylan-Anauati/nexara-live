@@ -2449,6 +2449,8 @@ pub struct BotSettings {
     pub raffle_word: String,
     /// Peticiones de canciones con «!cancion».
     pub songs: bool,
+    /// «!dado», «!8ball» y, con los puntos encendidos, «!duelo».
+    pub games: bool,
 }
 
 impl Default for BotSettings {
@@ -2465,6 +2467,7 @@ impl Default for BotSettings {
             rewards: Vec::new(),
             raffle_word: "!participar".into(),
             songs: false,
+            games: false,
         }
     }
 }

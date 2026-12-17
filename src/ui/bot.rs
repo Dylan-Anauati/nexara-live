@@ -75,8 +75,21 @@ impl Values {
         }
     }
 
+    /// Como `get`, y además lo que sólo tiene sentido en el chat: en pantalla,
+    /// `{tiempo}` obligaría a repintar cada segundo.
+    fn for_chat(&self, name: &str, live_secs: u64) -> Option<String> {
+        (name == "tiempo").then(|| duration(live_secs)).or_else(|| self.get(name))
+    }
+
     pub fn fill(&self, text: &str) -> String {
         fill(text, |name| self.get(name))
+    }
+}
+
+fn duration(secs: u64) -> String {
+    match (secs / 3600, secs / 60 % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 
@@ -139,6 +152,9 @@ impl Bot {
         .detach();
         let mut brain = Brain::default();
         brain.viewers = load_points(&path);
+        let mut seed = [0; 8];
+        let _ = getrandom::fill(&mut seed);
+        brain.seed = u64::from_le_bytes(seed);
         Self { main, chat, brain, started: Instant::now(), was_live: false, ticks: 0, _subs: subs }
     }
 
@@ -160,6 +176,7 @@ impl Bot {
         let Some(main) = self.main.upgrade() else { return };
         let m = main.read(cx);
         let (settings, live, values) = (m.config.bot.clone(), m.engine.is_streaming(), m.values.clone());
+        let live_secs = m.engine.live_secs();
         if !settings.enabled {
             return;
         }
@@ -177,7 +194,7 @@ impl Bot {
                 text: &message.text,
                 trusted,
             };
-            let actions = self.brain.on_message(&settings, incoming, now, live, &|name| values.get(name));
+            let actions = self.brain.on_message(&settings, incoming, now, live, &|name| values.for_chat(name, live_secs));
             for action in actions {
                 match action {
                     Action::Remove(reason) => self.remove(message, reason, cx),
@@ -204,9 +221,9 @@ impl Bot {
             values.donate = donate;
         });
         let m = main.read(cx);
-        let (settings, values) = (m.config.bot.clone(), m.values.clone());
+        let (settings, values, live_secs) = (m.config.bot.clone(), m.values.clone(), m.engine.live_secs());
         let open = self.open_chats(cx);
-        let actions = self.brain.tick(&settings, &open, self.now(), live, &|name| values.get(name));
+        let actions = self.brain.tick(&settings, &open, self.now(), live, &|name| values.for_chat(name, live_secs));
         actions.into_iter().for_each(|a| self.act(a, cx));
         self.ticks += 1;
         if self.ticks.is_multiple_of(SAVE_EVERY) && std::mem::take(&mut self.brain.dirty) {
@@ -528,6 +545,18 @@ impl Render for BotForm {
             }
             points.push(self.adder("bot-reward-add", [None, Some(90.)], &self.reward, add_reward, cx));
         }
+        points.push(
+            row(
+                tr("Juegos", "Games"),
+                Some(tr(
+                    "!dado, !8ball y, con los puntos encendidos, !duelo @nombre 50: el rival tiene un minuto para escribir !aceptar.",
+                    "!dice, !8ball and, with points on, !duel @name 50: the rival has a minute to type !accept.",
+                )),
+                self.switch("bot-games", s.games, |s, on| s.games = on, cx),
+                cx,
+            )
+            .into_any_element(),
+        );
         let mut songs = vec![
             row(
                 tr("Aceptar peticiones", "Accept requests"),
@@ -633,8 +662,8 @@ impl Render for BotForm {
             .child(section(
                 group(tr("Comandos", "Commands"), commands, cx).into_any_element(),
                 tr(
-                    "Escribe el nombre sin «!». En la respuesta puedes poner {usuario}, {donar} (el enlace de tu página de donaciones), {espectadores}, {seguidores}, {ultimo_seguidor} o {ultimo_sub}. !comandos enseña la lista.",
-                    "Type the name without \"!\". Replies can use {usuario}, {donar} (the link to your donation page), {espectadores}, {seguidores}, {ultimo_seguidor} or {ultimo_sub}. !commands shows the list.",
+                    "Escribe el nombre sin «!». En la respuesta puedes poner {usuario}, {donar} (el enlace de tu página de donaciones), {tiempo} (lo que llevas en directo), {espectadores}, {seguidores}, {ultimo_seguidor} o {ultimo_sub}. !comandos enseña la lista.",
+                    "Type the name without \"!\". Replies can use {usuario}, {donar} (the link to your donation page), {tiempo} (how long you've been live), {espectadores}, {seguidores}, {ultimo_seguidor} or {ultimo_sub}. !commands shows the list.",
                 ),
                 cx,
             ))

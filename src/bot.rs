@@ -22,6 +22,10 @@ const POINTS: u64 = 10;
 const SONGS: usize = 50;
 const SONGS_EACH: usize = 2;
 const SONG_CHARS: usize = 100;
+/// Lo que se espera a que alguien acepte un duelo.
+const DUEL_MS: u64 = MINUTE;
+/// Puntos de un duelo si no se dice cuántos.
+const DUEL_POINTS: u64 = 50;
 
 pub struct Incoming<'a> {
     pub platform: Platform,
@@ -119,8 +123,23 @@ fn song_request(text: &str) -> Option<&str> {
     is_song.then(|| rest.trim())
 }
 
+/// Un reto sin contestar.
+struct Duel {
+    until: u64,
+    /// Quien reta: su clave, su nombre y dónde escribe.
+    who: String,
+    name: String,
+    platform: Platform,
+    /// A quién, en minúsculas.
+    rival: String,
+    points: u64,
+}
+
 #[derive(Default)]
 pub struct Brain {
+    /// Semilla de los juegos; quien lo crea pone una al azar.
+    pub seed: u64,
+    duels: Vec<Duel>,
     /// Canciones pedidas, por orden de llegada.
     pub songs: VecDeque<Song>,
     next_song: u64,
@@ -251,7 +270,7 @@ impl Brain {
         }
         let Some(command) = first.strip_prefix('!') else { return Vec::new() };
         let mut actions = Vec::new();
-        let Some(reply) = self.reply(settings, command, rest, &who, &message, values, &mut actions) else { return actions };
+        let Some(reply) = self.reply(settings, command, rest, &who, &message, now, values, &mut actions) else { return actions };
         // Un canje siempre se contesta: ya se le han cobrado los puntos.
         if !actions.is_empty() || self.ready(message.platform, command, now) {
             actions.push(self.say(message.platform, &reply, now));
@@ -267,6 +286,7 @@ impl Brain {
         rest: &str,
         who: &str,
         message: &Incoming<'_>,
+        now: u64,
         values: &dyn Fn(&str) -> Option<String>,
         actions: &mut Vec<Action>,
     ) -> Option<String> {
@@ -288,6 +308,13 @@ impl Brain {
                     all.push("!cancion".into());
                     all.push("!cola".into());
                 }
+                if settings.games {
+                    all.push("!dado".into());
+                    all.push("!8ball".into());
+                    if settings.points {
+                        all.push("!duelo".into());
+                    }
+                }
                 if settings.points {
                     all.push("!puntos".into());
                     all.push("!top".into());
@@ -306,6 +333,29 @@ impl Brain {
                 let next: Vec<String> = (1..).zip(self.songs.iter().take(3)).map(|(i, s)| format!("{i}. {}", s.text)).collect();
                 Some(trf!("{} en cola: {}", "{} queued: {}", self.songs.len(), next.join("  ")))
             }
+            "dado" | "dice" if settings.games => {
+                let sides = rest.parse().ok().filter(|n| (2..=1000).contains(n)).unwrap_or(6);
+                let rolled = self.random(sides) + 1;
+                Some(trf!("{user} ha sacado un {rolled} (de 1 a {sides})", "{user} rolled a {rolled} (1 to {sides})"))
+            }
+            "8ball" | "bola8" if settings.games => {
+                if rest.is_empty() {
+                    return Some(trf!("{user}, pregúntame algo: !8ball ¿ganaremos esta?", "{user}, ask me something: !8ball will we win this one?"));
+                }
+                let answers = [
+                    tr("Sí, sin duda", "Yes, definitely"),
+                    tr("Todo apunta a que sí", "All signs point to yes"),
+                    tr("Puede que sí", "Maybe"),
+                    tr("Pregúntamelo después de esta ronda", "Ask me again after this round"),
+                    tr("No lo veo claro", "I'm not so sure"),
+                    tr("Yo no apostaría por ello", "I wouldn't bet on it"),
+                    tr("Ni de broma", "No way"),
+                ];
+                let answer = answers[self.random(answers.len() as u64) as usize];
+                Some(trf!("{user}, {answer}", "{user}, {answer}"))
+            }
+            "duelo" | "duel" if settings.games && settings.points => self.challenge(rest, who, message, now, actions),
+            "aceptar" | "accept" if settings.games && settings.points => self.fight(who, message, now, actions),
             "puntos" | "points" if settings.points => {
                 Some(trf!("{user}, tienes {points} puntos", "{user}, you have {points} points"))
             }
@@ -333,6 +383,101 @@ impl Brain {
                 Some(trf!("{user} ha canjeado «{name}»", "{user} redeemed \"{name}\""))
             }
             _ => None,
+        }
+    }
+
+    /// Un número de 0 a `below` - 1 (SplitMix64: para jugar, de sobra).
+    fn random(&mut self, below: u64) -> u64 {
+        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % below.max(1)
+    }
+
+    fn points_of(&self, who: &str) -> u64 {
+        self.viewers.get(who).map_or(0, |v| v.points)
+    }
+
+    /// «!duelo @nombre 100». Lo que devuelve es un «no se puede»; el reto sale
+    /// por `actions`, que se envían siempre.
+    fn challenge(&mut self, rest: &str, who: &str, message: &Incoming<'_>, now: u64, actions: &mut Vec<Action>) -> Option<String> {
+        let user = mention(message.name);
+        // Los nombres de YouTube pueden llevar espacios: los puntos van al final.
+        let (rival, points) = match rest.rsplit_once(char::is_whitespace).map(|(name, n)| (name, n.parse::<u64>())) {
+            Some((name, Ok(points))) => (name, points),
+            _ => (rest, DUEL_POINTS),
+        };
+        let rival = rival.trim().trim_start_matches('@').to_lowercase();
+        if rival.is_empty() || points == 0 {
+            return Some(trf!("{user}, escribe !duelo, el nombre y los puntos: !duelo @nombre 50", "{user}, type !duel, the name and the points: !duel @name 50"));
+        }
+        self.duels.retain(|d| d.until > now);
+        if self.duels.iter().any(|d| d.who == who) {
+            return Some(trf!("{user}, ya tienes un duelo esperando", "{user}, you already have a duel waiting"));
+        }
+        let have = self.points_of(who);
+        if have < points {
+            return Some(trf!("{user}, no te alcanza: tienes {have} puntos", "{user}, you don't have enough: you have {have} points"));
+        }
+        let found = self.viewers.iter().find(|(key, v)| *key != who && v.name.to_lowercase() == rival && v.points >= points);
+        let Some((key, viewer)) = found else {
+            return Some(trf!("{user}, no encuentro a ese rival con {points} puntos", "{user}, I can't find that rival with {points} points"));
+        };
+        let other = mention(&viewer.name);
+        // Si está en otro chat, también se le avisa allí.
+        let place = CHATS.into_iter().find(|p| key.starts_with(&format!("{p:?}:")));
+        let text = trf!(
+            "{other}, {user} te reta a un duelo por {points} puntos. Tienes un minuto para escribir !aceptar",
+            "{other}, {user} challenges you to a duel for {points} points. You have a minute to type !accept"
+        );
+        self.duels.push(Duel {
+            until: now + DUEL_MS,
+            who: who.into(),
+            name: message.name.into(),
+            platform: message.platform,
+            rival,
+            points,
+        });
+        self.tell_both(message.platform, place, &text, now, actions);
+        None
+    }
+
+    /// «!aceptar»: se juega el duelo más antiguo que espera a esta persona.
+    fn fight(&mut self, who: &str, message: &Incoming<'_>, now: u64, actions: &mut Vec<Action>) -> Option<String> {
+        self.duels.retain(|d| d.until > now);
+        let name = message.name.trim_start_matches('@').to_lowercase();
+        let ix = self.duels.iter().position(|d| d.rival == name && d.who != who)?;
+        let points = self.duels[ix].points;
+        if self.points_of(who) < points {
+            return Some(trf!("{}, no te alcanzan los puntos", "{}, you don't have enough points", mention(message.name)));
+        }
+        let duel = self.duels.remove(ix);
+        // Pudo gastarlos mientras esperaba.
+        if self.points_of(&duel.who) < points {
+            return Some(trf!("{} ya no tiene esos puntos", "{} no longer has those points", mention(&duel.name)));
+        }
+        let (mut winner, mut loser) = ((duel.who.as_str(), duel.name.as_str()), (who, message.name));
+        if self.random(2) == 1 {
+            std::mem::swap(&mut winner, &mut loser);
+        }
+        if let Some(v) = self.viewers.get_mut(loser.0) {
+            v.points -= points;
+        }
+        if let Some(v) = self.viewers.get_mut(winner.0) {
+            v.points += points;
+        }
+        self.dirty = true;
+        let (won, lost) = (mention(winner.1), mention(loser.1));
+        let text = trf!("¡{won} gana el duelo y se lleva {points} puntos de {lost}!", "{won} wins the duel and takes {points} points from {lost}!");
+        self.tell_both(message.platform, Some(duel.platform), &text, now, actions);
+        None
+    }
+
+    fn tell_both(&mut self, here: Platform, there: Option<Platform>, text: &str, now: u64, actions: &mut Vec<Action>) {
+        actions.push(self.say(here, text, now));
+        if let Some(there) = there.filter(|p| *p != here) {
+            actions.push(self.say(there, text, now));
         }
     }
 
@@ -568,6 +713,57 @@ mod tests {
         s.songs = false;
         s.block_links = false;
         assert!(super::tests::send(&mut brain, &s, "eva", "!cancion hola", 90_000).is_empty());
+    }
+
+    #[test]
+    fn dice_and_the_8_ball_answer_only_when_games_are_on() {
+        let (mut brain, mut s) = (Brain::default(), settings());
+        assert!(send(&mut brain, &s, "ana", "!dado", 1_000).is_empty());
+        s.games = true;
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..200 {
+            let Action::Say { text, .. } = send(&mut brain, &s, "ana", "!dado", 10_000 * (i + 1)).remove(0) else { panic!() };
+            seen.insert(text.strip_prefix("@ana ha sacado un ").unwrap().chars().next().unwrap());
+        }
+        assert_eq!(seen.into_iter().collect::<String>(), "123456");
+        assert!(matches!(&send(&mut brain, &s, "ana", "!8ball ¿ganamos?", 9_000_000)[..], [Action::Say { text, .. }] if text.starts_with("@ana, ")));
+        assert!(matches!(&send(&mut brain, &s, "ana", "!8ball", 9_100_000)[..], [Action::Say { text, .. }] if text.contains("pregúntame")));
+    }
+
+    #[test]
+    fn duels_move_points_only_when_accepted_in_time() {
+        let (mut brain, mut s) = (Brain::default(), settings());
+        (s.games, s.points) = (true, true);
+        for (who, points) in [("Twitch:ana", 100), ("Kick:Luis Gil", 80), ("Twitch:eva", 10)] {
+            let name = who.split_once(':').unwrap().1.into();
+            brain.viewers.insert(who.into(), Viewer { name, points });
+        }
+        let as_luis = |brain: &mut Brain, text: &str, now| {
+            let message = Incoming { platform: Platform::Kick, author: "Luis Gil", name: "Luis Gil", text, trusted: false };
+            // Sin directo no se ganan puntos por hablar.
+            brain.on_message(&s, message, now, false, &none)
+        };
+        let as_ana = |brain: &mut Brain, text: &str, now| {
+            let message = Incoming { platform: Platform::Twitch, author: "ana", name: "ana", text, trusted: false };
+            brain.on_message(&s, message, now, false, &none)
+        };
+        let total = |b: &Brain| (b.points_of("Twitch:ana"), b.points_of("Kick:Luis Gil"));
+        let refused = |actions: Vec<Action>, why: &str| assert!(matches!(&actions[..], [Action::Say { text, .. }] if text.contains(why)), "{actions:?}");
+        refused(as_ana(&mut brain, "!duelo", 1_000), "!duelo @nombre 50");
+        refused(as_ana(&mut brain, "!duelo @ana 50", 10_000), "no encuentro");
+        refused(as_ana(&mut brain, "!duelo @eva 50", 20_000), "no encuentro");
+        refused(as_ana(&mut brain, "!duelo @luis gil 101", 30_000), "no te alcanza");
+        // El rival está en Kick: se le avisa también allí.
+        assert_eq!(as_ana(&mut brain, "!duelo @Luis Gil 80", 40_000).len(), 2);
+        refused(as_ana(&mut brain, "!duelo @luis gil 10", 50_000), "ya tienes un duelo");
+        assert!(as_ana(&mut brain, "!aceptar", 51_000).is_empty(), "nadie se acepta a sí mismo");
+        assert!(as_luis(&mut brain, "!aceptar", 101_000).is_empty(), "ya había pasado el minuto");
+        assert_eq!(total(&brain), (100, 80));
+        as_ana(&mut brain, "!duelo @luis gil 80", 110_000);
+        assert_eq!(as_luis(&mut brain, "!aceptar", 120_000).len(), 2);
+        assert!(matches!(total(&brain), (180, 0) | (20, 160)), "{:?}", total(&brain));
+        assert!(brain.dirty);
+        assert!(as_luis(&mut brain, "!aceptar", 130_000).is_empty(), "no se juega dos veces");
     }
 
     #[test]
