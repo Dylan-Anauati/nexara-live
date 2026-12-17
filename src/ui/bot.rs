@@ -29,6 +29,8 @@ pub struct Values {
     followers: u64,
     subs: u64,
     viewers: u64,
+    /// Dirección de la página de donaciones.
+    donate: Option<String>,
 }
 
 impl Values {
@@ -62,6 +64,7 @@ impl Values {
             };
         }
         match name {
+            "donar" => self.donate.clone(),
             "seguidores" => Some(self.followers.to_string()),
             "subs" => Some(self.subs.to_string()),
             "espectadores" => Some(self.viewers.to_string()),
@@ -190,6 +193,7 @@ impl Bot {
         let m = main.read(cx);
         let live = m.engine.is_streaming();
         let viewers = [m.viewers.twitch, m.viewers.youtube, m.viewers.kick].into_iter().flatten().sum();
+        let donate = m.config.donations.url();
         let fresh = live && !self.was_live;
         self.was_live = live;
         self.update_values(cx, |values| {
@@ -197,6 +201,7 @@ impl Bot {
                 (values.followers, values.subs) = (0, 0);
             }
             values.viewers = viewers;
+            values.donate = donate;
         });
         let m = main.read(cx);
         let (settings, values) = (m.config.bot.clone(), m.values.clone());
@@ -599,8 +604,8 @@ impl Render for BotForm {
             .child(section(
                 group(tr("Comandos", "Commands"), commands, cx).into_any_element(),
                 tr(
-                    "Escribe el nombre sin «!». En la respuesta puedes poner {usuario}, {espectadores}, {seguidores}, {ultimo_seguidor} o {ultimo_sub}. !comandos enseña la lista.",
-                    "Type the name without \"!\". Replies can use {usuario}, {espectadores}, {seguidores}, {ultimo_seguidor} or {ultimo_sub}. !commands shows the list.",
+                    "Escribe el nombre sin «!». En la respuesta puedes poner {usuario}, {donar} (el enlace de tu página de donaciones), {espectadores}, {seguidores}, {ultimo_seguidor} o {ultimo_sub}. !comandos enseña la lista.",
+                    "Type the name without \"!\". Replies can use {usuario}, {donar} (the link to your donation page), {espectadores}, {seguidores}, {ultimo_seguidor} or {ultimo_sub}. !commands shows the list.",
                 ),
                 cx,
             ))

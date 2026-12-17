@@ -50,6 +50,7 @@ pub struct SettingsView {
     kick_channel: Entity<InputState>,
     /// Token de StreamElements.
     streamelements: Entity<InputState>,
+    donations: Entity<super::donations::DonationsForm>,
     /// Sección «Alertas».
     alerts: Entity<super::alerts::AlertsView>,
     /// Sección «Bot».
@@ -83,10 +84,11 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let kick = m.kick.clone();
     let kick_account = m.kick_account.clone();
     let tips = m.tips.clone();
+    let donations = m.donations.clone();
     let bot = m.bot.clone();
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, &bot, live, &config, window, cx);
+        let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, &donations, &bot, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
         view.expanded = expanded;
         view
@@ -232,6 +234,7 @@ impl SettingsView {
         kick: Entity<super::kick::Kick>,
         kick_account: Entity<super::kick_account::KickAccount>,
         tips: Entity<super::tips::Tips>,
+        donations: &Entity<super::donations::Donations>,
         bot: &Entity<super::bot::Bot>,
         live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
@@ -384,6 +387,8 @@ impl SettingsView {
         }));
         let alerts = cx.new(|cx| super::alerts::AlertsView::new(main.clone(), config.alerts.clone(), window, cx));
         let bot = cx.new(|cx| super::bot::BotForm::new(main.clone(), bot, config.bot.clone(), window, cx));
+        let donations =
+            cx.new(|cx| super::donations::DonationsForm::new(main.clone(), donations, config.donations.clone(), window, cx));
         let streamelements = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(config.streamelements_token.clone())
@@ -425,6 +430,7 @@ impl SettingsView {
             kick_client,
             kick_channel,
             streamelements,
+            donations,
             alerts,
             bot,
             english: crate::i18n::is_english(),
@@ -949,9 +955,10 @@ impl SettingsView {
                     .child(card(rows, cx))
                     .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
             )
+            .child(self.donations.clone())
             .child(
                 group(
-                    tr("Donaciones", "Donations"),
+                    tr("Donaciones con StreamElements", "Donations with StreamElements"),
                     [row_stacked(
                         "StreamElements",
                         Some(tr("Las donaciones aparecen en el panel Actividad.", "Donations show up in the Activity panel.")),

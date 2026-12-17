@@ -213,6 +213,11 @@ fn has_blocked(text: &str, blocked: &str) -> bool {
     blocked.split(',').map(padded).any(|word| !word.trim().is_empty() && text.contains(&word))
 }
 
+/// ¿Se puede enseñar este texto de fuera del chat (una donación)?
+pub fn is_allowed(settings: &BotSettings, text: &str) -> bool {
+    !has_blocked(text, &settings.blocked_words) && !(settings.block_links && has_link(text))
+}
+
 impl Brain {
     /// `values`: los datos del directo que pueden usar las respuestas.
     pub fn on_message(
@@ -276,6 +281,9 @@ impl Brain {
         match command {
             "comandos" | "commands" => {
                 let mut all: Vec<String> = settings.commands.iter().map(|c| format!("!{}", c.name)).collect();
+                if values("donar").is_some() {
+                    all.push("!donar".into());
+                }
                 if settings.songs {
                     all.push("!cancion".into());
                     all.push("!cola".into());
@@ -289,6 +297,7 @@ impl Brain {
                 }
                 (!all.is_empty()).then(|| trf!("Comandos: {}", "Commands: {}", all.join(" ")))
             }
+            "donar" | "donate" => values("donar").map(|url| trf!("Puedes apoyar el directo aquí: {url}", "You can support the stream here: {url}")),
             "cancion" | "canción" | "song" | "sr" if settings.songs => Some(self.request_song(rest, who, message.name, actions)),
             "cola" | "queue" if settings.songs => {
                 if self.songs.is_empty() {
@@ -539,6 +548,17 @@ mod tests {
         s.songs = false;
         s.block_links = false;
         assert!(super::tests::send(&mut brain, &s, "eva", "!cancion hola", 90_000).is_empty());
+    }
+
+    #[test]
+    fn the_donation_link_is_only_given_if_there_is_a_page() {
+        let (mut brain, s) = (Brain::default(), settings());
+        let message = || Incoming { platform: Platform::Twitch, author: "ana", name: "ana", text: "!donar", trusted: false };
+        assert!(brain.on_message(&s, message(), 1_000, true, &none).is_empty());
+        let page = |name: &str| (name == "donar").then(|| "https://don.example".to_string());
+        assert_eq!(brain.on_message(&s, message(), 2_000, true, &page), said("Puedes apoyar el directo aquí: https://don.example"));
+        let s = BotSettings { blocked_words: "malo".into(), block_links: true, ..settings() };
+        assert!(is_allowed(&s, "¡Vamos!") && !is_allowed(&s, "eres MALO") && !is_allowed(&s, "mira bit.ly/x"));
     }
 
     #[test]

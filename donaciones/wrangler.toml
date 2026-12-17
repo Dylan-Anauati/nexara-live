@@ -1,0 +1,13 @@
+name = "donaciones"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+workers_dev = true
+rules = [{ type = "Data", globs = ["**/*.woff2"], fallthrough = true }]
+
+[[durable_objects.bindings]]
+name = "CAJA"
+class_name = "Caja"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Caja"]
