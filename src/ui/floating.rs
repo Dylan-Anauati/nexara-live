@@ -4,9 +4,9 @@
 //! Qué paneles flotan y dónde está en `UiSettings::floating`; `Shell` abre y
 //! cierra las ventanas para que coincidan (ver `Shell::sync_floats`).
 
-use super::main_view::{DockColumn, MainView, MeterSlots, Shell, exclude_from_capture, meter_levels, window_actions};
+use super::main_view::{MainView, MeterSlots, Shell, exclude_from_capture, meter_levels, window_actions};
 use super::meters::Meters;
-use crate::config::{DockPanel, FloatingPanel};
+use crate::config::{DockPanel, FloatingPanel, SavedBounds};
 use crate::i18n::tr;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -43,16 +43,23 @@ impl DockPanel {
             DockPanel::Activity => ("Actividad", "Activity"),
             DockPanel::Controls => ("Controles", "Controls"),
             DockPanel::Setup => ("Qué emitir", "What to stream"),
+            DockPanel::Chat => ("Chat", "Chat"),
+            DockPanel::StreamInfo => ("Información del stream", "Stream info"),
         }
     }
 
     /// ¿Sale en el modo simple (`true`) o en el avanzado?
     pub fn in_mode(self, simple: bool) -> bool {
         match self {
-            DockPanel::Destinations | DockPanel::Controls => true,
+            DockPanel::Destinations | DockPanel::Controls | DockPanel::Chat | DockPanel::StreamInfo => true,
             DockPanel::Setup => simple,
             _ => !simple,
         }
+    }
+
+    /// Son del panel lateral, no de los de abajo.
+    pub fn is_side(self) -> bool {
+        matches!(self, DockPanel::Chat | DockPanel::StreamInfo)
     }
 
     /// ¿Pinta vúmetros? Sólo hay uno en cada modo.
@@ -70,6 +77,8 @@ impl DockPanel {
             DockPanel::Activity => size(px(320.), px(440.)),
             DockPanel::Controls => size(px(290.), px(320.)),
             DockPanel::Setup => size(px(500.), px(370.)),
+            DockPanel::Chat => size(px(380.), px(620.)),
+            DockPanel::StreamInfo => size(px(400.), px(640.)),
         }
     }
 }
@@ -101,7 +110,7 @@ impl Render for PanelDrag {
 pub struct FloatingWindow {
     panel: DockPanel,
     main: Entity<MainView>,
-    column: Entity<DockColumn>,
+    content: AnyView,
     meters: Entity<Meters>,
     meter_slots: MeterSlots,
     focus: FocusHandle,
@@ -119,7 +128,7 @@ impl FloatingWindow {
     pub fn new(
         panel: DockPanel,
         main: Entity<MainView>,
-        column: Entity<DockColumn>,
+        content: AnyView,
         meters: Entity<Meters>,
         meter_slots: MeterSlots,
         shell: WeakEntity<Shell>,
@@ -168,7 +177,7 @@ impl FloatingWindow {
             false
         });
         let size = window.window_bounds().get_bounds().size;
-        Self { panel, main, column, meters, meter_slots, focus, hidden, shell, size, drag: None, _subs }
+        Self { panel, main, content, meters, meter_slots, focus, hidden, shell, size, drag: None, _subs }
     }
 
     /// Mientras se arrastra por su barra, la ventana la mueve Windows y aquí no
@@ -179,7 +188,7 @@ impl FloatingWindow {
         {
             use ::platform::process::mouse_button_down;
             // Los tests no tienen ratón que mirar.
-            if cfg!(test) || self.drag.is_some() || !mouse_button_down() {
+            if cfg!(test) || self.panel.is_side() || self.drag.is_some() || !mouse_button_down() {
                 return;
             }
             let (shell, panel) = (self.shell.clone(), self.panel);
@@ -224,7 +233,7 @@ impl Render for FloatingWindow {
                     .min_h_0()
                     .w_full()
                     .p_1()
-                    .child(AnyView::from(self.column.clone()).cached(StyleRefinement::default().size_full())),
+                    .child(self.content.clone().cached(StyleRefinement::default().size_full())),
             )
             .when(self.panel.has_meters(), |el| el.child(meter_levels(&self.main, &self.meters, &self.meter_slots, cx)))
     }
@@ -233,7 +242,10 @@ impl Render for FloatingWindow {
 /// Opciones de la ventana de un panel: donde estaba, o centrada si esa pantalla
 /// ya no está conectada.
 pub fn window_options(floating: &FloatingPanel, cx: &App) -> WindowOptions {
-    let saved = floating.bounds();
+    let mut saved = floating.bounds();
+    if !SavedBounds::from(saved).is_usable() {
+        saved.size = floating.panel.window_size();
+    }
     let display = cx.displays().into_iter().find(|d| d.bounds().contains(&saved.center()));
     let bounds = match &display {
         Some(_) => saved,

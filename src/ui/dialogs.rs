@@ -3,8 +3,8 @@
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
-    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
+    AlertEntrance, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SongLook, SongStyle, SourceKind,
     TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
@@ -41,6 +41,7 @@ pub enum NewSource {
     Chat,
     Browser,
     Alerts,
+    Song,
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -77,6 +78,13 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::Alerts => {
             m.add_source(tr("Alertas", "Alerts").into(), SourceKind::TwitchAlerts(m.config.alerts.clone()), cx);
             super::settings::open_tab(m, super::settings::ALERTS_TAB, window, cx);
+        }
+        NewSource::Song => {
+            // Si ya se dijo qué programa es la música, ése: así no sale en pantalla
+            // el título de un vídeo cualquiera del navegador.
+            let app = m.config.audio.music_app.trim_end_matches(".exe").to_string();
+            let id = m.add_source(tr("Canción", "Song").into(), SourceKind::NowPlaying(SongStyle { app, ..SongStyle::default() }), cx);
+            edit_source(m, id, window, cx);
         }
         // Se ve al elegir un mensaje en el panel de chat.
         NewSource::Chat => {
@@ -373,6 +381,7 @@ struct SourceEditor {
     cameras_task: Option<Task<()>>,
     chat: Option<ChatFields>,
     alerts: Option<AlertFields>,
+    song: Option<SongFields>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -488,6 +497,42 @@ impl AlertFields {
     }
 }
 
+/// Campos propios de la fuente «Canción».
+struct SongFields {
+    size: Entity<InputState>,
+    rgb: Entity<InputState>,
+    accent: Entity<InputState>,
+    bg_rgb: Entity<InputState>,
+    radius: Entity<InputState>,
+    label: Entity<InputState>,
+    seconds: Entity<InputState>,
+    bg_opacity: Entity<SliderState>,
+}
+
+impl SongFields {
+    /// Vuelca los campos válidos; los inválidos no tocan el valor actual.
+    fn apply_to(&self, style: &mut SongStyle, cx: &App) {
+        let read = |state: &Entity<InputState>| state.read(cx).value().trim().replace(',', ".");
+        let number = |state, min: f32, max: f32| read(state).parse::<f32>().ok().filter(|v| (min..=max).contains(v));
+        if let Some(v) = number(&self.size, 8.0, 200.0) {
+            style.size = v;
+        }
+        if let Some(v) = number(&self.radius, 0.0, 400.0) {
+            style.radius = v;
+        }
+        if let Some(v) = read(&self.seconds).parse::<u32>().ok().filter(|v| *v <= SongStyle::MAX_SECONDS) {
+            style.seconds = v;
+        }
+        for (state, value) in [(&self.rgb, &mut style.rgb), (&self.accent, &mut style.accent), (&self.bg_rgb, &mut style.bg_rgb)] {
+            if let Some(v) = parse_hex_color(&read(state)) {
+                *value = v;
+            }
+        }
+        style.label = self.label.read(cx).value().trim().to_string();
+        style.bg_opacity = self.bg_opacity.read(cx).value().start().clamp(0., 1.);
+    }
+}
+
 /// Campos propios de la cuenta atrás (tamaño y color de letra usan los comunes).
 struct CountdownFields {
     /// Horas, minutos y segundos.
@@ -573,6 +618,7 @@ impl SourceEditor {
             SourceKind::Countdown(c) => Some(c.style.bg_opacity),
             SourceKind::ChatFeed(feed) => Some(feed.bg_opacity),
             SourceKind::TwitchAlerts(style) if !style.everywhere => Some(style.bg_opacity),
+            SourceKind::NowPlaying(style) => Some(style.bg_opacity),
             _ => None,
         }
         .map(|value| {
@@ -593,7 +639,7 @@ impl SourceEditor {
         };
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
         let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
-        let (mut countdown, mut chat, mut alerts) = (None, None, None);
+        let (mut countdown, mut chat, mut alerts, mut song) = (None, None, None, None);
         let filters = filters_of(&source.effects, cx);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -652,6 +698,18 @@ impl SourceEditor {
                     bg_rgb: field(format!("#{:06X}", style.bg_rgb), "#RRGGBB", cx),
                     bg_opacity,
                     duration: field(style.duration_secs.to_string(), "8", cx),
+                });
+            }
+            SourceKind::NowPlaying(style) => {
+                song = bg_opacity.take().map(|bg_opacity| SongFields {
+                    size: field(format!("{:.0}", style.size), "28", cx),
+                    rgb: field(format!("#{:06X}", style.rgb), "#RRGGBB", cx),
+                    accent: field(format!("#{:06X}", style.accent), "#RRGGBB", cx),
+                    bg_rgb: field(format!("#{:06X}", style.bg_rgb), "#RRGGBB", cx),
+                    radius: field(format!("{:.0}", style.radius), "18", cx),
+                    label: field(style.label.clone(), tr("Nada", "Nothing"), cx),
+                    seconds: field(style.seconds.to_string(), "0", cx),
+                    bg_opacity,
                 });
             }
             _ => {}
@@ -752,6 +810,7 @@ impl SourceEditor {
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
             chat,
             alerts,
+            song,
             _ticker: ticker,
             _subs: subs,
         }
@@ -790,6 +849,7 @@ impl SourceEditor {
         let id = self.source_id;
         let chat = self.chat.as_ref();
         let alerts = self.alerts.as_ref();
+        let song = self.song.as_ref();
         let recropped = self
             .main
             .update(cx, |m, cx| {
@@ -827,6 +887,11 @@ impl SourceEditor {
                         }
                         SourceKind::TwitchAlerts(style) => {
                             if let Some(fields) = alerts {
+                                fields.apply_to(style, cx);
+                            }
+                        }
+                        SourceKind::NowPlaying(style) => {
+                            if let Some(fields) = song {
                                 fields.apply_to(style, cx);
                             }
                         }
@@ -1077,6 +1142,188 @@ impl SourceEditor {
                 h_flex().gap_3().child(test).child(unit(tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed."))),
                 app,
             ),
+        ]
+    }
+
+    /// Cambios de la fuente «Canción» que no pasan por un campo de texto.
+    fn update_song(&mut self, edit: impl FnOnce(&mut SongStyle), cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::NowPlaying(style)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(style);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Cambia el aspecto de la canción, con la caja y los campos a juego.
+    fn set_song_look(&mut self, look: SongLook, window: &mut Window, cx: &mut Context<Self>) {
+        let mut chosen = None;
+        self.update_song(
+            |style| {
+                *style = style.with_look(look);
+                chosen = Some(style.clone());
+            },
+            cx,
+        );
+        let (Some(f), Some(style)) = (&self.song, chosen) else { return };
+        for (state, value) in [
+            (&f.rgb, format!("#{:06X}", style.rgb)),
+            (&f.accent, format!("#{:06X}", style.accent)),
+            (&f.bg_rgb, format!("#{:06X}", style.bg_rgb)),
+            (&f.radius, format!("{:.0}", style.radius)),
+        ] {
+            state.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        f.bg_opacity.update(cx, |s, cx| s.set_value(style.bg_opacity, window, cx));
+        self.fit_song(window, cx);
+    }
+
+    /// Da a la canción la caja de su aspecto y su letra.
+    fn fit_song(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                let canvas = m.canvas();
+                m.edit_source(id, |source| source.fit_song(canvas));
+                m.scene_changed(cx);
+            })
+            .ok();
+        self.reload_rect(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn playing_apps(&self, cx: &App) -> Vec<String> {
+        self.main.upgrade().map(|m| m.read(cx).engine.playing_apps()).unwrap_or_default()
+    }
+
+    #[cfg(not(windows))]
+    fn playing_apps(&self, _: &App) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn song_rows(&self, style: &SongStyle, cx: &Context<Self>) -> Vec<Div> {
+        let Some(f) = &self.song else { return Vec::new() };
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
+        let looks = SongLook::ALL.into_iter().enumerate().map(|(i, look)| {
+            let button = Button::new(("song-look", i)).small().outline().label(look.label()).selected(style.look == look).on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| this.set_song_look(look, window, cx)),
+            );
+            div().debug_selector(move || format!("song-look-{i}")).child(button)
+        });
+        let editor = cx.entity().downgrade();
+        let font = picker("song-font", CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(), style.font, move |font, _, cx| {
+            editor.update(cx, |this, cx| this.update_song(|style| style.font = font, cx)).ok();
+        });
+        let editor = cx.entity().downgrade();
+        let entrance = picker("song-entrance", AlertEntrance::ALL.map(|v| (v.label(), v)).to_vec(), style.entrance, move |entrance, _, cx| {
+            editor.update(cx, |this, cx| this.update_song(|style| style.entrance = entrance, cx)).ok();
+        });
+        let switch = |id: &'static str, label: &'static str, on: bool, set: fn(&mut SongStyle, bool)| {
+            Switch::new(id).small().label(label).checked(on).on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.update_song(|style| set(style, on), cx);
+            }))
+        };
+        // Spotify se puede elegir aunque ahora no esté abierto.
+        let any = tr("Cualquiera que suene", "Whatever is playing");
+        let mut apps = vec![String::new(), "Spotify".to_string()];
+        for name in self.playing_apps(app).into_iter().chain([style.app.clone()]) {
+            if !apps.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+                apps.push(name);
+            }
+        }
+        let current = style.app.clone();
+        let editor = cx.entity().downgrade();
+        let program = Button::new("song-app")
+            .outline()
+            .small()
+            .label(if style.app.is_empty() { any.to_string() } else { style.app.clone() })
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in &apps {
+                    let (editor, value) = (editor.clone(), name.clone());
+                    let label = if name.is_empty() { any.to_string() } else { name.clone() };
+                    menu = menu.item(PopupMenuItem::new(label).checked(name.eq_ignore_ascii_case(&current)).on_click(move |_, _, cx| {
+                        let value = value.clone();
+                        editor.update(cx, |this, cx| this.update_song(|style| style.app = value, cx)).ok();
+                    }));
+                }
+                menu
+            });
+        vec![
+            row(
+                tr("Música de", "Music from"),
+                v_flex().gap_1().items_start().child(program).when(style.app.is_empty(), |el| {
+                    el.child(unit(tr(
+                        "Ojo: también saldrá el título de cualquier vídeo que abras en el navegador.",
+                        "Note: the title of any video you open in the browser will show too.",
+                    )))
+                }),
+                app,
+            ),
+            row(tr("Aspecto", "Look"), h_flex().flex_wrap().gap_1().children(looks), app),
+            row(
+                tr("Letra", "Font"),
+                h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))).child(
+                    Button::new("song-fit").small().ghost().label(tr("Ajustar la caja", "Fit the box")).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.fit_song(window, cx)),
+                    ),
+                ),
+                app,
+            ),
+            color_row(tr("Texto", "Text"), &f.rgb, app),
+            row(
+                tr("Detalle", "Accent"),
+                v_flex()
+                    .gap_2()
+                    .child(switch("song-cover-accent", tr("El color de la carátula", "The cover's color"), style.cover_accent, |s, on| s.cover_accent = on))
+                    .when(!style.cover_accent, |el| el.child(color_input(&f.accent, app))),
+                app,
+            ),
+            row(
+                tr("Fondo", "Background"),
+                v_flex()
+                    .gap_2()
+                    .child(color_input(&f.bg_rgb, app))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().child(Slider::new(&f.bg_opacity)))
+                            .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", style.bg_opacity * 100.))),
+                    )
+                    .child(Input::new(&f.radius).prefix(unit(tr("Radio", "Radius"))).suffix(unit("px")))
+                    .child(switch("song-cover-bg", tr("La carátula borrosa detrás", "Blurred cover behind"), style.cover_background, |s, on| s.cover_background = on)),
+                app,
+            ),
+            row(tr("Rótulo", "Label"), Input::new(&f.label), app),
+            row(
+                tr("Mostrar", "Show"),
+                h_flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(switch("song-cover", tr("Carátula", "Cover"), style.cover, |s, on| s.cover = on))
+                    .child(switch("song-artist", tr("Artista", "Artist"), style.artist, |s, on| s.artist = on))
+                    .child(switch("song-progress", tr("Progreso", "Progress"), style.progress, |s, on| s.progress = on))
+                    .child(switch("song-bars", tr("Rayas animadas", "Moving bars"), style.bars, |s, on| s.bars = on))
+                    .child(switch("song-clean", tr("Quitar «(Video Oficial)»", "Drop \"(Official Video)\""), style.clean, |s, on| s.clean = on)),
+                app,
+            ),
+            row(
+                tr("Cuánto", "How long"),
+                h_flex()
+                    .gap_3()
+                    .child(div().w(px(110.)).flex_none().child(Input::new(&f.seconds).suffix(unit("s"))))
+                    .child(unit(tr("al empezar cada canción; 0, siempre.", "when each song starts; 0, always."))),
+                app,
+            ),
+            row(tr("Entrada", "Entrance"), entrance, app),
         ]
     }
 
@@ -1946,6 +2193,10 @@ impl Render for SourceEditor {
             Some(SourceKind::Browser(b)) => self.browser_rows(b, cx),
             _ => Vec::new(),
         };
+        let song_rows = match kind {
+            Some(SourceKind::NowPlaying(style)) => self.song_rows(style, cx),
+            _ => Vec::new(),
+        };
         let alert_rows = match kind {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
@@ -1966,6 +2217,7 @@ impl Render for SourceEditor {
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
+            .children(song_rows)
             .when_some(self.text.as_ref(), |el, text| {
                 el.child(row(tr("Texto", "Text"), Input::new(text), app)).child(div().text_xs().text_color(app.theme().muted_foreground).child(tr(
                     "Se pone al día solo con {ultimo_seguidor}, {ultimo_sub}, {ultima_donacion}, {seguidores}, {subs}, {espectadores} o una meta: «Faltan {faltan_seguidores:20} seguidores». Los seguidores y los subs cuentan desde que empieza el directo.",

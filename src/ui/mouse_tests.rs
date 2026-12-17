@@ -740,3 +740,56 @@ fn panels_are_reordered_by_dragging_their_title(cx: &mut TestAppContext) {
     assert_eq!(shown(&mut cx), [Controls, Destinations, Setup]);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
+
+/// El chat del panel lateral se saca arrastrando su título y vuelve con su botón.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn the_chat_is_dragged_out_by_its_title(cx: &mut TestAppContext) {
+    use crate::config::DockPanel;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (mut config, _) = config_with_box();
+    config.kick_channel = "canal".into();
+    config.ui.twitch_panel = true;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(1320.), px(860.)) })),
+        ..WindowOptions::default()
+    };
+    let (home, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(home, cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+    };
+    draw(&mut cx);
+    let from = cx.debug_bounds("side-title").expect("título del chat").center();
+    let to = point(px(400.), px(300.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(from + point(px(12.), px(4.)), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    let floating = main.read_with(&cx, |m, _| m.config.ui.floating.clone());
+    assert_eq!(floating.iter().map(|f| (f.panel, f.x, f.y)).collect::<Vec<_>>(), [(DockPanel::Chat, 340., 284.)], "bajo el puntero");
+    draw(&mut cx);
+    assert!(cx.debug_bounds("side-title").is_none(), "el hueco es para la vista previa");
+
+    let chat = cx.windows().into_iter().find(|w| *w != home).expect("ventana del chat");
+    let mut float = VisualTestContext::from_window(chat, &cx);
+    draw(&mut float);
+    let back = float.debug_bounds("side-float").expect("botón").center();
+    float.simulate_click(back, Modifiers::none());
+    draw(&mut cx);
+    assert_eq!(cx.windows().len(), 1);
+    assert!(cx.debug_bounds("side-title").is_some());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}

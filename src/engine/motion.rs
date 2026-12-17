@@ -24,7 +24,8 @@ fn same(a: &SourceKind, b: &SourceKind) -> bool {
         // Sólo hay uno de cada, aunque cambie su aspecto.
         (SourceKind::ChatFeed(_), SourceKind::ChatFeed(_))
         | (SourceKind::Chat(_), SourceKind::Chat(_))
-        | (SourceKind::TwitchAlerts(_), SourceKind::TwitchAlerts(_)) => true,
+        | (SourceKind::TwitchAlerts(_), SourceKind::TwitchAlerts(_))
+        | (SourceKind::NowPlaying(_), SourceKind::NowPlaying(_)) => true,
         _ => match (CaptureKey::for_source(a), CaptureKey::for_source(b)) {
             (Some(CaptureKey::Display { display: a, .. }), Some(CaptureKey::Display { display: b, .. })) => a == b,
             (Some(a), Some(b)) => a == b,
