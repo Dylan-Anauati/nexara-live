@@ -101,8 +101,11 @@ fn main() {
     }
     // macOS keeps one instance through LaunchServices; on Windows a second
     // launch brings the open window forward and exits.
+    // A separate profile (development) counts as a separate program.
     #[cfg(windows)]
-    let Some(_instance) = platform::process::SingleInstance::acquire("NexaraLive.App") else {
+    let instance = if std::env::var_os("MIDULIVE_CONFIG_DIR").is_some() { "NexaraLive.Profile" } else { "NexaraLive.App" };
+    #[cfg(windows)]
+    let Some(_instance) = platform::process::SingleInstance::acquire(instance) else {
         let shown = platform::process::activate_other_instance();
         log::info!("NEXARA LIVE is already running (window brought forward: {shown})");
         logging::flush();

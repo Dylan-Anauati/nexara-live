@@ -61,6 +61,13 @@ YouTube, Twitch, Kick, Instagram, TikTok, X and Facebook are trademarks of their
 only to identify each service, and is not affiliated with or endorsed by any of them. Some of the drawings come from
 [Simple Icons](https://simpleicons.org), which publishes them under CC0 1.0.
 
+### Transition sounds (`resources/sounds`)
+
+Trimmed and levelled from [Freesound](https://freesound.org) recordings published under CC0 1.0: Whoosh #1 (Kinoton, 427823),
+Fast Warp In (GammaGool, 735062), Cinematic Woosh SFX-010 (AudioPapkin, 648729), FX Cinematic Impact (Johnnie_Holiday, 671375),
+Hitting Wall (spookymodem, 249814), Glass Break (unfa, 221528), Big Water Splash (qubodup, 442773), SFX_Submerge (Perel, 173438)
+and Sword clash 1 (spycrah, 471095).
+
 ### Person segmentation model (`crates/platform-windows/models`)
 
 The Windows build includes MediaPipe's landscape selfie segmentation model

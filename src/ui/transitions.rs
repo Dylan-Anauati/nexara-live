@@ -47,6 +47,7 @@ struct Editor {
     design: Design,
     name: Entity<InputState>,
     text: Entity<InputState>,
+    names: [Entity<InputState>; 2],
     colors: [Entity<InputState>; 3],
     scale: Entity<SliderState>,
     position: Entity<SliderState>,
@@ -285,6 +286,10 @@ impl TransitionsView {
         };
         let name_input = field(name.clone(), tr("Nombre", "Name"), None, cx);
         let text = field(design.text.clone(), tr("Sin texto", "No text"), Some(|d, v| d.text = v.trim().into()), cx);
+        let names = [
+            field(design.name.clone(), tr("Sin nombre", "No name"), Some(|d, v| d.name = v.trim().into()), cx),
+            field(design.name2.clone(), tr("Sin nombre", "No name"), Some(|d, v| d.name2 = v.trim().into()), cx),
+        ];
         let colors: [(u32, fn(&mut Design, &str)); 3] = [
             (design.text_rgb, |d, v| d.text_rgb = parse_hex_color(v).unwrap_or(d.text_rgb)),
             (design.rgb, |d, v| d.rgb = parse_hex_color(v).unwrap_or(d.rgb)),
@@ -318,6 +323,7 @@ impl TransitionsView {
             design,
             name: name_input,
             text,
+            names,
             colors,
             scale,
             position,
@@ -771,6 +777,12 @@ impl TransitionsView {
             ),
             row(tr("Color del texto", "Text color"), None, color_field(text_color, cx), cx),
         ];
+        if clash {
+            let labels = [tr("Nombre de la izquierda", "Name on the left"), tr("Nombre de la derecha", "Name on the right")];
+            for (label, state) in labels.into_iter().zip(&editor.names) {
+                texts.push(row(label, None, div().w(px(240.)).child(Input::new(state).small()), cx));
+            }
+        }
         // Con una imagen de fondo, su color no se ve.
         if bands || d.background.is_empty() {
             texts.push(row(main_label, None, color_field(color, cx), cx));
