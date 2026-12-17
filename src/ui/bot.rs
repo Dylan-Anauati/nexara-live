@@ -304,6 +304,20 @@ impl Bot {
         cx.notify();
     }
 
+    pub fn close_raffle(&mut self, cx: &mut Context<Self>) {
+        let open = self.open_chats(cx);
+        let actions = self.brain.close_raffle(&open, self.now());
+        actions.into_iter().for_each(|a| self.act(a, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_raffle(&mut self, cx: &mut Context<Self>) {
+        let open = self.open_chats(cx);
+        let actions = self.brain.cancel_raffle(&open, self.now());
+        actions.into_iter().for_each(|a| self.act(a, cx));
+        cx.notify();
+    }
+
     pub fn draw_raffle(&mut self, cx: &mut Context<Self>) {
         let mut random = [0; 8];
         if getrandom::fill(&mut random).is_err() {
@@ -558,17 +572,32 @@ impl Render for BotForm {
             (false, 0) => tr("Ningún sorteo abierto", "No giveaway open").to_string(),
             (false, n) => trf!("Cerrado · quedan {n} participantes", "Closed · {n} entries left"),
         };
-        let (open_bot, draw_bot) = (bot.clone(), bot);
+        let (first_bot, cancel_bot, draw_bot) = (bot.clone(), bot.clone(), bot);
         let raffle = h_flex()
             .gap_2()
             .child(
                 Button::new("bot-raffle-open")
                     .outline()
                     .small()
-                    .label(if raffle_open { tr("Empezar de nuevo", "Start over") } else { tr("Abrir sorteo", "Open giveaway") })
-                    .disabled(!s.enabled)
-                    .on_click(move |_, _, cx| open_bot.update(cx, |b, cx| b.open_raffle(cx))),
+                    .label(if raffle_open { tr("Cerrar", "Close") } else { tr("Abrir sorteo", "Open giveaway") })
+                    .when(raffle_open, |b| {
+                        b.tooltip(tr("Ya no entra nadie más; luego puedes sacar al ganador", "Nobody else can enter; you can draw the winner later"))
+                    })
+                    .disabled(!s.enabled && !raffle_open)
+                    .on_click(move |_, _, cx| {
+                        first_bot.update(cx, |b, cx| if raffle_open { b.close_raffle(cx) } else { b.open_raffle(cx) })
+                    }),
             )
+            .when(raffle_open || entries > 0, |el| {
+                el.child(
+                    Button::new("bot-raffle-cancel")
+                        .outline()
+                        .small()
+                        .label(if raffle_open { tr("Cancelar", "Cancel") } else { tr("Terminar", "Finish") })
+                        .tooltip(tr("Borra la lista de participantes, sin ganador", "Clears the list of entries, with no winner"))
+                        .on_click(move |_, _, cx| cancel_bot.update(cx, |b, cx| b.cancel_raffle(cx))),
+                )
+            })
             .child(
                 Button::new("bot-raffle-draw")
                     .primary()
