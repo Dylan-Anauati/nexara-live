@@ -17,12 +17,14 @@ pub mod gpu;
 pub mod media;
 pub mod output;
 pub mod recorder;
+pub mod replay;
 pub mod rtmp;
 #[cfg_attr(windows, path = "windows/segment.rs")]
 pub mod segment;
 pub mod sys;
 #[cfg_attr(windows, path = "windows/video_encoder.rs")]
 pub mod video_encoder;
+pub mod virtual_camera;
 pub mod voice;
 
 pub use self::core::{DestStats, Engine, FrameHealth, Stats};
@@ -69,12 +71,40 @@ pub fn start_capture(
     }
 }
 
+/// Lo que dura un vídeo, o `None` si el sistema no puede abrirlo.
+pub fn video_length(path: &str) -> Option<std::time::Duration> {
+    platform::media::Asset::open(path).ok()?.duration().filter(|d| !d.is_zero())
+}
+
 pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
     // Las pruebas no abren el audio del equipo: pueden dejar colgado el servicio de Windows.
     if cfg!(test) {
         return None;
     }
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
+}
+
+/// Todo lo que suena en el equipo, programa por programa, para `mixer`. Los de
+/// `apart` llegan con su nombre.
+pub fn start_app_audio(apart: &[String], mixer: &Arc<audio::Mixer>) -> Option<Arc<dyn Any + Send + Sync>> {
+    #[cfg(windows)]
+    if !cfg!(test) {
+        return Some(Arc::new(devices::AppAudio::start(apart.to_vec(), mixer.clone())));
+    }
+    let _ = (apart, mixer);
+    None
+}
+
+/// Programas que suenan (o están en pausa), para elegir el de la música.
+pub fn list_audio_apps() -> Vec<String> {
+    #[cfg(windows)]
+    if !cfg!(test) {
+        return platform::wasapi::audio_apps().unwrap_or_else(|e| {
+            log::warn!("No se pudieron listar los programas con sonido: {e}");
+            Vec::new()
+        });
+    }
+    Vec::new()
 }
 
 pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {

@@ -128,6 +128,11 @@ pub struct ChatLine {
     pub deleted: bool,
 }
 
+/// Mensajes recién llegados, para el bot.
+pub struct Incoming(pub Vec<Message>);
+
+impl EventEmitter<Incoming> for Chat {}
+
 pub struct Chat {
     main: WeakEntity<MainView>,
     engine: Engine,
@@ -203,6 +208,17 @@ impl Chat {
     /// Añade varios mensajes en una sola operación sobre la lista virtual y un
     /// único `notify` (evita O(N) re-mediciones y notificaciones en raids).
     pub fn push_batch(&mut self, incoming: impl IntoIterator<Item = Line>, cx: &mut Context<Self>) {
+        let incoming: Vec<Line> = incoming.into_iter().collect();
+        let messages: Vec<Message> =
+            incoming.iter().filter_map(|line| if let Line::Message(m) = line { Some(m.clone()) } else { None }).collect();
+        self.push_history(incoming, cx);
+        if !messages.is_empty() {
+            cx.emit(Incoming(messages));
+        }
+    }
+
+    /// Como `push_batch`, con mensajes de antes de conectarse: el bot no los atiende.
+    pub fn push_history(&mut self, incoming: impl IntoIterator<Item = Line>, cx: &mut Context<Self>) {
         let mut added = 0usize;
         for line in incoming {
             if let Line::Message(message) = &line {

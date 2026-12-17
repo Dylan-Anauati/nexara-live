@@ -1,5 +1,6 @@
 //! Pruebas de integración de la UI en ventana headless.
 
+use std::time::Instant;
 use super::main_view::{BOTTOM, LEFT, MainView, RIGHT, Shell, TOP, drag_crop};
 use super::{dialogs, gpu, settings};
 use crate::config::{Canvas, Config, Crop, MIN_VISIBLE, Platform, SourceKind};
@@ -223,6 +224,29 @@ fn dragging_in_the_preview_only_rebuilds_the_preview(cx: &mut TestAppContext) {
     });
 }
 
+/// El botón apaga la vista previa, y se vuelve a encender desde su sitio.
+#[gpui_kit::test]
+fn the_preview_turns_off_and_on(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let painted = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        shell.read_with(cx, |s, cx| s.preview_video_rect(cx)).is_some()
+    };
+    assert!(painted(cx), "encendida por defecto");
+    main.update(cx, |m, cx| m.toggle_preview(cx));
+    assert!(main.read_with(cx, |m, _| m.config.ui.preview_off));
+    assert!(!painted(cx), "no se pinta ningún lienzo");
+    // Las barras de audio sí: su ritmo depende de que se pinten.
+    let meters = shell.read_with(cx, |shell, _| shell.dock_meters()).read_with(cx, |m, _| m.painted());
+    meters.set(Some(Instant::now()));
+    painted(cx);
+    assert!(meters.get().is_none(), "las barras se pintan con la vista previa apagada");
+    main.update(cx, |m, cx| m.toggle_preview(cx));
+    assert!(painted(cx), "vuelve al encenderla");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 /// La capa de diálogos se reconstruye con cada frame de la ventana: el cuerpo
 /// de Ajustes va cacheado y no se rehace con los frames del preview.
 #[gpui_kit::test]
@@ -354,7 +378,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..7 {
+    for tab in 0..8 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);

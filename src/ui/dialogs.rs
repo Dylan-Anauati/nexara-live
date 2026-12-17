@@ -391,6 +391,30 @@ struct EffectsFields {
     radius: Entity<InputState>,
     border_width: Entity<InputState>,
     border_color: Entity<InputState>,
+    chroma_color: Entity<InputState>,
+    /// En el orden de `FILTERS`.
+    filters: [Entity<SliderState>; 5],
+}
+
+/// Deslizadores de los filtros: mínimo, máximo y el valor que mueven. Los dos
+/// primeros son del croma.
+type Filter = (f32, f32, fn(&mut Effects) -> &mut f32);
+const FILTERS: [Filter; 5] = [
+    (0.01, 1., |fx| &mut fx.chroma_similarity),
+    (0.01, 1., |fx| &mut fx.chroma_smoothness),
+    (-1., 1., |fx| &mut fx.brightness),
+    (-1., 1., |fx| &mut fx.contrast),
+    (-1., 1., |fx| &mut fx.saturation),
+];
+
+fn filter_name(ix: usize) -> &'static str {
+    [
+        tr("Alcance", "Similarity"),
+        tr("Suavidad del borde", "Edge softness"),
+        tr("Brillo", "Brightness"),
+        tr("Contraste", "Contrast"),
+        tr("Saturación", "Saturation"),
+    ][ix]
 }
 
 /// Campos de la fuente «Chat» (el resto son menús e interruptores).
@@ -523,6 +547,14 @@ fn parse_duration(fields: [String; 3]) -> Option<u64> {
     (1..=COUNTDOWN_MAX_SECS).contains(&total).then_some(total)
 }
 
+fn filters_of(fx: &Effects, cx: &mut Context<SourceEditor>) -> [Entity<SliderState>; 5] {
+    let mut fx = fx.clone();
+    FILTERS.map(|(min, max, value)| {
+        let value = *value(&mut fx);
+        cx.new(|_| SliderState::new().min(min).max(max).step(0.01).default_value(value))
+    })
+}
+
 impl SourceEditor {
     fn new(m: &MainView, id: u64, source: crate::config::Source, main: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
@@ -557,12 +589,15 @@ impl SourceEditor {
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
         let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
+        let filters = filters_of(&source.effects, cx);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
             EffectsFields {
                 radius: field(format!("{:.0}", fx.radius), "32", cx),
                 border_width: field(format!("{:.0}", fx.border_width), "0", cx),
                 border_color: field(format!("#{:06X}", fx.border_rgb), "#RRGGBB", cx),
+                chroma_color: field(format!("#{:06X}", fx.chroma_rgb), "#RRGGBB", cx),
+                filters: filters.clone(),
             }
         });
         match &source.kind {
@@ -654,6 +689,12 @@ impl SourceEditor {
         subs.push(cx.subscribe_in(&opacity, window, |this: &mut Self, _, _: &SliderEvent, window, cx| {
             this.apply(window, cx)
         }));
+        for (slider, (_, _, value)) in filters.iter().zip(FILTERS) {
+            subs.push(cx.subscribe(slider, move |this: &mut Self, slider, _: &SliderEvent, cx| {
+                let v = slider.read(cx).value().start();
+                this.update_effects(|fx| *value(fx) = v, cx);
+            }));
+        }
         let ticker = countdown.is_some().then(|| {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -728,7 +769,7 @@ impl SourceEditor {
         });
         let opacity = self.opacity.read(cx).value().start();
         let effect_fields = self.effects.as_ref().map(|f| {
-            (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)))
+            (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)), parse_hex_color(&read(&f.chroma_color, cx)))
         });
         let countdown = self.countdown.as_ref().map(|f| CountdownInput {
             duration: parse_duration(f.duration.each_ref().map(|s| read(s, cx))),
@@ -799,7 +840,7 @@ impl SourceEditor {
                         source.h = v;
                     }
                     source.opacity = opacity.clamp(0., 1.);
-                    if let Some((radius, border, border_rgb)) = effect_fields {
+                    if let Some((radius, border, border_rgb, chroma_rgb)) = effect_fields {
                         let fx = &mut source.effects;
                         if let Some(v) = radius.filter(|v| (0.0..=2000.0).contains(v)) {
                             fx.radius = v;
@@ -809,6 +850,9 @@ impl SourceEditor {
                         }
                         if let Some(c) = border_rgb {
                             fx.border_rgb = c;
+                        }
+                        if let Some(c) = chroma_rgb {
+                            fx.chroma_rgb = c;
                         }
                     }
                     source.crop
@@ -1268,6 +1312,51 @@ impl SourceEditor {
                 app,
             ),
         ];
+        let mut values = fx.clone();
+        let mut slider = |ix: usize| {
+            let value = *FILTERS[ix].2(&mut values);
+            row(
+                filter_name(ix),
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Slider::new(&fields.filters[ix])))
+                    .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", value * 100.))),
+                app,
+            )
+        };
+        rows.push(row(
+            tr("Pantalla verde", "Green screen"),
+            h_flex()
+                .gap_2()
+                .child(Switch::new("fx-chroma").small().label(tr("Quitar un color", "Remove a color")).checked(fx.chroma_key).on_change(
+                    cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_effects(|fx| fx.chroma_key = on, cx);
+                    }),
+                ))
+                .when(fx.chroma_key, |el| el.child(div().flex_1().child(color_input(&fields.chroma_color, app)))),
+            app,
+        ));
+        if fx.chroma_key {
+            rows.extend([slider(0), slider(1)]);
+        }
+        rows.extend([slider(2), slider(3), slider(4)]);
+        if (fx.brightness, fx.contrast, fx.saturation) != (0., 0., 0.) {
+            rows.push(row(
+                "",
+                Button::new("fx-reset-color").outline().small().label(tr("Restablecer el color", "Reset color")).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
+                        if let Some(fields) = &this.effects {
+                            for slider in &fields.filters[2..] {
+                                slider.update(cx, |s, cx| s.set_value(0., window, cx));
+                            }
+                        }
+                        this.update_effects(|fx| (fx.brightness, fx.contrast, fx.saturation) = (0., 0., 0.), cx);
+                    },
+                )),
+                app,
+            ));
+        }
         if kind.supports_background_removal() {
             rows.push(row(
                 tr("Fondo", "Background"),
@@ -1842,7 +1931,12 @@ impl Render for SourceEditor {
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
-            .when_some(self.text.as_ref(), |el, text| el.child(row(tr("Texto", "Text"), Input::new(text), app)))
+            .when_some(self.text.as_ref(), |el, text| {
+                el.child(row(tr("Texto", "Text"), Input::new(text), app)).child(div().text_xs().text_color(app.theme().muted_foreground).child(tr(
+                    "Se pone al día solo con {ultimo_seguidor}, {ultimo_sub}, {ultima_donacion}, {seguidores}, {subs}, {espectadores} o una meta: «Faltan {faltan_seguidores:20} seguidores». Los seguidores y los subs cuentan desde que empieza el directo.",
+                    "Updates itself with {ultimo_seguidor}, {ultimo_sub}, {ultima_donacion}, {seguidores}, {subs}, {espectadores} or a goal: \"{faltan_seguidores:20} followers to go\". Followers and subs count from the start of the stream.",
+                )))
+            })
             .when(!is_countdown, |el| {
                 el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
                     .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))

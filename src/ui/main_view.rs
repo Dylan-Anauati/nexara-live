@@ -27,11 +27,12 @@ use super::{
     ToggleStream, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
-use crate::config::{
+use crate::config::{AppVolume, 
     Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
-    FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
+    FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
+use crate::control::{self, Order};
 use crate::engine::compositor;
 use crate::engine::devices::{self, DeviceInfo, ShareableContent};
 use crate::engine::enhanced::EnhancedState;
@@ -49,7 +50,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
@@ -194,6 +195,17 @@ pub struct MainView {
     pub kick_account: Entity<KickAccount>,
     /// Donaciones de StreamElements.
     pub tips: Entity<Tips>,
+    /// Bot de los chats.
+    pub bot: Entity<super::bot::Bot>,
+    /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
+    pub values: super::bot::Values,
+    /// Modo estudio: la escena que sale, tal como estaba al pasarla al directo.
+    pub on_air: Option<Scene>,
+    /// Control externo: el servidor, si está activado, y por dónde llegan sus órdenes.
+    control: Option<control::Server>,
+    control_tx: async_channel::Sender<control::Request>,
+    /// Por qué no se ha podido activar.
+    pub control_error: Option<String>,
     /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
     pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
@@ -230,11 +242,12 @@ pub struct MainView {
 /// Señal sin estado: de un segundo para la barra de estado o de arrastre para el preview.
 pub struct Ticker;
 
-/// Espectadores en directo que informan Twitch y YouTube.
+/// Espectadores en directo que informan Twitch, YouTube y Kick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Viewers {
     pub twitch: Option<u64>,
     pub youtube: Option<u64>,
+    pub kick: Option<u64>,
 }
 
 
@@ -301,6 +314,21 @@ impl MainView {
         let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
         let kick_account = cx.new(|_| KickAccount::new(weak.clone()));
         let tips = cx.new(|_| Tips::new(activity.clone()));
+        let (control_tx, orders) = async_channel::bounded::<control::Request>(16);
+        cx.spawn(async move |this, cx| {
+            while let Ok((order, reply)) = orders.recv().await {
+                let Ok(home) = this.update(cx, |m, _| m.window) else { break };
+                let answer = match (home, this.upgrade()) {
+                    (Some(home), Some(main)) => home
+                        .update(cx, |_, window, cx| main.update(cx, |m, cx| m.run_order(order, window, cx)))
+                        .unwrap_or_default(),
+                    _ => None,
+                };
+                let _ = reply.try_send(answer);
+            }
+        })
+        .detach();
+        let bot = cx.new(|cx| super::bot::Bot::new(weak.clone(), chat.clone(), &activity, cx));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -338,6 +366,12 @@ impl MainView {
             kick,
             kick_account,
             tips,
+            bot,
+            values: Default::default(),
+            on_air: None,
+            control: None,
+            control_tx,
+            control_error: None,
             updater,
             chat_highlight: None,
             editing: Canvas::Main,
@@ -355,7 +389,12 @@ impl MainView {
             _subs: subs,
         };
         this.engine.set_preview_canvases(this.shown_canvases());
+        if this.config.ui.studio {
+            this.on_air = Some(this.config.active_scene().clone());
+            this.show_scene();
+        }
         this.apply_mouse_buttons(cx);
+        this.apply_control();
         if this.config.ui.simple {
             this.refresh_devices(cx);
         }
@@ -596,7 +635,7 @@ impl MainView {
         self.engine.set_vertical(vertical.enabled.then_some((vertical.width, vertical.height)));
         if vertical.enabled {
             self.config.ensure_vertical_layouts();
-            self.engine.set_scene(self.config.active_scene());
+            self.show_scene();
         }
         self.engine.set_preview_canvases(self.shown_canvases());
         self.drag = None;
@@ -707,10 +746,54 @@ impl MainView {
         cx.notify();
     }
 
+    pub fn set_stinger(&mut self, change: impl FnOnce(&mut Stinger), cx: &mut Context<Self>) {
+        change(&mut self.config.stinger);
+        self.engine.set_stinger(&self.config.stinger);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// Elige el vídeo de la transición y la activa.
+    fn pick_stinger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Elegir vídeo", "Choose video").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next().map(|p| p.to_string_lossy().to_string()) else { return };
+            let file = path.clone();
+            let length = cx.background_executor().spawn(async move { crate::engine::video_length(&file) }).await;
+            this.update_in(cx, |m, window, cx| match length {
+                // Un vídeo largo elegido por error taparía el directo.
+                Some(length) if length.as_secs() < 20 => {
+                    m.set_stinger(|s| (s.path, s.duration_ms) = (path, length.as_millis() as u32), cx);
+                    m.set_transition(Some(TransitionKind::Video), None, cx);
+                }
+                length => {
+                    let reason = if length.is_some() {
+                        tr("Tiene que durar menos de 20 segundos.", "It has to be shorter than 20 seconds.")
+                    } else {
+                        tr("Windows no lo puede abrir. Conviértelo a MP4 (H.264).", "Windows can't open it. Convert it to MP4 (H.264).")
+                    };
+                    window.push_notification(
+                        Notification::warning(reason).title(tr("Ese vídeo no sirve para la transición", "That video can't be used as a transition")),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn set_viewers(&mut self, platform: Platform, count: Option<u64>, cx: &mut Context<Self>) {
         let slot = match platform {
             Platform::Twitch => &mut self.viewers.twitch,
             Platform::YouTube => &mut self.viewers.youtube,
+            Platform::Kick => &mut self.viewers.kick,
             _ => return,
         };
         if *slot != count {
@@ -768,11 +851,85 @@ impl MainView {
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
         self.note_scene_switch();
-        self.countdowns_on_shown();
+        // En modo estudio, al pasarla al directo.
+        if self.on_air.is_none() {
+            self.countdowns_on_shown();
+        }
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.show_scene();
         self.dirty = true;
+        cx.notify();
+    }
+
+    /// Pasa al motor la escena activa (en modo estudio, la que está al aire y la
+    /// que se prepara), con los datos del directo ya escritos en sus textos.
+    fn show_scene(&self) {
+        let filled = |scene: &Scene| {
+            let mut scene = scene.clone();
+            for source in &mut scene.sources {
+                if let SourceKind::Text { text, .. } = &mut source.kind {
+                    *text = self.values.fill(text);
+                }
+            }
+            scene
+        };
+        let active = filled(self.config.active_scene());
+        match &self.on_air {
+            Some(on_air) => {
+                self.engine.stage(Some(&active));
+                self.engine.set_scene(&filled(on_air));
+            }
+            None => {
+                self.engine.set_scene(&active);
+                self.engine.stage(None);
+            }
+        }
+    }
+
+    /// Enciende o apaga el modo estudio. Al apagarlo se queda la escena que sale.
+    pub fn toggle_studio(&mut self, cx: &mut Context<Self>) {
+        self.config.ui.studio = !self.config.ui.studio;
+        match self.on_air.take() {
+            Some(on_air) => {
+                if self.config.scenes.iter().any(|s| s.id == on_air.id) && self.config.active_scene != on_air.id {
+                    self.config.active_scene = on_air.id;
+                    self.selected = None;
+                }
+            }
+            None => {
+                self.on_air = Some(self.config.active_scene().clone());
+                // Se prepara algo: hay que verlo.
+                self.config.ui.preview_off = false;
+            }
+        }
+        self.scene_changed(cx);
+        self.settings_changed(cx);
+    }
+
+    /// Modo estudio: saca al directo la escena que se está preparando.
+    pub fn go_on_air(&mut self, cx: &mut Context<Self>) {
+        if self.on_air.is_none() {
+            return;
+        }
+        self.countdowns_on_shown();
+        self.on_air = Some(self.config.active_scene().clone());
+        self.show_scene();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// ¿Lo que se prepara es distinto de lo que sale?
+    fn has_staged_changes(&self) -> bool {
+        self.on_air.as_ref().is_some_and(|s| s != self.config.active_scene())
+    }
+
+    pub fn set_values(&mut self, values: super::bot::Values, cx: &mut Context<Self>) {
+        self.values = values;
+        let shown = |s: &Source| matches!(&s.kind, SourceKind::Text { text, .. } if text.contains('{'));
+        if self.config.active_scene().sources.iter().chain(self.on_air.iter().flat_map(|s| &s.sources)).any(shown) {
+            self.show_scene();
+        }
         cx.notify();
     }
 
@@ -796,7 +953,7 @@ impl MainView {
         }
         self.history.patch(|source| source.sync_display(&displays));
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.show_scene();
         self.dirty = true;
         cx.notify();
     }
@@ -918,6 +1075,17 @@ impl MainView {
         cx.notify();
     }
 
+    /// Volumen propio de un programa; `None` lo deja como los demás.
+    pub fn set_app_volume(&mut self, app: &str, volume: Option<f32>, cx: &mut Context<Self>) {
+        let volumes = &mut self.config.audio.app_volumes;
+        match (volumes.iter_mut().find(|v| v.app.eq_ignore_ascii_case(app)), volume) {
+            (Some(v), Some(volume)) => v.volume = volume,
+            (None, Some(volume)) => volumes.push(AppVolume { app: app.to_string(), volume }),
+            (_, None) => volumes.retain(|v| !v.app.eq_ignore_ascii_case(app)),
+        }
+        self.audio_changed(cx);
+    }
+
     fn audio_volume_dragging(&mut self, cx: &mut Context<Self>) {
         self.engine.apply_audio(&self.config.audio);
         self.dirty = true;
@@ -938,6 +1106,13 @@ impl MainView {
         }
         self.config.video.fps = fps;
         self.video_changed(cx);
+    }
+
+    /// Apaga o enciende la vista previa. Apagada no se pinta, así que el motor
+    /// deja de componerla (ver `Engine::preview_seen`); la emisión no cambia.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.config.ui.preview_off = !self.config.ui.preview_off;
+        self.settings_changed(cx);
     }
 
     pub fn toggle_eco_preview(&mut self, cx: &mut Context<Self>) {
@@ -1072,6 +1247,8 @@ impl MainView {
                 self.audio_changed(cx);
             }
             MouseAction::ToggleCountdowns => self.toggle_countdowns(cx),
+            MouseAction::SaveReplay => self.save_replay(cx),
+            MouseAction::GoOnAir => self.go_on_air(cx),
             MouseAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
                     self.show_chat_highlight(None, cx);
@@ -1130,6 +1307,17 @@ impl MainView {
         if let Some(binding) = self.config.mouse_buttons.iter_mut().find(|b| b.button == button) {
             binding.action = action;
             self.settings_changed(cx);
+        }
+    }
+
+    /// ¿Otro programa tiene ya esa tecla?
+    pub fn shortcut_is_taken(&self, button: i64) -> bool {
+        #[cfg(windows)]
+        return self.mouse_hook.as_ref().is_some_and(|hook| hook.is_taken(button));
+        #[cfg(not(windows))]
+        {
+            let _ = button;
+            false
         }
     }
 
@@ -1368,6 +1556,15 @@ impl MainView {
     pub fn edit_countdown(&mut self, id: u64, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) -> bool {
         let (changed, resized) = self.edit_countdown_silent(id, edit);
         if changed {
+            // Ponerla en marcha o pararla vale también para la que está al aire.
+            let state = self.source(id).and_then(|s| match &s.kind {
+                SourceKind::Countdown(c) => Some(c.state),
+                _ => None,
+            });
+            let on_air = self.on_air.iter_mut().flat_map(|s| &mut s.sources).find(|s| s.id == id);
+            if let (Some(state), Some(SourceKind::Countdown(c))) = (state, on_air.map(|s| &mut s.kind)) {
+                c.state = state;
+            }
             self.scene_changed(cx);
         }
         resized
@@ -1673,6 +1870,126 @@ impl MainView {
         cx.notify();
     }
 
+    /// Guarda la repetición sin parar nada. Sin ventana a mano (llega de un
+    /// atajo con un juego delante), el aviso sale en la principal.
+    pub fn save_replay(&mut self, cx: &mut Context<Self>) {
+        let job = self.engine.take_replay(&self.config.output.record_dir);
+        let home = self.window;
+        cx.spawn(async move |_, cx| {
+            let result = match job {
+                Ok(write) => cx.background_executor().spawn(async move { write() }).await,
+                Err(e) => Err(e),
+            };
+            match &result {
+                Ok(path) => log::info!("Repetición guardada: {}", path.display()),
+                Err(e) => log::warn!("No se pudo guardar la repetición: {e:#}"),
+            }
+            let Some(home) = home else { return };
+            let _ = home.update(cx, |_, window, cx| {
+                let notification = match result {
+                    Ok(path) => Notification::success(path.file_name().unwrap_or_default().to_string_lossy().to_string())
+                        .title(tr("Repetición guardada", "Replay saved"))
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    Err(e) => Notification::error(format!("{e:#}"))
+                        .title(tr("No se pudo guardar la repetición", "Couldn't save the replay")),
+                };
+                window.push_notification(notification, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_virtual_camera(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.engine.has_virtual_camera();
+        let notification = match self.engine.set_virtual_camera(on) {
+            Ok(()) if on => Notification::success(tr(
+                "Elige «OBS Virtual Camera» como cámara en Discord, el navegador o donde quieras.",
+                "Choose “OBS Virtual Camera” as the camera in Discord, the browser or anywhere else.",
+            ))
+            .title(tr("Cámara virtual encendida", "Virtual camera on")),
+            Ok(()) => Notification::info(tr("Cámara virtual apagada", "Virtual camera off")),
+            Err(e) => Notification::error(format!("{e:#}")).title(tr("No se pudo encender la cámara virtual", "Couldn't turn on the virtual camera")),
+        };
+        window.push_notification(notification, cx);
+        cx.notify();
+    }
+
+    /// Enciende, apaga o reinicia el control externo según los ajustes.
+    fn apply_control(&mut self) {
+        // Suelta el puerto antes de volver a pedirlo.
+        self.control = None;
+        self.control_error = None;
+        let settings = &self.config.control;
+        if !settings.enabled || settings.key.is_empty() {
+            return;
+        }
+        match control::Server::start(settings.port, settings.key.clone(), self.control_tx.clone()) {
+            Ok(server) => self.control = Some(server),
+            Err(e) => {
+                log::warn!("Control externo: no se pudo abrir el puerto {}: {e}", settings.port);
+                self.control_error = Some(trf!(
+                    "No se pudo activar: otro programa usa el puerto {}.",
+                    "Couldn't turn it on: another program uses port {}.",
+                    settings.port
+                ));
+            }
+        }
+    }
+
+    pub fn set_control(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.control.enabled = on;
+        if on && self.config.control.key.is_empty() {
+            self.config.control.key = control::new_key().unwrap_or_default();
+        }
+        self.apply_control();
+        self.settings_changed(cx);
+    }
+
+    /// Cumple una orden de fuera y contesta cómo queda todo; `None` si no puede.
+    pub(super) fn run_order(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        match order {
+            Order::Scene(name) => {
+                let id = self.config.scenes.iter().find(|s| s.name.to_lowercase() == name.to_lowercase())?.id;
+                self.select_scene(id, cx);
+            }
+            Order::NextScene => self.run_mouse_action(MouseAction::NextScene, cx),
+            Order::PreviousScene => self.run_mouse_action(MouseAction::PreviousScene, cx),
+            Order::OnAir => self.run_mouse_action(MouseAction::GoOnAir, cx),
+            Order::Mic => self.run_mouse_action(MouseAction::ToggleMic, cx),
+            Order::System => self.run_mouse_action(MouseAction::ToggleSystemAudio, cx),
+            Order::Countdowns => self.run_mouse_action(MouseAction::ToggleCountdowns, cx),
+            Order::Replay => self.run_mouse_action(MouseAction::SaveReplay, cx),
+            Order::Record(on) => {
+                if on != self.engine.is_recording() {
+                    self.toggle_record(window, cx);
+                }
+            }
+            Order::Stream(on) => {
+                if on != self.engine.is_streaming() {
+                    self.toggle_stream(window, cx);
+                }
+            }
+            Order::Status => {}
+        }
+        Some(
+            serde_json::json!({
+                "escena": self.config.active_scene().name,
+                "al_aire": self.on_air.as_ref().map_or(&self.config.active_scene().name, |s| &s.name),
+                "directo": self.engine.is_streaming(),
+                "grabando": self.engine.is_recording(),
+                "micro": self.config.audio.mic_enabled && !self.config.audio.mic_muted,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Ajustes → Grabación: cuántos segundos guarda la repetición.
+    pub fn set_replay_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
+        self.config.output.replay_secs = secs;
+        self.engine.set_replay(secs);
+        self.settings_changed(cx);
+    }
+
     /// Simula un arrastre completo en el preview (coordenadas de lienzo).
     #[cfg(test)]
     pub fn test_drag(&mut self, from: (f32, f32), to: (f32, f32), free: bool, cx: &mut Context<Self>) {
@@ -1840,7 +2157,7 @@ impl Shell {
         updater.update(cx, |u, cx| u.start(handle, cx));
         // Desde el menú, también con el foco en un diálogo.
         App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
-        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, kick, window, cx));
+        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, kick, kick_account, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         main.update(cx, |m, _| m.window = Some(handle));
         // Los paneles que quedaron fuera la última vez, cuando ya exista esta ventana.
@@ -2101,10 +2418,14 @@ pub(super) fn meter_levels(
 ) -> impl IntoElement + use<> {
     let slots = slots.clone();
     let db = meters.read(cx).db;
+    let painted = meters.read(cx).painted();
     let audio = &main.read(cx).config.audio;
     let active = [audio.mic_enabled && !audio.mic_muted, audio.system_enabled && !audio.system_muted, true];
     let gray = cx.theme().border;
-    canvas(|_, _, _| {}, move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray))
+    canvas(|_, _, _| {}, move |_, _, window, _| {
+        painted.set(None);
+        paint_meter_levels(window, &slots.borrow(), db, active, gray)
+    })
         .absolute()
         .top_0()
         .left_0()
@@ -2616,6 +2937,40 @@ impl Render for TopBar {
                                 .children(Canvas::ALL.map(segment)),
                         ))
                     })
+                    .when(!m.config.ui.simple, |el| {
+                        let studio = m.config.ui.studio;
+                        el.child(own_clicks(
+                            div().id("studio-switch").debug_selector(|| "studio-toggle".into()).child(
+                                Button::new("studio-toggle")
+                                    .ghost()
+                                    .small()
+                                    .selected(studio)
+                                    .label(tr("Modo estudio", "Studio mode"))
+                                    .tooltip(tr(
+                                        "Prepara y edita una escena sin que salga, y pásala al directo cuando esté lista",
+                                        "Prepare and edit a scene off air, and put it on air when it's ready",
+                                    ))
+                                    .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.toggle_studio(cx))),
+                            ),
+                        ))
+                    })
+                    .child(own_clicks(div().id("preview-switch").debug_selector(|| "preview-toggle".into()).child({
+                        let off = m.config.ui.preview_off;
+                        Button::new("preview-toggle")
+                            .ghost()
+                            .small()
+                            .icon(if off { IconName::EyeOff } else { IconName::Eye })
+                            .label(tr("Vista previa", "Preview"))
+                            .tooltip(if off {
+                                tr("Encender la vista previa", "Turn the preview on")
+                            } else {
+                                tr(
+                                    "Apagar la vista previa para gastar menos GPU; el directo sigue igual",
+                                    "Turn the preview off to use less GPU; your stream is not affected",
+                                )
+                            })
+                            .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.toggle_preview(cx)))
+                    })))
                     .when(m.has_chat_accounts(), |el| {
                         el.child(own_clicks(
                             super::live_panel::toggle_button(m.config.ui.twitch_panel)
@@ -2669,6 +3024,29 @@ impl Render for TopBar {
 // Preview
 // =====================================================================
 
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_preview_lands_on_whole_even_pixels() {
+        for scale in [1., 1.25, 1.5] {
+            for width in [801.3, 1249.9, 1333.4] {
+                let rect = Bounds { origin: point(px(10.3), px(57.8)), size: size(px(width), px(width * 9. / 16.)) };
+                let snapped = snap_to_pixels(rect, scale);
+                let device = |v: Pixels| f32::from(v) * scale;
+                for v in [snapped.origin.x, snapped.origin.y, snapped.size.width, snapped.size.height].map(device) {
+                    assert!((v - v.round()).abs() < 1e-2, "{scale} {width}: {v}");
+                }
+                assert_eq!(device(snapped.size.width).round() as u32 % 2, 0);
+                assert_eq!(device(snapped.size.height).round() as u32 % 2, 0);
+                assert!(device(rect.size.width) - device(snapped.size.width) < 2.01);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 type PreviewImages = Vec<(Canvas, crate::engine::sys::PixelBuffer, std::sync::Arc<gpui_kit::RenderImage>)>;
 
@@ -2712,6 +3090,9 @@ struct PreviewView {
     /// Last preview frame of each canvas and its uploaded image.
     #[cfg(windows)]
     images: Rc<std::cell::RefCell<PreviewImages>>,
+    /// Lo mismo del recuadro de lo que sale (modo estudio).
+    #[cfg(windows)]
+    program_images: Rc<std::cell::RefCell<PreviewImages>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2751,6 +3132,18 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
             (*canvas, rect)
         })
         .collect()
+}
+
+/// `rect` en píxeles enteros de la pantalla y de tamaño par, como los frames
+/// del preview (NV12): así cada píxel del frame cae en uno de la pantalla. Con
+/// fracciones se reescala al pintarlo y se ve borroso.
+fn snap_to_pixels(rect: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let whole = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    let even = |v: Pixels| px(((f32::from(v) * scale + 0.01) / 2.).floor() * 2. / scale);
+    Bounds {
+        origin: point(whole(rect.origin.x), whole(rect.origin.y)),
+        size: size(even(rect.size.width), even(rect.size.height)),
+    }
 }
 
 /// Nombre del lienzo encima de él; el que se edita, resaltado y con un punto de acento.
@@ -2841,6 +3234,8 @@ impl PreviewView {
             bounds: Rc::new(Cell::new(None)),
             #[cfg(windows)]
             images: Rc::default(),
+            #[cfg(windows)]
+            program_images: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2962,11 +3357,50 @@ impl PreviewView {
     }
 }
 
+impl PreviewView {
+    /// Lo que ocupa el sitio de la vista previa mientras está apagada.
+    fn turned_off(&self, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .id("stage-off")
+            .debug_selector(|| "preview-off".into())
+            .flex_1()
+            .min_h(px(PREVIEW_MIN_HEIGHT))
+            .w_full()
+            .bg(palette::stage())
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_color(muted)
+            .child(Icon::new(IconName::EyeOff).with_size(px(28.)))
+            .child(div().text_sm().child(tr("Vista previa apagada", "Preview off")))
+            .child(div().text_xs().child(tr(
+                "El directo y la grabación siguen igual",
+                "Your stream and recording are not affected",
+            )))
+            .child(
+                div().debug_selector(|| "preview-on".into()).child(
+                    Button::new("preview-on")
+                        .outline()
+                        .small()
+                        .label(tr("Encender", "Turn on"))
+                        .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| m.toggle_preview(cx))),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for PreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
+        }
+        // Sin `preview_seen`, el motor deja de componerla.
+        if self.main.read(cx).config.ui.preview_off {
+            self.bounds.set(None);
+            return self.turned_off(cx);
         }
         if debug_ui() {
             static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2995,7 +3429,8 @@ impl Render for PreviewView {
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
         #[cfg(windows)]
-        let images = self.images.clone();
+        let (images, program_images) = (self.images.clone(), self.program_images.clone());
+        let program = m.on_air.as_ref().and_then(|_| self.engine.program_frame(editing));
         let accent = palette::accent();
         div()
             .id("stage")
@@ -3043,11 +3478,12 @@ impl Render for PreviewView {
                         canvas(
                             move |bounds, window, _| {
                                 bounds_cell.set(Some(bounds));
-                                let rects = canvas_rects(bounds, &canvases);
                                 let scale = window.scale_factor();
+                                let mut rects = canvas_rects(bounds, &canvases);
+                                rects.iter_mut().for_each(|(_, rect)| *rect = snap_to_pixels(*rect, scale));
                                 for ((canvas, rect), (_, size)) in rects.iter().zip(&canvases) {
-                                    let pw = (f32::from(rect.size.width) * scale) as u32;
-                                    let ph = (f32::from(rect.size.height) * scale) as u32;
+                                    let pw = (f32::from(rect.size.width) * scale).round() as u32;
+                                    let ph = (f32::from(rect.size.height) * scale).round() as u32;
                                     engine.set_preview_size(*canvas, pw.min(size.0), ph.min(size.1));
                                 }
                                 rects
@@ -3139,8 +3575,37 @@ impl Render for PreviewView {
                         .size_full(),
                     )
                     .children(twitch_marks)
-                    .children(hide_chat),
+                    .children(hide_chat)
+                    // Modo estudio: lo que está saliendo.
+                    .children(program.map(|frame| {
+                        let height = if editing == Canvas::Vertical { 220. } else { 124. };
+                        let width = height * canvas_size.0.max(1) as f32 / canvas_size.1.max(1) as f32;
+                        v_flex()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .border_2()
+                            .border_color(palette::live())
+                            .bg(gpui_kit::black())
+                            .child(
+                                div().px_1p5().bg(palette::live()).text_xs().text_color(gpui_kit::white()).child(tr("Al aire", "On air")),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        #[cfg(target_os = "macos")]
+                                        window.paint_surface(bounds, frame.0.clone());
+                                        #[cfg(windows)]
+                                        paint_preview_image(&mut program_images.borrow_mut(), editing, bounds, &frame, window);
+                                    },
+                                )
+                                .w(px(width))
+                                .h(px(height)),
+                            )
+                    })),
             )
+            .into_any_element()
     }
 }
 
@@ -3872,6 +4337,9 @@ impl Dock {
                         .bg(if active { palette::accent() } else { theme.border }),
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
+                .when(m.on_air.as_ref().is_some_and(|s| s.id == id), |el| {
+                    el.child(div().flex_none().text_xs().text_color(palette::live()).child(tr("Al aire", "On air")))
+                })
                 .when(self.scene_hints && ix < 9, |el| {
                     el.child(div().text_xs().text_color(theme.muted_foreground).child(super::shortcut_label(false, &(ix + 1).to_string())))
                 })
@@ -4493,7 +4961,7 @@ impl Dock {
             if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" },
             m.config.output.video_bitrate_kbps,
             if m.config.output.youtube_separate {
-                format!(" · YouTube {} kbps", m.config.output.youtube_bitrate_kbps)
+                format!(" · YouTube {}p {} kbps", m.config.youtube_size().1, m.config.output.youtube_bitrate_kbps)
             } else {
                 String::new()
             },
@@ -4502,8 +4970,14 @@ impl Dock {
         let transition = m.config.transition;
         let transition_label = match transition.kind {
             TransitionKind::Cut => transition.kind.label().to_string(),
+            TransitionKind::Video => {
+                let name = std::path::Path::new(&m.config.stinger.path).file_stem().map(|s| s.to_string_lossy().to_string());
+                format!("{} · {}", transition.kind.label(), name.unwrap_or_else(|| tr("sin elegir", "not chosen").into()))
+            }
             kind => format!("{} · {} ms", kind.label(), transition.duration_ms),
         };
+        let stinger = m.config.stinger.clone();
+        let menu_main = main.clone();
         let weak = main.downgrade();
         let transition_menu = Button::new("transition")
             .ghost()
@@ -4515,13 +4989,45 @@ impl Dock {
             .tooltip(tr("Transición al cambiar de escena", "Transition between scenes"))
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.label(tr("Transición", "Transition"));
+                let pick = |main: &Entity<MainView>, window: &mut Window, cx: &mut App| {
+                    in_main_window(main, window, cx, |m, window, cx| m.pick_stinger(window, cx));
+                };
                 for kind in TransitionKind::ALL {
-                    let weak = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(kind.label()).checked(kind == transition.kind).on_click(
-                        move |_, _, cx| {
+                    let (weak, main) = (weak.clone(), menu_main.clone());
+                    let unset = kind == TransitionKind::Video && !stinger.is_set();
+                    let label = if unset { tr("Vídeo…", "Video…") } else { kind.label() };
+                    menu = menu.item(PopupMenuItem::new(label).checked(kind == transition.kind).on_click(move |_, window, cx| {
+                        if unset {
+                            pick(&main, window, cx);
+                        } else {
                             weak.update(cx, |m, cx| m.set_transition(Some(kind), None, cx)).ok();
-                        },
-                    ));
+                        }
+                    }));
+                }
+                if transition.kind == TransitionKind::Video && stinger.is_set() {
+                    let main = menu_main.clone();
+                    menu = menu
+                        .separator()
+                        .label(tr("Vídeo", "Video"))
+                        .item(PopupMenuItem::new(tr("Elegir otro vídeo…", "Choose another video…")).on_click(move |_, window, cx| pick(&main, window, cx)));
+                    let green = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("El fondo verde es transparente", "Green background is transparent"))
+                            .checked(stinger.green)
+                            .on_click(move |_, _, cx| {
+                                green.update(cx, |m, cx| m.set_stinger(|s| s.green = !s.green, cx)).ok();
+                            }),
+                    );
+                    menu = menu.separator().label(tr("La escena cambia al", "The scene changes at"));
+                    for cut in STINGER_CUTS {
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(trf!("{cut} % del vídeo", "{cut}% of the video")).checked(cut == stinger.cut_percent).on_click(
+                            move |_, _, cx| {
+                                weak.update(cx, |m, cx| m.set_stinger(|s| s.cut_percent = cut, cx)).ok();
+                            },
+                        ));
+                    }
+                    return menu;
                 }
                 menu = menu.separator().label(tr("Duración", "Duration"));
                 for ms in TRANSITION_DURATIONS {
@@ -4540,6 +5046,18 @@ impl Dock {
             .size_full()
             .p_3()
             .gap_2()
+            .when(m.on_air.is_some(), |body| {
+                let go = Button::new("go-on-air")
+                    .w_full()
+                    .label(tr("Pasar al directo", "Put on air"))
+                    .tooltip(tr(
+                        "Saca la escena que estás preparando. También con un atajo: Ajustes → General",
+                        "Shows the scene you're preparing. Also with a shortcut: Settings → General",
+                    ))
+                    .map(|b| if m.has_staged_changes() { b.primary() } else { b.outline().disabled(true) })
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.go_on_air(cx)));
+                body.child(div().w_full().debug_selector(|| "go-on-air".into()).child(go))
+            })
             // El selector sólo existe para localizar el botón en los tests de clic.
             .child(div().w_full().debug_selector(|| "toggle-stream".into()).child(stream))
             .child(
@@ -4600,6 +5118,32 @@ impl Dock {
                             })),
                     )
             )
+            .when(m.config.output.replay_secs > 0 && (streaming || recording), |body| {
+                let replay = Button::new("save-replay")
+                    .w_full()
+                    .small()
+                    .outline()
+                    .icon(AppIcon::Film.icon())
+                    .label(trf!("Guardar los últimos {}", "Save the last {}", settings::duration_label(m.config.output.replay_secs)))
+                    .tooltip(tr(
+                        "Sin parar el directo. También con un atajo: Ajustes → General",
+                        "Without stopping the stream. Also with a shortcut: Settings → General",
+                    ))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.save_replay(cx)));
+                body.child(div().w_full().debug_selector(|| "save-replay".into()).child(replay))
+            })
+            .when(cfg!(windows) && !simple, |body| {
+                let on_now = m.engine.has_virtual_camera();
+                let camera = Button::new("virtual-camera")
+                    .w_full()
+                    .small()
+                    .icon(AppIcon::Camera.icon())
+                    .label(if on_now { tr("Apagar la cámara virtual", "Turn off the virtual camera") } else { tr("Cámara virtual", "Virtual camera") })
+                    .tooltip(tr("Usa lo que sale como cámara en Discord, el navegador…", "Use your output as a camera in Discord, the browser…"))
+                    .map(|b| if on_now { b.danger() } else { b.outline() })
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_virtual_camera(window, cx)));
+                body.child(div().w_full().debug_selector(|| "virtual-camera".into()).child(camera))
+            })
             .when(!simple, |body| body.child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu)))
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))
@@ -4779,8 +5323,9 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
                     .child(Icon::new(IconName::Eye).xsmall().text_color(muted))
                     .when_some(viewers.twitch, |el, n| el.child(count(Platform::Twitch, n)))
                     .when_some(viewers.youtube, |el, n| el.child(count(Platform::YouTube, n)))
+                    .when_some(viewers.kick, |el, n| el.child(count(Platform::Kick, n)))
                     .tooltip(move |window, cx| {
-                        let total = viewers.twitch.unwrap_or(0) + viewers.youtube.unwrap_or(0);
+                        let total = [viewers.twitch, viewers.youtube, viewers.kick].into_iter().flatten().sum::<u64>();
                         Tooltip::new(trf!("Espectadores en directo: {}", "Live viewers: {}", format_count(total)))
                             .build(window, cx)
                     }),

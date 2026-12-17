@@ -693,6 +693,28 @@ impl Twitch {
         }
     }
 
+    pub fn can_write(&self) -> bool {
+        self.irc.is_some() && self.chat_status == ChatStatus::Connected
+    }
+
+    /// Envía `text` sin mirar si es un comando (el bot).
+    pub fn say(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        self.send_message(text, false, cx)
+    }
+
+    /// Borra un mensaje del chat (el bot, por spam).
+    pub fn delete_message(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(client), Some(user)) = (self.client.clone(), self.user.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            let Err(e) = blocking(move || client.delete_message(&user.id, &id)).await else { return };
+            this.update(cx, |this, cx| {
+                this.push(Line::Error(trf!("Twitch: no se pudo borrar el mensaje ({e:#})", "Twitch: couldn't delete the message ({e:#})")), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Twitch no devuelve los mensajes propios: se añaden a la lista al momento.
     fn send_message(&mut self, text: &str, action: bool, cx: &mut Context<Self>) -> bool {
         let (Some(chat), Some(user)) = (&self.irc, &self.user) else { return false };

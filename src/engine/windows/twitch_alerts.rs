@@ -192,6 +192,7 @@ impl Compositor {
                 }),
                 shadow: Some((blur, 0.45)),
                 person: None,
+                grade: None,
             },
         });
         layers.push(Layer {

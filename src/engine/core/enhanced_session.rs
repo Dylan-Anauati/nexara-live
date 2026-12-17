@@ -29,6 +29,8 @@ pub(super) struct Enhanced {
     pub(super) hub: Arc<Hub>,
     /// Tamaño de los lienzos que usa (los compone aunque no tengan codificador propio).
     canvases: [Option<(u32, u32)>; 2],
+    /// Tamaño al que hay que componer el principal para sus calidades.
+    output: (u32, u32),
     governor: Option<Mutex<Governor>>,
 }
 
@@ -58,9 +60,16 @@ pub(super) struct Shared {
 }
 
 /// Codificadores que alimenta cada lienzo, con cada cuántos frames y si son de
-/// Twitch (reciben también las fuentes que sólo salen en Twitch), y el tamaño al
-/// que se compone.
-pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32, bool)>, (u32, u32))>; 2];
+/// Twitch (reciben también las fuentes que sólo salen en Twitch), y sus tamaños.
+pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32, bool)>, RenderSize)>; 2];
+
+/// Tamaño del lienzo, en el que se colocan las fuentes, y de la imagen compuesta:
+/// la mayor que pida una codificación. Las menores la reducen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RenderSize {
+    pub(super) canvas: (u32, u32),
+    pub(super) output: (u32, u32),
+}
 
 impl Enhanced {
     pub(super) fn uses_vertical(&self) -> bool {
@@ -77,7 +86,7 @@ impl Session {
     pub(super) fn canvas_encoders(&self) -> CanvasEncoders {
         [0, 1].map(|i| {
             let pipeline = self.pipelines[i].as_ref();
-            // La misma imagen que el principal, con su propio bitrate.
+            // La misma imagen que el principal, con su propio bitrate y resolución.
             let youtube = (i == 0).then_some(self.pipelines[2].as_ref()).flatten();
             let recording = (i == 0).then_some(self.recording.as_ref()).flatten();
             let tracks: Vec<_> = self
@@ -87,14 +96,21 @@ impl Session {
                 .filter(|t| ix(t.canvas) == i)
                 .map(|t| (t.encoder.clone(), t.divisor, true))
                 .collect();
-            let size = pipeline
+            let canvas = pipeline
                 .or(youtube)
                 .or(recording)
-                .map(|p| (p.info.width, p.info.height))
+                .map(|p| p.canvas)
                 .or_else(|| self.enhanced.as_ref().and_then(|e| e.canvases[i]))?;
             if pipeline.is_none() && youtube.is_none() && recording.is_none() && tracks.is_empty() {
                 return None;
             }
+            let output = pipeline
+                .into_iter()
+                .chain(youtube)
+                .chain(recording)
+                .map(|p| (p.info.width, p.info.height))
+                .chain(self.enhanced.as_ref().filter(|_| i == 0).map(|e| e.output))
+                .fold(canvas, |max, size| if size.1 > max.1 { size } else { max });
             let encoders = pipeline
                 .into_iter()
                 .chain(youtube)
@@ -102,7 +118,7 @@ impl Session {
                 .map(|p| (p.encoder.clone(), 1, false))
                 .chain(tracks)
                 .collect();
-            Some((encoders, size))
+            Some((encoders, RenderSize { canvas, output }))
         })
     }
 
@@ -152,8 +168,8 @@ impl Shared {
 
 /// Lienzos que se ofrecen a Twitch: el principal y, con Dual Format, el vertical.
 fn canvases(dest: &Destination, config: &Config, fps: u32) -> Vec<CanvasInfo> {
-    let video = &config.video;
-    let mut canvases = vec![CanvasInfo { canvas: Canvas::Main, width: video.width, height: video.height, fps }];
+    let (width, height) = dest.enhanced_size(config);
+    let mut canvases = vec![CanvasInfo { canvas: Canvas::Main, width, height, fps }];
     if dest.enhanced_vertical && config.vertical.enabled {
         canvases.push(CanvasInfo {
             canvas: Canvas::Vertical,
@@ -320,6 +336,10 @@ impl Engine {
                 divisor,
             });
         }
+        // Si Twitch no quiso los 1440p, no hace falta componer a más que el lienzo.
+        let canvas = config.canvas_size(Canvas::Main);
+        let bigger = tracks.iter().any(|t| t.canvas == Canvas::Main && t.height > canvas.1);
+        let output = if bigger { dest.enhanced_size(config) } else { canvas };
         let mut vertical_changed = false;
         if let Some(vsize) = sizes[ix(Canvas::Vertical)] {
             let mut v = self.inner.vertical.lock();
@@ -349,7 +369,7 @@ impl Engine {
         hub.sync_headers();
         let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(plan.total_kbps(), tracks.len())));
         session.enhanced = Some(Enhanced {
-            dest_id: dest.id, dest: dest.clone(), config: config.clone(), tracks, hub, canvases: sizes, governor,
+            dest_id: dest.id, dest: dest.clone(), config: config.clone(), tracks, hub, canvases: sizes, output, governor,
         });
         self.inner.publish_encoders(Some(session));
         drop(guard);
@@ -993,7 +1013,9 @@ pub(super) mod tests {
         {
             let guard = engine.inner.session.lock();
             let [main, vertical] = guard.as_ref().unwrap().canvas_encoders();
-            assert_eq!(main.expect("lienzo principal").0.len(), 2);
+            let (encoders, size) = main.expect("lienzo principal");
+            assert_eq!(encoders.len(), 2);
+            assert_eq!(size.canvas, size.output, "sin pedir más resolución, se compone como siempre");
             assert!(vertical.is_none());
         }
         // A los tres les llega vídeo.
@@ -1007,6 +1029,79 @@ pub(super) mod tests {
         assert_eq!(kbps(), [Some(8_000), None, Some(17_000)]);
         engine.stop_stream();
         assert!(engine.inner.session.lock().is_none(), "al parar se sueltan las dos");
+        engine.shutdown();
+    }
+
+    /// La repetición sale del directo sin parar nada, y es un MP4 con lo último.
+    #[test]
+    fn a_replay_is_saved_while_live() {
+        let mut config = stream_config();
+        config.output.replay_secs = 2;
+        config.output.keyframe_interval_sec = 1;
+        config.destinations.clear();
+        let (port, received) = fake_server();
+        let mut dest = Destination::new(Platform::YouTube);
+        (dest.server, dest.key, dest.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "a".into(), true);
+        config.destinations.push(dest);
+        let (engine, _preview) = Engine::new(&config);
+        let dir = std::env::temp_dir().join(format!("nexara-replay-{}", std::process::id()));
+        let dir_name = dir.to_string_lossy().to_string();
+        assert!(!engine.replay_ready() && engine.take_replay(&dir_name).is_err(), "sin directo no hay nada que guardar");
+        engine.start_stream(&config).unwrap();
+        assert!(engine.replay_ready());
+        std::thread::sleep(Duration::from_secs(6));
+        let path = engine.take_replay(&dir_name).unwrap()().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert!(data.len() > 5_000, "{} bytes", data.len());
+        // `mdhd` del vídeo: escala de tiempo y duración.
+        let at = data.windows(4).position(|w| w == b"mdhd").expect("índice");
+        let word = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+        let secs = f64::from(word(at + 20)) / f64::from(word(at + 16));
+        assert!((1.8..3.6).contains(&secs), "dura {secs} s");
+        assert!(engine.is_streaming(), "el directo sigue");
+        while received.try_recv().is_ok() {}
+        assert!(received.recv_timeout(Duration::from_secs(5)).is_ok(), "y sigue enviando");
+        engine.set_replay(0);
+        assert!(!engine.replay_ready());
+        if std::env::var_os("KEEP_REPLAY").is_none() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        engine.stop_stream();
+        engine.shutdown();
+    }
+
+    /// YouTube a 1440p: la escena se coloca en el lienzo de 1080p, se compone a
+    /// 1440p y los demás destinos siguen recibiendo 1080p.
+    #[test]
+    fn youtube_can_get_more_resolution_than_the_rest() {
+        let mut config = stream_config();
+        (config.video.width, config.video.height) = (1920, 1080);
+        config.output.youtube_separate = true;
+        config.output.youtube_quality = crate::config::StreamQuality::Qhd;
+        config.destinations.clear();
+        let mut servers = Vec::new();
+        for platform in [Platform::YouTube, Platform::Kick] {
+            let (port, received) = fake_server();
+            let mut dest = Destination::new(platform);
+            (dest.server, dest.key, dest.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "a".into(), true);
+            config.destinations.push(dest);
+            servers.push(received);
+        }
+        let (engine, _preview) = Engine::new(&config);
+        engine.start_stream(&config).unwrap();
+        {
+            let guard = engine.inner.session.lock();
+            let session = guard.as_ref().unwrap();
+            let size = |i: usize| session.pipelines[i].as_ref().map(|p| (p.info.width, p.info.height));
+            assert_eq!([size(0), size(2)], [Some((1920, 1080)), Some((2560, 1440))]);
+            let [main, _] = session.canvas_encoders();
+            assert_eq!(main.unwrap().1, RenderSize { canvas: (1920, 1080), output: (2560, 1440) });
+        }
+        for received in &servers {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while received.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap().type_id != 9 {}
+        }
+        engine.stop_stream();
         engine.shutdown();
     }
 

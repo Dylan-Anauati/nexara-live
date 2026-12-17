@@ -17,13 +17,20 @@ use super::palette;
 use arrayvec::ArrayVec;
 use crate::engine::Engine;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
 /// Cada cuánto se leen los picos (~60 Hz).
 const INTERVAL: Duration = Duration::from_millis(16);
-/// Con la ventana oculta (el preview no se pinta) basta con leerlos de vez en
+/// Con la vista previa apagada cada lectura repinta la ventana sólo para las
+/// barras: a ~30 Hz se siguen viendo fluidas y cuesta la mitad de GPU.
+const ALONE_INTERVAL: Duration = Duration::from_millis(33);
+/// Un repintado pedido hace más de esto y sin hacer: nadie ve las barras.
+const UNPAINTED: Duration = Duration::from_millis(500);
+/// Con la ventana oculta (las barras no se pintan) basta con leerlos de vez en
 /// cuando: los picos se acumulan entre lecturas y no se pierde ninguno.
 const HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
 /// Velocidad de caída del pico retenido.
@@ -113,8 +120,21 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
     last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
+/// Cada cuánto se leen los picos. `unpainted` es cuándo se pidió el repintado
+/// más antiguo que aún no se ha hecho. No vale con mirar el preview: apagado no
+/// se pinta aunque la ventana esté a la vista.
+fn pace(preview: bool, unpainted: Option<Instant>, now: Instant) -> Duration {
+    match unpainted {
+        _ if preview => INTERVAL,
+        Some(since) if now.saturating_duration_since(since) >= UNPAINTED => HIDDEN_INTERVAL,
+        _ => ALONE_INTERVAL,
+    }
+}
+
 pub struct Meters {
     engine: Engine,
+    /// Repintado pedido y sin hacer; lo borra quien pinta las barras.
+    unpainted: Rc<Cell<Option<Instant>>>,
     /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
     pub db: [f32; 6],
     pub mic_live: bool,
@@ -133,9 +153,11 @@ pub struct Meters {
 impl Meters {
     pub fn new(engine: Engine, cx: &mut Context<Self>) -> Self {
         let visible = engine.clone();
+        let unpainted = Rc::new(Cell::new(None));
+        let pending = unpainted.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let interval = if visible.preview_visible() { INTERVAL } else { HIDDEN_INTERVAL };
+                let interval = pace(visible.preview_visible(), pending.get(), Instant::now());
                 let Ok(due) = this.read_with(cx, |this, _| this.due(interval, Instant::now())) else { break };
                 let wait = due.saturating_duration_since(Instant::now());
                 if !wait.is_zero() {
@@ -155,6 +177,7 @@ impl Meters {
         .detach();
         Self {
             engine,
+            unpainted,
             db: [FLOOR_DB; 6],
             mic_live: false,
             system_live: false,
@@ -164,6 +187,11 @@ impl Meters {
             last: Instant::now(),
             last_preview: None,
         }
+    }
+
+    /// Para avisar de que las barras se han pintado (ver `pace`).
+    pub fn painted(&self) -> Rc<Cell<Option<Instant>>> {
+        self.unpainted.clone()
     }
 
     /// Cuándo toca la siguiente lectura del temporizador.
@@ -206,6 +234,9 @@ impl Meters {
         });
         if changed {
             self.drawn = self.db;
+            if self.unpainted.get().is_none() {
+                self.unpainted.set(Some(now));
+            }
             cx.notify();
         }
     }
@@ -214,7 +245,7 @@ impl Meters {
 #[cfg(test)]
 mod tests {
     use super::{FLOOR_DB, RELEASE_DB_PER_SEC, follow, fraction, hold, mix, palette, segments, to_db};
-    use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, next_due};
+    use super::{ALONE_INTERVAL, HIDDEN_INTERVAL, INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, UNPAINTED, next_due, pace};
     use std::time::Instant;
 
     /// Con frames del preview recientes, el temporizador espera un poco más para
@@ -227,6 +258,17 @@ mod tests {
         assert_eq!(next_due(start, Some(start), INTERVAL, start + PREVIEW_RECENT), start + INTERVAL);
         // A 60 fps el siguiente frame (16,7 ms) llega antes que el temporizador.
         assert!(next_due(start, Some(start), INTERVAL, start) > start + std::time::Duration::from_micros(16_667));
+    }
+
+    /// Con la vista previa apagada las barras siguen fluidas; sólo bajan el ritmo
+    /// si nadie las pinta.
+    #[test]
+    fn bars_stay_smooth_with_the_preview_off() {
+        let now = Instant::now();
+        assert_eq!(pace(true, None, now), INTERVAL);
+        assert_eq!(pace(false, None, now), ALONE_INTERVAL);
+        assert_eq!(pace(false, Some(now), now + ALONE_INTERVAL), ALONE_INTERVAL);
+        assert_eq!(pace(false, Some(now), now + UNPAINTED), HIDDEN_INTERVAL);
     }
 
     const DT: f32 = 1. / 60.;

@@ -118,6 +118,8 @@ pub struct Message {
     pub verified: bool,
     /// URL de la foto del autor.
     pub avatar: String,
+    /// Ya estaba en el chat al conectarse.
+    pub old: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -482,6 +484,7 @@ impl Poller {
                 return Poll::Continue;
             }
         };
+        let old = chat.first;
         let skip = if chat.first { page.items.len().saturating_sub(HISTORY) } else { 0 };
         chat.first = false;
         let mut fresh = 0;
@@ -489,7 +492,10 @@ impl Poller {
             if !self.seen.insert(item["id"].as_str().unwrap_or_default()) {
                 continue;
             }
-            if let Some(event) = parse_item(item) {
+            if let Some(mut event) = parse_item(item) {
+                if let Event::Message(message) = &mut event {
+                    message.old = old;
+                }
                 fresh += 1;
                 self.emit(event);
             }
@@ -555,6 +561,7 @@ pub fn parse_item(item: &Value) -> Option<Event> {
             member: author["isChatSponsor"].as_bool().unwrap_or(false),
             verified: author["isVerified"].as_bool().unwrap_or(false),
             avatar: self::text(&author["profileImageUrl"]),
+            old: false,
         })
     };
     match snippet["type"].as_str()? {

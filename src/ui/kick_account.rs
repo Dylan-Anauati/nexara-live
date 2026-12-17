@@ -1,10 +1,11 @@
-//! La cuenta de Kick: iniciar sesión con la app propia y cambiar título y
-//! categoría. El chat va aparte y no la necesita (ver `ui::kick`).
+//! La cuenta de Kick: iniciar sesión con la app propia, cambiar título y
+//! categoría y escribir en el chat. Leerlo va aparte y no la necesita (ver `ui::kick`).
 
+use super::chat::Line;
 use super::main_view::MainView;
 use super::twitch::{blocking, lucide, status_box};
 use super::{AppIcon, palette};
-use crate::config::KickAccount as Saved;
+use crate::config::{KickAccount as Saved, Platform};
 use crate::i18n::tr;
 use crate::kick::api;
 use crate::twitch::api::Category;
@@ -14,6 +15,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Cada cuánto se leen los espectadores mientras se emite.
+const VIEWERS_EVERY: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Login {
@@ -28,6 +33,8 @@ pub struct KickAccount {
     client: Option<Arc<api::Client>>,
     pub channel: Option<api::Channel>,
     pub expired: bool,
+    /// La sesión tiene permiso para escribir en el chat.
+    can_chat: bool,
     pub login: Login,
     /// Cambia al conectar o desconectar: descarta lo que llegue de antes.
     session: u64,
@@ -36,7 +43,7 @@ pub struct KickAccount {
 
 impl KickAccount {
     pub fn new(main: WeakEntity<MainView>) -> Self {
-        Self { main, client: None, channel: None, expired: false, login: Login::Idle, session: 0, cancel: None }
+        Self { main, client: None, channel: None, expired: false, can_chat: false, login: Login::Idle, session: 0, cancel: None }
     }
 
     /// Client ID y secreto de la app pegados en Ajustes.
@@ -51,27 +58,39 @@ impl KickAccount {
         self.channel.is_some() && !self.expired
     }
 
+    pub fn can_write(&self) -> bool {
+        self.connected() && self.can_chat
+    }
+
+    /// Conectada con una versión que aún no pedía permiso para escribir.
+    pub fn needs_chat_permission(&self) -> bool {
+        self.connected() && !self.can_chat
+    }
+
     /// Al abrir la ventana: retoma la sesión guardada, si la hay.
     pub fn start(&mut self, account: Option<Saved>, cx: &mut Context<Self>) {
         let Some(account) = account else { return };
         self.channel = Some(api::Channel { slug: account.slug, ..Default::default() });
+        self.can_chat = account.can_chat;
         // Los tests no usan la red.
         let Some((id, secret)) = self.credentials(cx).filter(|_| !cfg!(test)) else {
             self.expired = true;
             cx.notify();
             return;
         };
-        let tokens = api::Tokens { access_token: account.access_token, refresh_token: account.refresh_token };
+        let tokens = api::Tokens { access_token: account.access_token, refresh_token: account.refresh_token, scope: None };
         self.session += 1;
         self.client = Some(Arc::new(self.client(id, secret, tokens, cx)));
         self.reload(cx);
+        self.watch_viewers(cx);
         cx.notify();
     }
 
     #[cfg(test)]
     pub fn fake_session(&mut self, cx: &mut Context<Self>) {
-        self.channel = Some(api::Channel { slug: "jr".into(), title: "Ranked".into(), category: None });
+        self.channel = Some(api::Channel { id: 1, slug: "jr".into(), title: "Ranked".into(), category: None });
         self.expired = false;
+        self.can_chat = true;
         cx.notify();
     }
 
@@ -124,6 +143,50 @@ impl KickAccount {
         .detach();
     }
 
+    /// Espectadores: sólo se preguntan mientras la app emite.
+    fn watch_viewers(&self, cx: &mut Context<Self>) {
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(VIEWERS_EVERY).await;
+                let request = this.update(cx, |this, cx| {
+                    if this.session != session || this.expired {
+                        return None;
+                    }
+                    let streaming = this.main.upgrade().is_some_and(|m| m.read(cx).engine.is_streaming());
+                    Some(this.client.clone().filter(|_| streaming))
+                });
+                let Ok(Some(client)) = request else { break };
+                let result = match client {
+                    Some(client) => blocking(move || client.viewers()).await,
+                    None => Ok(None),
+                };
+                let alive = this.update(cx, |this, cx| {
+                    if this.session != session {
+                        return false;
+                    }
+                    let viewers = result.unwrap_or_else(|e| {
+                        this.failed(&e);
+                        cx.notify();
+                        None
+                    });
+                    this.show_viewers(viewers, cx);
+                    true
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn show_viewers(&self, viewers: Option<u64>, cx: &mut App) {
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |m, cx| m.set_viewers(Platform::Kick, viewers, cx));
+        }
+    }
+
     fn failed(&mut self, error: &anyhow::Error) {
         log::warn!("Kick: {error:#}");
         self.expired |= api::needs_login(error);
@@ -160,7 +223,8 @@ impl KickAccount {
                 match tokens {
                     Ok(tokens) => {
                         this.session += 1;
-                        Some((Arc::new(this.client(id, secret, tokens, cx)), this.session))
+                        let can_chat = tokens.can_chat();
+                        Some((Arc::new(this.client(id, secret, tokens, cx)), this.session, can_chat))
                     }
                     Err(e) => {
                         this.login = Login::Failed(format!("{e:#}"));
@@ -169,7 +233,7 @@ impl KickAccount {
                     }
                 }
             });
-            let Ok(Some((client, session))) = client else { return };
+            let Ok(Some((client, session, can_chat))) = client else { return };
             let reader = client.clone();
             let channel = blocking(move || reader.channel()).await;
             this.update(cx, |this, cx| {
@@ -178,7 +242,7 @@ impl KickAccount {
                 }
                 this.cancel = None;
                 match channel {
-                    Ok(channel) => this.finish_login(client, channel, cx),
+                    Ok(channel) => this.finish_login(client, channel, can_chat, cx),
                     Err(e) => this.login = Login::Failed(format!("{e:#}")),
                 }
                 cx.notify();
@@ -188,14 +252,22 @@ impl KickAccount {
         .detach();
     }
 
-    fn finish_login(&mut self, client: Arc<api::Client>, channel: api::Channel, cx: &mut Context<Self>) {
+    fn finish_login(
+        &mut self,
+        client: Arc<api::Client>,
+        channel: api::Channel,
+        can_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (access_token, refresh_token) = client.tokens();
-        let account = Saved { slug: channel.slug.clone(), access_token, refresh_token };
+        let account = Saved { slug: channel.slug.clone(), access_token, refresh_token, can_chat };
         self.update_main(cx, |m| m.config.kick = Some(account));
         self.client = Some(client);
         self.channel = Some(channel);
         self.expired = false;
+        self.can_chat = can_chat;
         self.login = Login::Idle;
+        self.watch_viewers(cx);
     }
 
     fn stop_waiting(&mut self) {
@@ -214,7 +286,9 @@ impl KickAccount {
         self.stop_waiting();
         self.session += 1;
         (self.client, self.channel, self.expired, self.login) = (None, None, false, Login::Idle);
+        self.can_chat = false;
         self.update_main(cx, |m| m.config.kick = None);
+        self.show_viewers(None, cx);
         cx.notify();
     }
 
@@ -260,6 +334,43 @@ impl KickAccount {
         }))
     }
 
+    /// Escribe en el chat de Kick. El mensaje aparece al devolverlo el propio
+    /// chat. Devuelve si se ha enviado (para vaciar el campo).
+    pub fn send_message(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let text = text.trim().to_string();
+        if text.is_empty() || !self.can_write() {
+            return false;
+        }
+        if text.chars().count() > api::MAX_MESSAGE {
+            let max = api::MAX_MESSAGE;
+            self.chat_error(trf!("Kick: el mensaje supera los {max} caracteres", "Kick: the message is over {max} characters"), cx);
+            return false;
+        }
+        let (Some(client), Some(channel)) = (self.client.clone(), self.channel.as_ref()) else { return false };
+        let (session, broadcaster) = (self.session, channel.id);
+        cx.spawn(async move |this, cx| {
+            let result = blocking(move || client.send_message(broadcaster, &text)).await;
+            this.update(cx, |this, cx| {
+                let Err(e) = result else { return };
+                if this.session == session {
+                    this.failed(&e);
+                    this.chat_error(trf!("Kick: no se pudo enviar el mensaje ({e:#})", "Kick: couldn't send the message ({e:#})"), cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    fn chat_error(&self, text: String, cx: &mut App) {
+        if let Some(main) = self.main.upgrade() {
+            let chat = main.read(cx).chat.clone();
+            chat.update(cx, |c, cx| c.push(Line::Error(text), cx));
+        }
+    }
+
     pub fn search_categories(
         &self,
         query: String,
@@ -301,13 +412,15 @@ pub fn settings_block(account: &Entity<KickAccount>, cx: &App) -> AnyElement {
     let row = if let Some(channel) = &k.channel {
         let (color, title) = if k.expired {
             (palette::warn(), trf!("La sesión de {} ha caducado", "{}'s session has expired", channel.slug))
+        } else if k.needs_chat_permission() {
+            (palette::warn(), tr("Vuelve a conectar para escribir en el chat", "Reconnect to write in the chat").to_string())
         } else {
             (palette::ok(), trf!("Conectado como {}", "Connected as {}", channel.slug))
         };
         status_box(color, cx)
             .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
             .child(div().flex_1().min_w_0().text_sm().font_semibold().child(title))
-            .when(k.expired, |el| {
+            .when(k.expired || k.needs_chat_permission(), |el| {
                 el.child(
                     Button::new("kick-relogin")
                         .primary()
@@ -336,7 +449,7 @@ pub fn settings_block(account: &Entity<KickAccount>, cx: &App) -> AnyElement {
                     .min_w_0()
                     .text_xs()
                     .text_color(muted)
-                    .child(tr("Para cambiar el título y la categoría desde aquí.", "To change the title and category from here.")),
+                    .child(tr("Para cambiar el título y la categoría y escribir en el chat.", "To change the title and category and write in the chat.")),
             )
     } else {
         let redirect = api::REDIRECT;

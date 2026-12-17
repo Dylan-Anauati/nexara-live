@@ -260,6 +260,39 @@ pub fn sysctl_string(name: &str) -> Option<String> {
     }
 }
 
+/// Windows release, as "24H2", build 26100, revision 2894.
+pub struct WindowsBuild {
+    pub release: Option<String>,
+    pub build: u32,
+    pub revision: u32,
+}
+
+pub fn windows_build() -> Option<WindowsBuild> {
+    Some(WindowsBuild {
+        release: registry_string(w!("DisplayVersion")),
+        build: registry_string(w!("CurrentBuildNumber"))?.parse().ok()?,
+        revision: registry_dword(w!("UBR")).unwrap_or(0),
+    })
+}
+
+/// Physical cores of the processor.
+fn physical_cores() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformation, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    };
+    let entry = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut bytes = 0u32;
+    // SAFETY: the first call only asks for the size; the second gets a buffer of it.
+    let entries = unsafe {
+        let _ = GetLogicalProcessorInformation(None, &mut bytes);
+        let mut entries = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); (bytes as usize).div_ceil(entry)];
+        GetLogicalProcessorInformation(Some(entries.as_mut_ptr()), &mut bytes).ok()?;
+        entries.truncate(bytes as usize / entry);
+        entries
+    };
+    Some(entries.iter().filter(|e| e.Relationship == RelationProcessorCore).count() as u64).filter(|n| *n > 0)
+}
+
 /// "11 24H2 (build 26100.2894)". Read from the registry: without a manifest,
 /// `GetVersionEx` reports Windows 8.
 fn windows_version() -> Option<String> {
@@ -318,6 +351,7 @@ fn registry_dword(value: PCWSTR) -> Option<u32> {
 pub fn sysctl_u64(name: &str) -> Option<u64> {
     match name {
         "hw.ncpu" | "hw.logicalcpu" => std::thread::available_parallelism().ok().map(|n| n.get() as u64),
+        "hw.physicalcpu" => physical_cores(),
         "hw.memsize" => memory_status().map(|m| m.ullTotalPhys),
         "hw.pagesize" => Some(page_size()),
         "vm.page_free_count" => memory_status().map(|m| m.ullAvailPhys / page_size()),

@@ -1,7 +1,7 @@
 //! Grabación local en MP4 nativo, con codificador dedicado de alta calidad
 //! o reutilizando el flujo codificado del directo.
 
-use super::flv::{AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
+use super::flv::{self, AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
 use super::output::{Headers, OutputWorkers};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
@@ -57,7 +57,7 @@ impl Recorder {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "mp4");
+        let path = unique_path(dir_path, "");
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
@@ -126,7 +126,8 @@ impl Recorder {
     }
 
     pub fn push(&self, pkt: &MediaPacket) {
-        if pkt.track != 0 || pkt.kind == PacketKind::Script {
+        let stem = pkt.kind == PacketKind::Audio && pkt.track >= flv::STEM_MIC;
+        if (pkt.track != 0 && !stem) || pkt.kind == PacketKind::Script {
             return;
         }
         let mut delivery = self.delivery.lock();
@@ -201,12 +202,35 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn unique_path(dir: &Path, ext: &str) -> PathBuf {
+/// Escribe una repetición ya codificada (ver `super::replay`). Bloquea: llamar
+/// fuera del hilo de la interfaz.
+pub fn save_clip(dir: &str, info: &StreamInfo, headers: &Headers, packets: &[MediaPacket]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
+    let dir = Path::new(dir);
+    check_free_space(dir)?;
+    let path = unique_path(dir, tr("repetición ", "replay "));
+    let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut container = Mp4Writer::new(BufWriter::with_capacity(1 << 20, file), info)?;
+        let mut state = Rebase::default();
+        for pkt in headers.video.iter().filter(|p| p.track == 0).chain(&headers.audio).chain(packets) {
+            state.feed(pkt, &mut container)?;
+        }
+        container.finish()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&path);
+        return Err(e.into());
+    }
+    Ok(path)
+}
+
+fn unique_path(dir: &Path, what: &str) -> PathBuf {
     let stamp = local_timestamp();
-    let mut path = dir.join(format!("NEXARA LIVE {stamp}.{ext}"));
+    let mut path = dir.join(format!("NEXARA LIVE {what}{stamp}.mp4"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("NEXARA LIVE {stamp} ({n}).{ext}"));
+        path = dir.join(format!("NEXARA LIVE {what}{stamp} ({n}).mp4"));
         n += 1;
     }
     path
@@ -379,15 +403,40 @@ struct MovieIndex {
     /// ellas, lo grabado después se decodificaría con la anterior.
     later_configs: Vec<(u32, Vec<u8>)>,
     video: TrackIndex,
-    audio: TrackIndex,
+    /// La mezcla normal y las pistas separadas que haya, por `MediaPacket::track`.
+    audio: Vec<AudioIndex>,
     video_previous: Option<u32>,
     video_duration: u64,
     cts: Runs,
     has_cts: bool,
     keyframes: Table,
     keyframe_count: u32,
-    audio_first: Option<u64>,
-    audio_last: u64,
+}
+
+struct AudioIndex {
+    track: u8,
+    samples: TrackIndex,
+    first: u64,
+    last: u64,
+}
+
+impl AudioIndex {
+    /// Nombre de la pista en los editores.
+    fn name(&self) -> &'static str {
+        match self.track {
+            flv::STEM_MIC => tr("Micrófono", "Microphone"),
+            flv::STEM_DESKTOP => tr("Equipo", "Computer"),
+            flv::STEM_MUSIC => tr("Música", "Music"),
+            _ => tr("Mezcla", "Mix"),
+        }
+    }
+
+    /// (inicio en ms, duración en muestras, duración en ms).
+    fn span(&self) -> (u32, u64, u64) {
+        let duration = self.last + 1024 - self.first;
+        let start = (self.first * 1000 / u64::from(AUDIO_TIMESCALE)) as u32;
+        (start, duration, (duration * 1000).div_ceil(u64::from(AUDIO_TIMESCALE)))
+    }
 }
 
 const VIDEO_TIMESCALE: u32 = 1000;
@@ -421,15 +470,13 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 video_config: Vec::new(),
                 later_configs: Vec::new(),
                 video: TrackIndex::default(),
-                audio: TrackIndex::default(),
+                audio: Vec::new(),
                 video_previous: None,
                 video_duration: 0,
                 cts: Runs::default(),
                 has_cts: false,
                 keyframes: Table::default(),
                 keyframe_count: 0,
-                audio_first: None,
-                audio_last: 0,
             },
         })
     }
@@ -516,8 +563,8 @@ impl MovieIndex {
             self.video.timing.push(last)?;
             self.video_duration += u64::from(last);
         }
-        if self.audio.count != 0 {
-            self.audio.timing.push(1024)?;
+        for audio in &mut self.audio {
+            audio.samples.timing.push(1024)?;
         }
         Ok(())
     }
@@ -530,15 +577,10 @@ impl MovieIndex {
     /// de la última muestra de cada pista sin añadirla).
     fn build_moov_at(&self, pending: bool) -> Boxes<'_> {
         let video_extra = (pending && self.video.count != 0).then(|| (VIDEO_TIMESCALE / self.fps.max(1)).max(1));
-        let audio_extra = (pending && self.audio.count != 0).then_some(1024);
+        let audio_extra = pending.then_some(1024);
         let video_duration = self.video_duration + u64::from(video_extra.unwrap_or(0));
-        let audio_first = self.audio_first.unwrap_or(0);
-        let audio_duration = self.audio_first.map_or(0, |first| self.audio_last + 1024 - first);
-        let audio_duration_ms = (audio_duration * 1000).div_ceil(u64::from(AUDIO_TIMESCALE));
-        let audio_start = (audio_first * 1000 / u64::from(AUDIO_TIMESCALE)) as u32;
-        let audio_end = u64::from(audio_start) + audio_duration_ms;
+        let audio_end = self.audio.iter().map(|a| a.span()).map(|(start, _, ms)| u64::from(start) + ms).max().unwrap_or(0);
         let movie_duration = video_duration.max(audio_end);
-        let has_audio = self.audio_first.is_some();
         let mut moov = Boxes::default();
         mp4_box(&mut moov, b"moov", |b| {
             full_box(b, b"mvhd", 0, 0, |b| {
@@ -551,7 +593,7 @@ impl MovieIndex {
                 b.bytes.extend_from_slice(&[0; 10]);
                 put_matrix(b);
                 b.bytes.extend_from_slice(&[0; 24]);
-                put32(b, 3);
+                put32(b, 2 + self.audio.len().max(1) as u32);
             });
             // --- pista de vídeo ---
             mp4_box(b, b"trak", |b| {
@@ -607,10 +649,12 @@ impl MovieIndex {
                     });
                 });
             });
-            // --- pista de audio ---
-            if has_audio {
+            // --- pistas de audio ---
+            for (id, audio) in (2..).zip(&self.audio) {
+                let (audio_start, audio_duration, audio_duration_ms) = audio.span();
+                let audio_end = u64::from(audio_start) + audio_duration_ms;
                 mp4_box(b, b"trak", |b| {
-                    tkhd(b, 2, audio_end as u32, true, 0, 0);
+                    tkhd(b, id, audio_end as u32, true, 0, 0);
                     if audio_start != 0 {
                         // El primer AAC puede empezar después del primer fotograma.
                         mp4_box(b, b"edts", |b| full_box(b, b"elst", 0, 0, |b| {
@@ -624,7 +668,7 @@ impl MovieIndex {
                     }
                     mp4_box(b, b"mdia", |b| {
                         mdhd(b, AUDIO_TIMESCALE, audio_duration);
-                        hdlr(b, b"soun", "SoundHandler");
+                        hdlr(b, b"soun", if self.audio.len() > 1 { audio.name() } else { "SoundHandler" });
                         mp4_box(b, b"minf", |b| {
                             full_box(b, b"smhd", 0, 0, |b| put32(b, 0));
                             dinf(b);
@@ -654,9 +698,9 @@ impl MovieIndex {
                                     });
                                 });
                                 full_box(b, b"stts", 0, 0, |b| {
-                                    self.audio.timing.write_with(b, audio_extra);
+                                    audio.samples.timing.write_with(b, audio_extra);
                                 });
-                                self.audio.write(b, &[]);
+                                audio.samples.write(b, &[]);
                             });
                         });
                     });
@@ -800,19 +844,20 @@ impl MovieIndex {
             }
         } else {
             let wire_dts = u64::from(ts_ms) * u64::from(AUDIO_TIMESCALE) / 1000;
-            if index.audio_first.is_some() {
-                let expected = index.audio_last + 1024;
+            let at = index.audio.iter().position(|a| a.track >= pkt.track).unwrap_or(index.audio.len());
+            if index.audio.get(at).is_none_or(|a| a.track != pkt.track) {
+                index.audio.insert(at, AudioIndex { track: pkt.track, samples: TrackIndex::default(), first: wire_dts, last: wire_dts });
+            } else {
+                let audio = &mut index.audio[at];
+                let expected = audio.last + 1024;
                 // El redondeo de RTMP llega a 1 ms. Sólo un hueco real cambia
                 // la duración AAC nominal de 1024 muestras.
                 let next = if wire_dts > expected + u64::from(AUDIO_TIMESCALE / 1000) { wire_dts } else { expected };
-                index.audio.timing.push(u32::try_from(next - index.audio_last)
+                audio.samples.timing.push(u32::try_from(next - audio.last)
                     .map_err(|_| std::io::Error::other(tr("Hueco de audio fuera de rango", "Audio gap out of range")))?)?;
-                index.audio_last = next;
-            } else {
-                index.audio_first = Some(wire_dts);
-                index.audio_last = wire_dts;
+                audio.last = next;
             }
-            index.audio.sample(offset, size)?;
+            index.audio[at].samples.sample(offset, size)?;
         }
         Ok(())
     }
@@ -850,7 +895,9 @@ fn full_box<'a>(out: &mut Boxes<'a>, kind: &[u8; 4], version: u8, flags: u32, bo
 }
 
 fn tkhd(b: &mut Boxes<'_>, track_id: u32, duration: u32, audio: bool, width: u32, height: u32) {
-    full_box(b, b"tkhd", 0, 0x7, |b| {
+    // Con varias pistas de audio suena la primera (la mezcla): las demás van sin
+    // activar y en su mismo grupo de alternativas, o se oirían todas a la vez.
+    full_box(b, b"tkhd", 0, if track_id > 2 { 0x6 } else { 0x7 }, |b| {
         put32(b, 0);
         put32(b, 0);
         put32(b, track_id);
@@ -858,7 +905,7 @@ fn tkhd(b: &mut Boxes<'_>, track_id: u32, duration: u32, audio: bool, width: u32
         put32(b, duration);
         b.bytes.extend_from_slice(&[0; 8]);
         put16(b, 0);
-        put16(b, 0);
+        put16(b, u16::from(audio));
         put16(b, if audio { 0x0100 } else { 0 });
         put16(b, 0);
         put_matrix(b);
@@ -943,6 +990,30 @@ mod tests {
         assert_eq!(mp4.index.video_duration, durations.into_iter().map(u64::from).sum::<u64>());
     }
 
+    /// Mezcla, micrófono y equipo: tres pistas, y sólo suena la primera.
+    #[test]
+    fn separate_audio_tracks_go_after_the_mix() {
+        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
+        // La mezcla puede llegar la última.
+        for i in 0..4 {
+            for track in [flv::STEM_DESKTOP, flv::STEM_MIC, 0] {
+                mp4.packet(i * 21, &flv::audio_frame_track(&[track], i * 21, track)).unwrap();
+            }
+        }
+        assert!(mp4.index.audio.iter().map(|a| a.track).eq([0, flv::STEM_MIC, flv::STEM_DESKTOP]));
+        assert!(mp4.index.audio.iter().all(|a| a.samples.count == 4));
+        mp4.index.finish_timing().unwrap();
+        let mut moov = Vec::new();
+        mp4.index.build_moov().write_to(&mut moov).unwrap();
+        let at = |tag: &[u8; 4]| -> Vec<usize> { moov.windows(4).enumerate().filter(|(_, w)| w == tag).map(|(i, _)| i).collect() };
+        // [vídeo, mezcla, micrófono, equipo]: banderas, id y grupo de alternativas.
+        let tracks: Vec<_> = at(b"tkhd").into_iter().map(|i| (moov[i + 7], moov[i + 19], moov[i + 39])).collect();
+        assert_eq!(tracks, [(7, 1, 0), (7, 2, 1), (6, 3, 1), (6, 4, 1)]);
+        let names = [tr("Mezcla", "Mix"), tr("Micrófono", "Microphone"), tr("Equipo", "Computer")];
+        assert!(names.iter().all(|n| moov.windows(n.len()).any(|w| w == n.as_bytes())));
+    }
+
     #[test]
     fn box_sizes_are_patched() {
         let mut b = Boxes::default();
@@ -995,7 +1066,7 @@ mod tests {
         mp4.finish().unwrap();
         let index = &mp4.index;
         assert_eq!(index.video.count, frames);
-        assert_eq!(u64::from(index.audio.count), audio_packets);
+        assert_eq!(u64::from(index.audio[0].samples.count), audio_packets);
         let moov = index.build_moov();
         assert!(moov.bytes.len() < 2048 && moov.len() > 128 * 1024 * 1024);
         assert_eq!(mp4.w.get_ref().metadata().unwrap().len(), moov_at + moov.len());
@@ -1257,9 +1328,10 @@ mod tests {
     fn interleaved_offsets_cross_four_gib() {
         let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
+        mp4.index.audio.push(AudioIndex { track: 0, samples: TrackIndex::default(), first: 0, last: 0 });
         let first = mp4.pos;
         for (kind, size) in [(PacketKind::Audio, 128u32), (PacketKind::Video, u32::MAX), (PacketKind::Audio, 80), (PacketKind::Video, 4)] {
-            let track = if kind == PacketKind::Video { &mut mp4.index.video } else { &mut mp4.index.audio };
+            let track = if kind == PacketKind::Video { &mut mp4.index.video } else { &mut mp4.index.audio[0].samples };
             track.sample(mp4.pos, size).unwrap();
             mp4.pos += u64::from(size);
         }
@@ -1269,7 +1341,7 @@ mod tests {
         ] {
             let mut table = Vec::new();
             let mut boxes = Boxes::default();
-            if track == PacketKind::Video { &mp4.index.video } else { &mp4.index.audio }.write(&mut boxes, &[]);
+            if track == PacketKind::Video { &mp4.index.video } else { &mp4.index.audio[0].samples }.write(&mut boxes, &[]);
             boxes.write_to(&mut table).unwrap();
             let at = table.windows(4).position(|tag| tag == b"co64").unwrap() + 12;
             assert_eq!(&table[at..], expected.map(u64::to_be_bytes).as_flattened());

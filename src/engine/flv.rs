@@ -366,6 +366,16 @@ pub fn audio_track(rate: u32) -> u8 {
     u8::from(rate == 44_100)
 }
 
+/// Como [`audio_track`], también para la mezcla `clean` (sin la música).
+pub fn audio_variant(rate: u32, clean: bool) -> u8 {
+    audio_track(rate) | (u8::from(clean) << 1)
+}
+
+/// Pistas de la grabación con una sola parte del sonido. Ningún destino las recibe.
+pub const STEM_MIC: u8 = 4;
+pub const STEM_DESKTOP: u8 = 5;
+pub const STEM_MUSIC: u8 = 6;
+
 /// Adapta una cabecera (AAC o `onMetaData`, siempre a 48 kHz) a un destino que
 /// recibe el audio a `rate` Hz.
 pub fn header_at_rate(pkt: MediaPacket, rate: u32) -> MediaPacket {

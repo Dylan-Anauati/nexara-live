@@ -1,7 +1,8 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
-use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
+use crate::config::{AppVolume, AudioSettings};
+use super::voice::{ClipDetector, Denoiser, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -55,6 +56,8 @@ pub struct AudioInput {
     fix_one_sided: bool,
     /// Paso alto y compresor (ver `voice`), antes del volumen.
     voice_processing: AtomicBool,
+    /// Reducción de ruido, antes que lo demás.
+    noise_reduction: AtomicBool,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
     detect_clips: bool,
     /// Marca de tiempo (ns) del último recorte en la entrada.
@@ -81,6 +84,8 @@ struct InputBuffer {
     voice: VoiceChain,
     /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
     voice_active: bool,
+    /// Sólo mientras está activada.
+    denoiser: Option<Denoiser>,
     clips: ClipDetector,
 }
 
@@ -194,6 +199,7 @@ impl Default for AudioInput {
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
+            noise_reduction: AtomicBool::new(false),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
@@ -215,6 +221,10 @@ impl AudioInput {
     /// Paso alto y compresor de voz (ver `voice`).
     pub fn set_voice_processing(&self, on: bool) {
         self.voice_processing.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_noise_reduction(&self, on: bool) {
+        self.noise_reduction.store(on, Ordering::Relaxed);
     }
 
     /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
@@ -246,16 +256,23 @@ impl AudioInput {
             buf.voice.reset();
             buf.voice_active = voice;
         }
-        if !voice && !self.detect_clips {
+        let denoise = self.noise_reduction.load(Ordering::Relaxed);
+        if denoise != buf.denoiser.is_some() {
+            buf.denoiser = denoise.then(Denoiser::default);
+        }
+        if !voice && !denoise && !self.detect_clips {
             return;
         }
-        let InputBuffer { samples, voice: chain, clips: detector, .. } = buf;
+        let InputBuffer { samples, voice: chain, clips: detector, denoiser, .. } = buf;
         let (front, back) = samples.as_mut_slices();
         let in_front = n.min(front.len());
         let mut clips = 0;
         for part in [&mut front[..in_front], &mut back[..n - in_front]] {
             if self.detect_clips {
                 clips += detector.scan(part);
+            }
+            if let Some(denoiser) = denoiser {
+                denoiser.process(part);
             }
             if voice {
                 chain.process(part);
@@ -296,6 +313,7 @@ impl AudioInput {
         buf.anchor = None;
         buf.fade_next = false;
         buf.one_sided = OneSided::default();
+        buf.denoiser = None;
         buf.voice.reset();
         buf.clips.reset();
         self.primed.store(false, Ordering::Relaxed);
@@ -589,12 +607,59 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
 
 pub type AudioSinkFn = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
+/// Qué parte de lo que suena se codifica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    Full,
+    /// Sin la música: para los destinos con `no_music`.
+    Clean,
+    // Las de abajo, sólo para las pistas separadas de la grabación.
+    Mic,
+    /// Lo que suena en el equipo, sin la música si se separa.
+    Desktop,
+    Music,
+}
+
+impl Bus {
+    /// Marca de sus paquetes (`MediaPacket::track`).
+    fn track(self, rate: u32) -> u8 {
+        match self {
+            Bus::Full => flv::audio_variant(rate, false),
+            Bus::Clean => flv::audio_variant(rate, true),
+            Bus::Mic => flv::STEM_MIC,
+            Bus::Desktop => flv::STEM_DESKTOP,
+            Bus::Music => flv::STEM_MUSIC,
+        }
+    }
+
+    fn is_stem(self) -> bool {
+        matches!(self, Bus::Mic | Bus::Desktop | Bus::Music)
+    }
+}
+
+/// Un programa capturado por separado.
+struct AppInput {
+    input: Weak<AudioInput>,
+    /// Su ejecutable, si tiene volumen propio o es la música.
+    exe: Option<String>,
+}
+
+/// Qué hacer con los programas capturados por separado.
+#[derive(Default)]
+struct Apart {
+    /// ¿Se están capturando? Si no, todo sale de `Mixer::system`.
+    on: bool,
+    music: String,
+    volumes: Vec<AppVolume>,
+}
+
 struct Encoding {
     encoder: AacEncoder,
     sink: AudioSinkFn,
     started: Instant,
     /// Frecuencia del AAC. Las posiciones de abajo van en muestras a esta frecuencia.
     rate: u32,
+    bus: Bus,
     next_sample: Option<i64>,
     resync_at: Option<Instant>,
     /// Bloques PCM entregados y paquetes AAC recibidos desde que el codificador
@@ -608,12 +673,12 @@ struct Encoding {
 }
 
 impl Encoding {
-    fn new(rate: u32, bitrate_kbps: u32, started: Instant, sink: AudioSinkFn) -> Result<Self> {
+    fn new(rate: u32, bus: Bus, bitrate_kbps: u32, started: Instant, sink: AudioSinkFn) -> Result<Self> {
         Ok(Self {
             encoder: aac_encoder(rate, bitrate_kbps)?,
-            sink, started, rate, next_sample: None, resync_at: None, blocks: 0, packets: 0,
-            // Sólo se emite la cabecera de 48 kHz; cada destino la adapta (`flv::header_at_rate`).
-            sent_header: flv::audio_track(rate) != 0,
+            sink, started, rate, bus, next_sample: None, resync_at: None, blocks: 0, packets: 0,
+            // Sólo se emite la cabecera de la mezcla normal a 48 kHz; cada destino la adapta (`flv::header_at_rate`).
+            sent_header: bus.track(rate) != 0,
             bitrate_kbps, failures: 0,
         })
     }
@@ -670,7 +735,7 @@ impl Encoding {
                 self.failures = 0;
                 if next >= 0 {
                     let ts_ms = next as u64 * 1000 / u64::from(self.rate);
-                    (self.sink)(flv::audio_frame_track(aac, ts_ms as u32, flv::audio_track(self.rate)));
+                    (self.sink)(flv::audio_frame_track(aac, ts_ms as u32, self.bus.track(self.rate)));
                 }
                 self.packets += 1;
                 self.next_sample = Some(next + BLOCK_FRAMES as i64);
@@ -703,25 +768,39 @@ pub struct Mixer {
     /// Entradas que van y vienen (audio de las fuentes de vídeo). Se sueltan
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
-    /// A 48 kHz (la primera) y, si algún destino lo pide, a otra frecuencia.
+    /// Los programas del equipo, uno por entrada, mientras haga falta separarlos.
+    apps: Mutex<Vec<AppInput>>,
+    apart: Mutex<Apart>,
+    /// A 48 kHz (la primera) y, si algún destino lo pide, a otra frecuencia o
+    /// sin la música.
     encodings: Mutex<Vec<Encoding>>,
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
+    /// Los de las demás mezclas, en el orden de `Bus`.
+    other_limiters: [Mutex<Limiter>; 4],
     master_peak: [AtomicU32; 2],
     running: AtomicBool,
 }
 
 impl Mixer {
-    pub fn start() -> Arc<Self> {
-        let mixer = Arc::new(Self {
-            mic: Arc::new(AudioInput::microphone()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
+    /// Sin su hilo: no mezcla nada por su cuenta.
+    fn idle(mic: AudioInput) -> Self {
+        Self {
+            mic: Arc::new(mic),
+            system: Arc::default(),
+            media: Mutex::default(),
+            apps: Mutex::default(),
+            apart: Mutex::default(),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            other_limiters: Default::default(),
+            master_peak: Default::default(),
             running: AtomicBool::new(true),
-        });
+        }
+    }
+
+    pub fn start() -> Arc<Self> {
+        let mixer = Arc::new(Self::idle(AudioInput::microphone()));
         let weak = Arc::downgrade(&mixer);
         std::thread::Builder::new()
             .name("midulive-audio".into())
@@ -761,19 +840,87 @@ impl Mixer {
     }
 
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
-        mix.fill(0.0);
-        self.mic.mix_into(mix, block_time);
-        self.system.mix_into(mix, block_time);
+        let wanted: Vec<Bus> = self.encodings.lock().iter().map(|e| e.bus).collect();
+        let others = self.compose(mix, &wanted, block_time, discontinuity);
+        for encoding in self.encodings.lock().iter_mut() {
+            if encoding.bus == Bus::Full {
+                encoding.encode(mix, block_time, discontinuity);
+            } else if let Some((_, other)) = others.iter().find(|(bus, _)| *bus == encoding.bus) {
+                // Si no está, es recién añadida: empieza en el bloque siguiente.
+                encoding.encode(other, block_time, discontinuity);
+            }
+        }
+    }
+
+    /// Deja en `mix` lo que suena y devuelve las demás mezclas que se piden.
+    fn compose(&self, mix: &mut [f32], wanted: &[Bus], block_time: Instant, discontinuity: bool) -> Vec<(Bus, Vec<f32>)> {
+        let silence = || vec![0f32; mix.len()];
+        let (mut mic, mut media, mut system) = (silence(), silence(), silence());
+        let (mut apps, mut music) = (silence(), silence());
+        self.mic.mix_into(&mut mic, block_time);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
-            input.mix_into(mix, block_time);
+            input.mix_into(&mut media, block_time);
             true
         });
+        // Siempre, aunque suenen los programas por separado: da su nivel y está
+        // listo para volver a él sin cortes.
+        self.system.mix_into(&mut system, block_time);
+        let apart = self.apart.lock();
+        let (volume, muted) = (load_f32(&self.system.volume), self.system.muted.load(Ordering::Relaxed));
+        self.apps.lock().retain(|app| {
+            let Some(input) = app.input.upgrade() else { return false };
+            let own = app.exe.as_ref().and_then(|exe| apart.volumes.iter().find(|v| v.app.eq_ignore_ascii_case(exe)));
+            input.set_volume(volume * own.map_or(1.0, |v| v.volume));
+            input.set_muted(muted);
+            let is_music = app.exe.as_ref().is_some_and(|exe| exe.eq_ignore_ascii_case(&apart.music));
+            input.mix_into(if is_music { &mut music } else { &mut apps }, block_time);
+            true
+        });
+        let sum = |out: &mut [f32], parts: &[&[f32]]| {
+            out.fill(0.0);
+            for part in parts {
+                out.iter_mut().zip(*part).for_each(|(o, s)| *o += s);
+            }
+        };
+        let own_volumes = apart.on && !apart.volumes.is_empty();
+        if own_volumes {
+            sum(mix, &[&mic, &media, &apps, &music]);
+        } else {
+            sum(mix, &[&mic, &media, &system]);
+        }
+        let peak = Self::finish(&self.limiter, mix, discontinuity);
+        for ch in 0..2 {
+            if peak[ch] > load_f32(&self.master_peak[ch]) {
+                store_f32(&self.master_peak[ch], peak[ch]);
+            }
+        }
+        let mut others: Vec<(Bus, Vec<f32>)> = Vec::new();
+        for (ix, bus) in [Bus::Clean, Bus::Mic, Bus::Desktop, Bus::Music].into_iter().enumerate() {
+            if !wanted.contains(&bus) {
+                continue;
+            }
+            let mut out = vec![0f32; mix.len()];
+            match bus {
+                // Nunca `system`: lleva la música.
+                Bus::Clean => sum(&mut out, &[&mic, &media, &apps]),
+                Bus::Mic => sum(&mut out, &[&mic]),
+                Bus::Desktop => sum(&mut out, &[&media, if apart.on { &apps } else { &system }]),
+                Bus::Full | Bus::Music => sum(&mut out, &[&music]),
+            }
+            Self::finish(&self.other_limiters[ix], &mut out, discontinuity);
+            others.push((bus, out));
+        }
+        others
+    }
+
+    /// Limita la mezcla terminada y devuelve su pico por canal.
+    fn finish(limiter: &Mutex<Limiter>, mix: &mut [f32], discontinuity: bool) -> [f32; CHANNELS] {
         // También sin entradas: el limitador retrasa la señal y tiene que
         // soltar lo último que sonó.
         let (frames, _) = mix.as_chunks_mut::<CHANNELS>();
         {
-            let mut limiter = self.limiter.lock();
+            let mut limiter = limiter.lock();
             if discontinuity {
                 limiter.reset();
             }
@@ -788,14 +935,28 @@ impl Mixer {
                 peak[ch] = peak[ch].max(s.abs());
             }
         }
-        for ch in 0..2 {
-            if peak[ch] > load_f32(&self.master_peak[ch]) {
-                store_f32(&self.master_peak[ch], peak[ch]);
-            }
-        }
-        for encoding in self.encodings.lock().iter_mut() {
-            encoding.encode(mix, block_time, discontinuity);
-        }
+        peak
+    }
+
+    /// Añade un programa capturado por separado mientras siga vivo. `exe`: si
+    /// tiene volumen propio o es la música.
+    pub fn add_app(&self, input: &Arc<AudioInput>, exe: Option<String>) {
+        self.apps.lock().push(AppInput { input: Arc::downgrade(input), exe });
+    }
+
+    /// `on`: los programas se están capturando por separado.
+    pub fn set_apart(&self, on: bool, audio: &AudioSettings) {
+        *self.apart.lock() = Apart { on, music: audio.music_app.clone(), volumes: audio.app_volumes.clone() };
+    }
+
+    /// ¿Alguna mezcla en marcha necesita la música aparte?
+    pub fn needs_music_apart(&self) -> bool {
+        self.encodings.lock().iter().any(|e| e.bus != Bus::Full && e.bus != Bus::Mic)
+    }
+
+    /// Deja de codificar las pistas separadas de la grabación.
+    pub fn remove_stems(&self) {
+        self.encodings.lock().retain(|e| !e.bus.is_stem());
     }
 
     /// Añade una entrada a la mezcla mientras siga viva.
@@ -811,7 +972,7 @@ impl Mixer {
     }
 
     pub fn start_encoding(&self, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<Instant> {
-        let mut encoding = Encoding::new(SAMPLE_RATE, bitrate_kbps, Instant::now(), sink)?;
+        let mut encoding = Encoding::new(SAMPLE_RATE, Bus::Full, bitrate_kbps, Instant::now(), sink)?;
         // Crear el codificador lleva unos ms: el reloj empieza después.
         let started = Instant::now();
         encoding.started = started;
@@ -819,20 +980,21 @@ impl Mixer {
         Ok(started)
     }
 
-    /// Codifica el mismo audio también a `rate` Hz, con el mismo reloj, hasta
-    /// `stop_encoding`. No hace nada si ya se codifica a esa frecuencia.
-    pub fn add_rate(&self, rate: u32, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<()> {
+    /// Codifica el audio también a `rate` Hz, o sólo una parte (`bus`), con el
+    /// mismo reloj, hasta `stop_encoding`. No hace nada si ya se codifica así.
+    pub fn add_track(&self, rate: u32, bus: Bus, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<()> {
+        let other = |e: &Encoding| (e.rate, e.bus) != (rate, bus);
         let started = {
             let encodings = self.encodings.lock();
             match encodings.first() {
-                Some(first) if encodings.iter().all(|e| e.rate != rate) => first.started,
+                Some(first) if encodings.iter().all(other) => first.started,
                 _ => return Ok(()),
             }
         };
-        let encoding = Encoding::new(rate, bitrate_kbps, started, sink)?;
+        let encoding = Encoding::new(rate, bus, bitrate_kbps, started, sink)?;
         let mut encodings = self.encodings.lock();
         // Puede haber cambiado mientras se creaba el codificador.
-        if encodings.first().is_some_and(|e| e.started == started) && encodings.iter().all(|e| e.rate != rate) {
+        if encodings.first().is_some_and(|e| e.started == started) && encodings.iter().all(other) {
             encodings.push(encoding);
         }
         Ok(())
@@ -894,10 +1056,7 @@ mod tests {
 
     #[test]
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
-        let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::idle(AudioInput::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
             if !pkt.header { tx.send(pkt.ts_ms).unwrap(); }
@@ -924,16 +1083,13 @@ mod tests {
     /// Instagram recibe el audio a 44,1 kHz: el mismo, con el mismo reloj.
     #[test]
     fn a_second_rate_keeps_the_clock_of_the_first() {
-        let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::idle(AudioInput::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
         for _ in 0..2 {
             let tx = tx2.clone();
-            mixer.add_rate(44_100, 160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+            mixer.add_track(44_100, Bus::Full, 160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
         }
         assert_eq!(mixer.encodings.lock().len(), 2, "una sola vez por frecuencia");
         let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
@@ -954,10 +1110,7 @@ mod tests {
     #[test]
     fn manual_resync_keeps_shared_aac_continuous_for_recording() {
         let encode = |resync: bool| {
-            let mixer = Mixer {
-                mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-            };
+            let mixer = Mixer::idle(AudioInput::default());
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
                 if !pkt.header { tx.send(pkt.ts_ms).unwrap(); }
@@ -1170,15 +1323,7 @@ mod tests {
 
     #[test]
     fn media_inputs_mix_until_dropped() {
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::default()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::idle(AudioInput::default());
         let input = Arc::new(AudioInput::default());
         mixer.add_input(&input);
         input.push_interleaved(&vec![0.25f32; BLOCK_FRAMES * 6], 2, None);
@@ -1191,18 +1336,91 @@ mod tests {
         assert!(mixer.media.lock().is_empty(), "la entrada soltada debe salir de la mezcla");
     }
 
+    /// YouTube recibe la mezcla sin Spotify: el micro y el juego sí, con el
+    /// volumen del sistema; la música, ni en un bloque.
+    #[test]
+    fn the_clean_mix_leaves_the_music_out() {
+        let mixer = Mixer::idle(AudioInput::default());
+        let game = Arc::new(AudioInput::default());
+        mixer.add_app(&game, None);
+        mixer.system.set_volume(0.5);
+        let constant = |v: f32| vec![v; BLOCK_FRAMES * 6];
+        mixer.mic.push_interleaved(&constant(0.1), 2, None);
+        // Juego (0,2) y música (0,4) suenan juntos en el sistema.
+        mixer.system.push_interleaved(&constant(0.6), 2, None);
+        game.push_interleaved(&constant(0.2), 2, None);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        let clean = mixer.compose(&mut mix, &[Bus::Clean], Instant::now(), false).remove(0).1;
+        let at = LIMITER_LOOKAHEAD * CHANNELS;
+        assert!((mix[at] - 0.4).abs() < 1e-6, "{}", mix[at]);
+        assert!((clean[at] - 0.2).abs() < 1e-6, "{}", clean[at]);
+        mixer.system.set_muted(true);
+        let clean = mixer.compose(&mut mix, &[Bus::Clean], Instant::now(), false).remove(0).1;
+        assert!((clean[clean.len() - 1] - 0.1).abs() < 1e-6, "silenciar el sistema también cuenta");
+
+        assert!(mixer.compose(&mut mix, &[Bus::Full], Instant::now(), false).is_empty());
+        let epoch = mixer.start_encoding(160, Box::new(|_| {})).unwrap();
+        assert!(!mixer.needs_music_apart());
+        let (tx, rx) = std::sync::mpsc::channel();
+        mixer.add_track(SAMPLE_RATE, Bus::Clean, 160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+        assert!(mixer.needs_music_apart());
+        for i in 0..20 {
+            mixer.process(&mut mix, epoch + sample_duration_u64(i * BLOCK_FRAMES as u64), false);
+        }
+        let packets: Vec<MediaPacket> = rx.try_iter().collect();
+        assert!(!packets.is_empty() && packets.iter().all(|p| p.track == flv::audio_variant(SAMPLE_RATE, true) && !p.header));
+    }
+
+    /// Discord al 25 % y sin música en la pista del equipo: cada uno en su sitio.
+    #[test]
+    fn programs_have_their_own_volume_and_track() {
+        let mixer = Mixer::idle(AudioInput::default());
+        let inputs: [Arc<AudioInput>; 3] = std::array::from_fn(|_| Arc::default());
+        for (input, exe) in inputs.iter().zip([None, Some("Discord.exe"), Some("Spotify.exe")]) {
+            mixer.add_app(input, exe.map(str::to_string));
+        }
+        let audio = AudioSettings {
+            music_app: "spotify.exe".into(),
+            app_volumes: vec![AppVolume { app: "discord.exe".into(), volume: 0.25 }],
+            ..Default::default()
+        };
+        let stems = [Bus::Mic, Bus::Desktop, Bus::Music];
+        let at = LIMITER_LOOKAHEAD * CHANNELS;
+        let round = |on: bool| {
+            let constant = |v: f32| vec![v; BLOCK_FRAMES * 8];
+            for input in inputs.iter().chain([&mixer.mic, &mixer.system]) {
+                input.clear();
+            }
+            mixer.set_apart(on, &audio);
+            mixer.mic.push_interleaved(&constant(0.05), 2, None);
+            mixer.system.push_interleaved(&constant(0.7), 2, None);
+            for (input, level) in inputs.iter().zip([0.1, 0.4, 0.2]) {
+                input.push_interleaved(&constant(level), 2, None);
+            }
+            let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+            let mut others = Vec::new();
+            for _ in 0..2 {
+                others = mixer.compose(&mut mix, &stems, Instant::now(), false);
+            }
+            assert!(others.iter().map(|(bus, _)| *bus).eq(stems));
+            (mix[at], [0, 1, 2].map(|i| others[i].1[at]))
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} {b}");
+        let (mix, [mic, desktop, music]) = round(true);
+        near(mix, 0.05 + 0.1 + 0.4 * 0.25 + 0.2);
+        near(mic, 0.05);
+        near(desktop, 0.1 + 0.4 * 0.25);
+        near(music, 0.2);
+        // Sin capturas por separado vale el sonido del sistema entero.
+        let (mix, [_, desktop, _]) = round(false);
+        near(mix, 0.75);
+        near(desktop, 0.7);
+    }
+
     #[test]
     fn master_peak_follows_input_volume() {
         // La salida se mide después del volumen de cada entrada: es lo que se emite.
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::default()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::idle(AudioInput::default());
         let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
         mixer.mic.push_interleaved(&vec![0.4f32; BLOCK_FRAMES * 8], 1, None);
         mixer.process(&mut mix, Instant::now(), false);
@@ -1227,15 +1445,7 @@ mod tests {
     fn hot_microphone_is_limited_and_reported_as_clipping() {
         // Un grito que ya llega recortado del micro, con el volumen a +3,5 dB
         // y el audio del sistema sumando encima: nada sale por encima de −1 dBFS.
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::microphone()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::idle(AudioInput::microphone());
         mixer.mic.set_voice_processing(true);
         mixer.mic.set_volume(1.5);
         assert!(!mixer.mic.clipping());

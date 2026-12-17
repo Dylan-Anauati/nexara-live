@@ -406,6 +406,11 @@ impl Client {
     }
 
     /// Ejecuta un comando del chat como el emisor `me` (su id). Devuelve el aviso para el chat.
+    pub fn delete_message(&self, me: &str, id: &str) -> Result<()> {
+        let (me, id) = (http::encode(me), http::encode(id));
+        self.helix("DELETE", &format!("/moderation/chat?broadcaster_id={me}&moderator_id={me}&message_id={id}"), None).map(drop)
+    }
+
     pub fn run_command(&self, me: &str, command: &Command) -> Result<String> {
         use serde_json::json;
         let b = http::encode(me);

@@ -6,25 +6,31 @@
 //! `excludesCurrentProcessAudio` on macOS; on systems without it (before
 //! Windows 10 2004) it falls back to the default output's loopback.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow,
+    ActivateAudioInterfaceAsync, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eCapture, eConsole, eRender,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     STGM_READ,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -86,6 +92,177 @@ pub fn microphone_connected(id: &str) -> bool {
     open_device(id).is_ok_and(|d| active(&d))
 }
 
+/// A running process: the one that started it and its executable.
+struct Process {
+    parent: u32,
+    exe: String,
+}
+
+/// Windows's own shell. It starts most programs, so capturing its tree would
+/// capture everything again.
+const SHELL: &str = "explorer.exe";
+
+/// Executables with an audio session (playing or paused), without this one.
+pub fn audio_apps() -> Result<Vec<String>> {
+    join_mta();
+    let (sessions, processes) = (session_processes()?, processes()?);
+    let own = unsafe { GetCurrentProcessId() };
+    let names: BTreeSet<_> = sessions
+        .iter()
+        .filter(|pid| !ancestry(**pid, &processes).contains(&own))
+        .filter_map(|pid| processes.get(pid))
+        .filter(|p| !p.exe.eq_ignore_ascii_case(SHELL))
+        .map(|p| p.exe.clone())
+        .collect();
+    Ok(names.into_iter().collect())
+}
+
+/// Launchers: what they start is another program, not part of them.
+const LAUNCHERS: [&str; 8] = [
+    "steam.exe",
+    "EpicGamesLauncher.exe",
+    "Battle.net.exe",
+    "EADesktop.exe",
+    "upc.exe",
+    "GalaxyClient.exe",
+    "RiotClientServices.exe",
+    "cmd.exe",
+];
+
+/// Processes to capture one by one to hear everything except this one, each with
+/// the position of its executable in `apart` (none: any other program). Windows
+/// can leave out a single process per capture, not two.
+pub fn processes_apart(apart: &[String]) -> Result<Vec<(u32, Option<usize>)>> {
+    join_mta();
+    let own = unsafe { GetCurrentProcessId() };
+    Ok(groups(&session_processes()?, &processes()?, own, apart))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Own,
+    Apart(usize),
+    Other,
+}
+
+fn groups(
+    sessions: &[u32],
+    processes: &HashMap<u32, Process>,
+    own: u32,
+    apart: &[String],
+) -> Vec<(u32, Option<usize>)> {
+    let is = |exe: &str, names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(exe));
+    // A helper belongs to the program that started it.
+    let group = |pid: u32| {
+        for (i, pid) in ancestry(pid, processes).into_iter().enumerate() {
+            if pid == own {
+                return Group::Own;
+            }
+            let Some(process) = processes.get(&pid) else {
+                continue;
+            };
+            let found = apart.iter().position(|a| a.eq_ignore_ascii_case(&process.exe));
+            if let Some(found) = found.filter(|_| i == 0 || !is(&process.exe, &LAUNCHERS)) {
+                return Group::Apart(found);
+            }
+        }
+        Group::Other
+    };
+    // A capture brings the whole tree along: trees that hold something of
+    // another group can't be captured without it.
+    let mut mixed: BTreeSet<u32> = BTreeSet::new();
+    for pid in processes.keys() {
+        let own_group = group(*pid);
+        if own_group == Group::Other && !sessions.contains(pid) {
+            continue;
+        }
+        mixed.extend(ancestry(*pid, processes)[1..].iter().filter(|p| group(**p) != own_group));
+    }
+    let wanted: BTreeMap<u32, Option<usize>> = sessions
+        .iter()
+        .filter(|pid| processes.get(pid).is_some_and(|p| !is(&p.exe, &[SHELL])) && !mixed.contains(pid))
+        .filter_map(|pid| match group(*pid) {
+            Group::Own => None,
+            Group::Apart(i) => Some((*pid, Some(i))),
+            Group::Other => Some((*pid, None)),
+        })
+        .collect();
+    // A process whose parent is captured already sounds with it.
+    wanted
+        .iter()
+        .filter(|(pid, _)| !ancestry(**pid, processes)[1..].iter().any(|p| wanted.contains_key(p)))
+        .map(|(pid, group)| (*pid, *group))
+        .collect()
+}
+
+/// `pid`, its parent, its grandparent…
+fn ancestry(pid: u32, processes: &HashMap<u32, Process>) -> Vec<u32> {
+    let mut line = vec![pid];
+    while let Some(process) = processes.get(&line[line.len() - 1]) {
+        // Ids are reused: a dead parent's may now be a descendant's.
+        if process.parent == 0 || line.contains(&process.parent) {
+            break;
+        }
+        line.push(process.parent);
+    }
+    line
+}
+
+/// Processes with an audio session on any output.
+fn session_processes() -> Result<Vec<u32>> {
+    let mut found = BTreeSet::new();
+    unsafe {
+        let outputs = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..outputs.GetCount()? {
+            // An output can go away while it is being read.
+            let Ok(list) = outputs
+                .Item(i)
+                .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|m| m.GetSessionEnumerator())
+            else {
+                continue;
+            };
+            for j in 0..list.GetCount().unwrap_or(0) {
+                let Ok(session) = list
+                    .GetSession(j)
+                    .and_then(|s| s.cast::<IAudioSessionControl2>())
+                else {
+                    continue;
+                };
+                if session.GetState().is_ok_and(|s| s != AudioSessionStateExpired)
+                    && let Ok(pid) = session.GetProcessId()
+                    && pid != 0
+                {
+                    found.insert(pid);
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+fn processes() -> Result<HashMap<u32, Process>> {
+    let mut found = HashMap::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more.is_ok() {
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            let exe = String::from_utf16_lossy(&name[..len]);
+            let parent = entry.th32ParentProcessID;
+            found.insert(entry.th32ProcessID, Process { parent, exe });
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    Ok(found)
+}
+
 /// A running capture stream. Stops when dropped.
 pub struct Stream {
     client: IAudioClient,
@@ -115,10 +292,23 @@ impl Stream {
         Self::start(client, 0, Some(device), id, false)
     }
 
+    /// Opens what one process and those it started play.
+    pub fn process(pid: u32) -> Result<Self> {
+        join_mta();
+        let client = process_loopback(pid, true)?;
+        Self::start(
+            client,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            None,
+            format!("process {pid}"),
+            false,
+        )
+    }
+
     /// Opens everything the system plays except this process.
     pub fn system() -> Result<Self> {
         join_mta();
-        match process_loopback() {
+        match process_loopback(unsafe { GetCurrentProcessId() }, false) {
             Ok(client) => Self::start(
                 client,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -335,14 +525,19 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
     }
 }
 
-/// An audio client over everything the system plays except this process tree.
-fn process_loopback() -> Result<IAudioClient> {
+/// An audio client over what the process tree of `pid` plays (`include`), or
+/// over everything else.
+fn process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: unsafe { GetCurrentProcessId() },
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                TargetProcessId: pid,
+                ProcessLoopbackMode: if include {
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                } else {
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                },
             },
         },
     };
@@ -440,6 +635,95 @@ mod tests {
         ));
         // With no default output there is nothing better to move to.
         assert!(!moved("{0.0.0.00000000}.{speakers}", None));
+    }
+
+    #[test]
+    fn excluded_programs_are_never_inside_a_captured_tree() {
+        let list = [
+            (10, 1, "explorer.exe"),
+            (20, 10, "Spotify.exe"),
+            (21, 20, "Spotify.exe"),
+            (30, 10, "steam.exe"),
+            (31, 30, "game.exe"),
+            (40, 10, "nexara-live.exe"),
+            (41, 40, "msedgewebview2.exe"),
+            (50, 10, "launcher.exe"),
+            (51, 50, "spotify.EXE"),
+            (60, 999, "Discord.exe"),
+        ];
+        let processes: HashMap<u32, Process> = list
+            .into_iter()
+            .map(|(pid, parent, exe)| {
+                let exe = exe.to_string();
+                (pid, Process { parent, exe })
+            })
+            .collect();
+        let sessions = [10, 21, 30, 31, 41, 50, 51, 60, 77];
+        // The game sounds with Steam; the launcher would bring Spotify along;
+        // 77 ended meanwhile.
+        let roots = |sessions: &[u32], excluded: &str| -> Vec<u32> {
+            let all = groups(sessions, &processes, 40, &[excluded.to_string()]);
+            all.into_iter().filter(|(_, group)| group.is_none()).map(|(pid, _)| pid).collect()
+        };
+        assert_eq!(roots(&sessions, "spotify.exe"), [30, 60]);
+        assert_eq!(roots(&[31, 60], "spotify.exe"), [31, 60]);
+        assert_eq!(roots(&sessions, "game.exe"), [21, 50, 60]);
+
+        let apart = |names: &[&str], sessions: &[u32]| {
+            groups(sessions, &processes, 40, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+        };
+        // Each with its own, and the music on its own too.
+        assert_eq!(apart(&["Discord.exe", "spotify.exe"], &[51, 60, 21]), [(21, Some(1)), (51, Some(1)), (60, Some(0))]);
+        // A game is not part of the launcher that started it.
+        assert_eq!(apart(&["steam.exe"], &[30, 31]), [(31, None)]);
+        assert_eq!(apart(&[], &[30, 60]), [(30, None), (60, None)]);
+    }
+
+    /// Two programs must be playing: a 15 kHz tone in `KEPT_APP` and a 17 kHz one
+    /// in `LEFT_OUT_APP` (executable names), above what games play.
+    #[test]
+    #[ignore = "needs two programs playing known tones"]
+    fn only_the_excluded_program_is_missing() {
+        let left_out = std::env::var("LEFT_OUT_APP").unwrap();
+        let kept = std::env::var("KEPT_APP").unwrap();
+        // Strength of `hz` over everything but `excluded`, program by program.
+        let heard = |excluded: &str, hz: f64| {
+            let all = processes_apart(&[excluded.to_string()]).unwrap();
+            let pids: Vec<u32> = all.into_iter().filter(|(_, group)| group.is_none()).map(|(pid, _)| pid).collect();
+            let mut streams: Vec<_> = pids.iter().map(|p| Stream::process(*p).unwrap()).collect();
+            let mut recorded = vec![Vec::new(); streams.len()];
+            let end = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+                for (stream, out) in streams.iter_mut().zip(&mut recorded) {
+                    stream.read(out).unwrap();
+                }
+            }
+            let power = |samples: &Vec<f32>| {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (i, frame) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                    let phase = std::f64::consts::TAU * ((i as f64 * hz / f64::from(RATE)) % 1.0);
+                    re += f64::from(frame[0]) * phase.cos();
+                    im += f64::from(frame[0]) * phase.sin();
+                }
+                re.hypot(im) * 2.0 / (samples.len() / CHANNELS).max(1) as f64
+            };
+            recorded.iter().map(power).sum::<f64>()
+        };
+        eprintln!("programs: {:?}", audio_apps().unwrap());
+        let with = [heard("", 15000.0), heard("", 17000.0)];
+        let without = [heard(&left_out, 15000.0), heard(&left_out, 17000.0)];
+        let other = [heard(&kept, 15000.0), heard(&kept, 17000.0)];
+        eprintln!("all {with:?}\nwithout {left_out} {without:?}\nwithout {kept} {other:?}");
+        assert!(without[0] > with[0] * 0.5 && without[1] < with[1] * 0.1);
+        assert!(other[1] > with[1] * 0.5 && other[0] < with[0] * 0.1);
+    }
+
+    #[test]
+    fn processes_are_listed_with_their_executable() {
+        let all = processes().unwrap();
+        let own = &all[&std::process::id()];
+        assert!(own.exe.to_lowercase().ends_with(".exe"), "{}", own.exe);
     }
 
     #[test]

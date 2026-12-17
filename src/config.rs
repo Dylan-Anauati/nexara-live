@@ -178,6 +178,26 @@ impl Canvas {
     }
 }
 
+/// Resolución de una codificación propia respecto a su lienzo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamQuality {
+    /// La del lienzo.
+    #[default]
+    Canvas,
+    Qhd,
+}
+
+impl StreamQuality {
+    /// Tamaño del vídeo con un lienzo de `canvas`: el mismo encuadre con más
+    /// píxeles. Sólo en horizontal, y nunca por debajo del lienzo.
+    pub fn size(self, (w, h): (u32, u32)) -> (u32, u32) {
+        match self {
+            StreamQuality::Qhd if w > h && h < 1440 => ((w * 1440 / h.max(1)) & !1, 1440),
+            _ => (w, h),
+        }
+    }
+}
+
 /// Vídeo codificado que recibe un destino: el de su lienzo o, si se separa, el
 /// propio de YouTube (misma imagen que el principal, con otro bitrate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,10 +237,17 @@ pub struct Destination {
     /// Con Enhanced Broadcasting, envía también el lienzo vertical (Dual Format).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enhanced_vertical: bool,
+    /// Con Enhanced Broadcasting, ofrece a Twitch el lienzo principal a 1440p.
+    /// Twitch decide si lo acepta (sólo Afiliados y Partners).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enhanced_qhd: bool,
     /// Twitch: modo prueba (`bandwidthtest`). Twitch recibe la emisión pero no
     /// la publica ni avisa a los seguidores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bandwidth_test: bool,
+    /// Recibe el audio sin el programa de la música (`AudioSettings::music_app`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_music: bool,
 }
 
 impl Destination {
@@ -235,8 +262,16 @@ impl Destination {
             canvas: if platform.is_vertical() { Canvas::Vertical } else { Canvas::Main },
             enhanced: false,
             enhanced_vertical: false,
+            enhanced_qhd: false,
             bandwidth_test: false,
+            no_music: false,
         }
+    }
+
+    /// Tamaño al que se ofrece el lienzo principal a Twitch.
+    pub fn enhanced_size(&self, config: &Config) -> (u32, u32) {
+        let quality = if self.enhanced_qhd { StreamQuality::Qhd } else { StreamQuality::Canvas };
+        quality.size(config.canvas_size(Canvas::Main))
     }
 
     /// Emisión de prueba de Twitch: no sale en directo.
@@ -256,9 +291,10 @@ impl Destination {
         dest
     }
 
-    /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal).
+    /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal). Sin
+    /// música no: esa conexión lleva siempre la mezcla normal.
     pub fn uses_enhanced(&self, config: &Config) -> bool {
-        self.platform == Platform::Twitch && self.enhanced && config.dest_canvas(self) == Canvas::Main
+        self.platform == Platform::Twitch && self.enhanced && !self.no_music && config.dest_canvas(self) == Canvas::Main
     }
 
     pub fn is_configured(&self) -> bool {
@@ -492,16 +528,20 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Un vídeo pasa por delante y tapa el cambio (ver [`Stinger`]).
+    Video,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+    pub const ALL: [TransitionKind; 4] =
+        [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack, TransitionKind::Video];
 
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Video => tr("Vídeo", "Video"),
         }
     }
 }
@@ -518,6 +558,33 @@ impl Default for TransitionSettings {
         Self { kind: TransitionKind::Fade, duration_ms: 300 }
     }
 }
+
+/// Vídeo de la transición «Vídeo».
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stinger {
+    pub path: String,
+    /// Lo que dura el vídeo.
+    pub duration_ms: u32,
+    /// En qué punto del vídeo (%) cambia la escena de detrás.
+    pub cut_percent: u32,
+    /// El fondo verde es transparente.
+    pub green: bool,
+}
+
+impl Default for Stinger {
+    fn default() -> Self {
+        Self { path: String::new(), duration_ms: 0, cut_percent: 50, green: true }
+    }
+}
+
+impl Stinger {
+    pub fn is_set(&self) -> bool {
+        !self.path.is_empty() && self.duration_ms > 0
+    }
+}
+
+pub const STINGER_CUTS: [u32; 7] = [20, 30, 40, 50, 60, 70, 80];
 
 pub const TRANSITION_DURATIONS: [u32; 6] = [150, 300, 500, 750, 1000, 1500];
 
@@ -542,11 +609,17 @@ pub struct OutputSettings {
     /// demás destinos horizontales comparten la otra.
     pub youtube_separate: bool,
     pub youtube_bitrate_kbps: u32,
+    /// Resolución de la codificación propia de YouTube.
+    pub youtube_quality: StreamQuality,
     pub keyframe_interval_sec: u32,
     pub audio_bitrate_kbps: u32,
     pub record_dir: String,
     pub record_quality: RecordQuality,
     pub record_codec: RecordCodec,
+    /// Segundos que se guardan en memoria para la repetición (0: apagada).
+    pub replay_secs: u32,
+    /// Graba también el micrófono, el equipo y la música en pistas aparte.
+    pub record_tracks: bool,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
     /// Reintentos de la conexión de Twitch Enhanced antes de pedir a Twitch
@@ -572,11 +645,14 @@ impl Default for OutputSettings {
             youtube_separate: false,
             // Lo que recomienda YouTube para 1080p a 60 fps en H.264.
             youtube_bitrate_kbps: 17_000,
+            youtube_quality: StreamQuality::Canvas,
             keyframe_interval_sec: 2,
             audio_bitrate_kbps: 160,
             record_dir,
             record_quality: RecordQuality::High,
             record_codec: RecordCodec::Hevc,
+            replay_secs: 30,
+            record_tracks: false,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -598,9 +674,36 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Quita el ruido de fondo del micrófono (RNNoise).
+    pub noise_reduction: bool,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Ejecutable de la música («Spotify.exe»), que no se envía a los destinos
+    /// con `no_music`. Vacío: no se separa.
+    pub music_app: String,
+    /// Programas con su propio volumen. Vacío: todos al del sistema.
+    pub app_volumes: Vec<AppVolume>,
+}
+
+/// Volumen de un programa («Discord.exe»), además del que tenga el sistema.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppVolume {
+    pub app: String,
+    pub volume: f32,
+}
+
+impl AudioSettings {
+    /// Los programas que hay que capturar por separado.
+    pub fn apart(&self) -> Vec<String> {
+        let mut apps: Vec<String> = Vec::new();
+        for app in std::iter::once(&self.music_app).chain(self.app_volumes.iter().map(|v| &v.app)) {
+            if !app.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+                apps.push(app.clone());
+            }
+        }
+        apps
+    }
 }
 
 impl Default for AudioSettings {
@@ -611,11 +714,14 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            noise_reduction: false,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            music_app: String::new(),
+            app_volumes: Vec::new(),
         }
     }
 }
@@ -1004,6 +1110,17 @@ pub struct Effects {
     pub border_width: f32,
     pub border_rgb: u32,
     pub shadow: bool,
+    /// Quita un color (pantalla verde).
+    pub chroma_key: bool,
+    pub chroma_rgb: u32,
+    /// Cuánto se puede apartar un color de `chroma_rgb` y seguir quitándose (0-1).
+    pub chroma_similarity: f32,
+    /// Suavidad del borde que deja (0-1).
+    pub chroma_smoothness: f32,
+    /// De -1 a 1; 0 no cambia nada.
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
 }
 
 impl Default for Effects {
@@ -1016,6 +1133,13 @@ impl Default for Effects {
             border_width: 0.0,
             border_rgb: 0xFFFFFF,
             shadow: false,
+            chroma_key: false,
+            chroma_rgb: 0x00FF00,
+            chroma_similarity: 0.4,
+            chroma_smoothness: 0.08,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
         }
     }
 }
@@ -2159,6 +2283,7 @@ pub struct Config {
     /// Lienzo vertical simultáneo (TikTok, Instagram, Shorts).
     pub vertical: VerticalSettings,
     pub transition: TransitionSettings,
+    pub stinger: Stinger,
     pub output: OutputSettings,
     pub audio: AudioSettings,
     pub destinations: Vec<Destination>,
@@ -2184,6 +2309,10 @@ pub struct Config {
     pub streamelements_token: String,
     /// Las alertas del directo; las fuentes «Alertas» llevan una copia.
     pub alerts: TwitchAlertStyle,
+    /// Bot de los chats (ver `crate::bot`).
+    pub bot: BotSettings,
+    /// Control externo (ver `crate::control`).
+    pub control: ControlSettings,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
@@ -2203,6 +2332,77 @@ pub struct Config {
 /// lo anotaba: la 0.4.0 o una anterior.
 fn version_before_whats_new() -> String {
     "0.4.0".into()
+}
+
+/// Órdenes desde un Stream Deck u otro programa de este equipo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// Va en cada dirección; se crea al activarlo.
+    pub key: String,
+}
+
+impl Default for ControlSettings {
+    fn default() -> Self {
+        Self { enabled: false, port: crate::control::PORT, key: String::new() }
+    }
+}
+
+/// Bot de los chats. Apagado de fábrica: escribe en público.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotSettings {
+    pub enabled: bool,
+    pub commands: Vec<BotCommand>,
+    pub timers: Vec<BotTimer>,
+    pub block_links: bool,
+    pub block_caps: bool,
+    pub block_repeats: bool,
+    /// Separadas por comas.
+    pub blocked_words: String,
+    pub points: bool,
+    pub rewards: Vec<BotReward>,
+    /// Lo que se escribe para entrar en un sorteo.
+    pub raffle_word: String,
+}
+
+impl Default for BotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            commands: Vec::new(),
+            timers: Vec::new(),
+            block_links: false,
+            block_caps: false,
+            block_repeats: false,
+            blocked_words: String::new(),
+            points: false,
+            rewards: Vec::new(),
+            raffle_word: "!participar".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BotCommand {
+    /// Sin «!» y en minúsculas.
+    pub name: String,
+    pub reply: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BotTimer {
+    pub text: String,
+    pub minutes: u32,
+}
+
+/// Algo que se canjea con puntos.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BotReward {
+    pub name: String,
+    pub cost: u64,
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -2227,7 +2427,14 @@ pub enum MouseAction {
     /// Inicia o pausa las cuentas atrás de la escena activa.
     ToggleCountdowns,
     ClearChatHighlight,
+    /// Guarda en un archivo los últimos segundos del directo o de la grabación.
+    SaveReplay,
+    /// Modo estudio: pasa al directo la escena que se está preparando.
+    GoOnAir,
 }
+
+/// Duraciones de la repetición que se ofrecen (s).
+pub const REPLAY_SECS: [u32; 5] = [15, 30, 60, 120, 300];
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2245,12 +2452,15 @@ pub struct KickClient {
     pub secret: String,
 }
 
-/// Sesión de Kick (OAuth), para cambiar el título y la categoría.
+/// Sesión de Kick (OAuth), para cambiar el título y la categoría y escribir en el chat.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KickAccount {
     pub slug: String,
     pub access_token: String,
     pub refresh_token: String,
+    /// Tiene permiso para escribir en el chat; las sesiones antiguas, no.
+    #[serde(default)]
+    pub can_chat: bool,
 }
 
 /// Sesión de YouTube (OAuth de Google). Se guarda con permisos 600, como el resto.
@@ -2315,6 +2525,10 @@ pub struct UiSettings {
     pub twitch_badges: bool,
     /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
     pub hidden_canvases: Vec<Canvas>,
+    /// Vista previa apagada, para dejarle la GPU al juego. La emisión sigue igual.
+    pub preview_off: bool,
+    /// Modo estudio: lo que se edita no sale hasta pasarlo al directo.
+    pub studio: bool,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
     /// Modo simple: pantalla, cámara, micro, destinos y el botón de emitir (ver
@@ -2408,6 +2622,7 @@ impl Default for Config {
             video: VideoSettings::default(),
             vertical: VerticalSettings::default(),
             transition: TransitionSettings::default(),
+            stinger: Stinger::default(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
             destinations: Platform::ALL
@@ -2428,6 +2643,8 @@ impl Default for Config {
             kick: None,
             streamelements_token: String::new(),
             alerts: TwitchAlertStyle::everywhere(),
+            bot: BotSettings::default(),
+            control: ControlSettings::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
             check_updates: true,
@@ -2539,6 +2756,10 @@ impl Config {
         self.output.youtube_bitrate_kbps =
             self.output.youtube_bitrate_kbps.clamp(200, Platform::YouTube.max_bitrate_kbps());
         self.output.keyframe_interval_sec = self.output.keyframe_interval_sec.clamp(1, 30);
+        self.output.replay_secs = self.output.replay_secs.min(300);
+        for v in &mut self.audio.app_volumes {
+            v.volume = if v.volume.is_finite() { v.volume.clamp(0.0, 2.0) } else { 1.0 };
+        }
         if !AUDIO_BITRATES.contains(&self.output.audio_bitrate_kbps) {
             self.output.audio_bitrate_kbps = 160;
         }
@@ -2705,6 +2926,17 @@ impl Config {
         }
     }
 
+    /// Tamaño del vídeo de `feed`: el de su lienzo, salvo en el propio de YouTube.
+    pub fn feed_size(&self, feed: Feed) -> (u32, u32) {
+        let canvas = self.canvas_size(feed.canvas());
+        if feed == Feed::YouTube { self.output.youtube_quality.size(canvas) } else { canvas }
+    }
+
+    /// Tamaño del vídeo que recibe YouTube en el lienzo principal.
+    pub fn youtube_size(&self) -> (u32, u32) {
+        self.feed_size(if self.output.youtube_separate { Feed::YouTube } else { Feed::Main })
+    }
+
     /// Lienzo que recibe un destino: con el vertical desactivado, todos el principal.
     /// Destino principal de una plataforma, al que se vincula su cuenta: el
     /// primero en horizontal o, si no hay, el primero.
@@ -2715,6 +2947,20 @@ impl Config {
     }
 
     /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
+    /// Separa la música de `app` (vacío: deja de separarla). De entrada sólo
+    /// YouTube se queda sin ella: puede cortar un directo por la música.
+    pub fn set_music_app(&mut self, app: String) {
+        let (off, first) = (app.is_empty(), self.audio.music_app.is_empty());
+        self.audio.music_app = app;
+        for dest in &mut self.destinations {
+            if off {
+                dest.no_music = false;
+            } else if first {
+                dest.no_music = dest.platform == Platform::YouTube;
+            }
+        }
+    }
+
     pub fn add_vertical_destination(&mut self, platform: Platform) -> Destination {
         let mut dest = Destination::new(platform);
         dest.name = format!("{} vertical", platform.label());
@@ -2836,6 +3082,20 @@ impl Config {
 mod tests {
 
     #[test]
+    fn separating_the_music_starts_with_youtube_only() {
+        let mut config = Config { destinations: [Platform::Twitch, Platform::YouTube, Platform::Kick].map(Destination::new).into(), ..Config::default() };
+        let without = |c: &Config| c.destinations.iter().filter(|d| d.no_music).map(|d| d.platform).collect::<Vec<_>>();
+        config.set_music_app("Spotify.exe".into());
+        assert_eq!(without(&config), [Platform::YouTube]);
+        // Cambiar de programa respeta lo elegido después.
+        config.destinations[2].no_music = true;
+        config.set_music_app("foobar2000.exe".into());
+        assert_eq!(without(&config), [Platform::YouTube, Platform::Kick]);
+        config.set_music_app(String::new());
+        assert!(without(&config).is_empty());
+    }
+
+    #[test]
     fn alert_texts_replace_their_variables() {
         let fill = |template: &str, platform: &str| AlertLook::fill(template, "{detalle}", "Donación · 5 USD", platform);
         assert_eq!(fill("¡Gracias, {nombre}!", "Kick"), "¡Gracias, {detalle}!", "el nombre no se vuelve a cambiar");
@@ -2881,6 +3141,24 @@ mod tests {
         config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap().enabled = true;
         assert_eq!(config.stream_bitrate(Feed::Main), 8_000);
         assert_eq!(config.stream_bitrate(Feed::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+    }
+
+    #[test]
+    fn only_the_separate_video_gets_more_resolution() {
+        let mut config = Config::default();
+        (config.video.width, config.video.height) = (1920, 1080);
+        assert_eq!(config.youtube_size(), (1920, 1080), "de fábrica, 1080p");
+        config.output.youtube_quality = StreamQuality::Qhd;
+        assert_eq!(config.youtube_size(), (1920, 1080), "compartiendo vídeo no cambia");
+        config.output.youtube_separate = true;
+        assert_eq!(config.youtube_size(), (2560, 1440));
+        assert_eq!(config.feed_size(Feed::Main), (1920, 1080), "los demás siguen igual");
+        let mut twitch = Destination::new(Platform::Twitch);
+        assert_eq!(twitch.enhanced_size(&config), (1920, 1080));
+        twitch.enhanced_qhd = true;
+        assert_eq!(twitch.enhanced_size(&config), (2560, 1440));
+        assert_eq!(StreamQuality::Qhd.size((3840, 2160)), (3840, 2160), "nunca achica");
+        assert_eq!(StreamQuality::Qhd.size((1080, 1920)), (1080, 1920), "ni toca el vertical");
     }
 
     #[test]

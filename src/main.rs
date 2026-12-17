@@ -13,6 +13,8 @@ extern crate platform_windows as platform;
 
 #[macro_use]
 mod i18n;
+mod bot;
+mod control;
 mod config;
 mod engine;
 mod followers;
