@@ -62,20 +62,27 @@ pub enum Sound {
     None,
     #[default]
     Air,
+    Deep,
     Water,
     Hit,
+    Glass,
+    Metal,
     File,
 }
 
 impl Sound {
-    pub const ALL: [Sound; 5] = [Sound::None, Sound::Air, Sound::Water, Sound::Hit, Sound::File];
+    pub const ALL: [Sound; 8] =
+        [Sound::None, Sound::Air, Sound::Deep, Sound::Water, Sound::Hit, Sound::Glass, Sound::Metal, Sound::File];
 
     pub fn label(self) -> &'static str {
         match self {
             Sound::None => tr("Ninguno", "None"),
-            Sound::Air => tr("Barrido de aire", "Air sweep"),
+            Sound::Air => tr("Aire", "Air"),
+            Sound::Deep => tr("Aire grave", "Deep air"),
             Sound::Water => tr("Agua", "Water"),
-            Sound::Hit => tr("Golpe", "Hit"),
+            Sound::Hit => tr("Golpe a una pared", "Wall hit"),
+            Sound::Glass => tr("Cristal roto", "Broken glass"),
+            Sound::Metal => tr("Choque de metal", "Metal clash"),
             Sound::File => tr("Un archivo", "A file"),
         }
     }
@@ -86,6 +93,9 @@ impl Sound {
 pub struct Design {
     pub template: Template,
     pub text: String,
+    /// Sólo en el choque: el nombre de cada lado.
+    pub name: String,
+    pub name2: String,
     pub text_rgb: u32,
     pub rgb: u32,
     /// El de la otra mitad, los bordes o la espuma.
@@ -119,14 +129,16 @@ impl Default for Design {
 impl Design {
     pub fn new(template: Template) -> Self {
         let (text, rgb, rgb2, sound) = match template {
-            Template::Break => (tr("TU TEXTO", "YOUR TEXT"), 0x9E1F2C, 0xFFF4E8, Sound::Hit),
+            Template::Break => (tr("TU TEXTO", "YOUR TEXT"), 0x9E1F2C, 0xFFF4E8, Sound::Glass),
             Template::Wave => (tr("TU TEXTO", "YOUR TEXT"), 0x0E7C8A, 0x62DEE4, Sound::Water),
-            Template::Clash => ("VS", 0xC04A52, 0x2CC5D0, Sound::Hit),
+            Template::Clash => ("VS", 0xC04A52, 0x2CC5D0, Sound::Metal),
             Template::Bands => (tr("tu_nombre", "your_name"), 0x24507A, 0x6FB1DC, Sound::Air),
         };
         Self {
             template,
             text: text.into(),
+            name: String::new(),
+            name2: String::new(),
             text_rgb: 0xFFFFFF,
             rgb,
             rgb2,
@@ -289,6 +301,25 @@ impl Img {
             Some(b) if (b.2, b.3) != (self.w, self.h) => self.crop(b),
             _ => self,
         }
+    }
+
+    /// Inclinada hacia la derecha `k` veces su alto.
+    fn leaning(self, k: f32) -> Self {
+        if k == 0.0 {
+            return self;
+        }
+        let mut out = Self::new(self.w + (self.h as f32 * k).ceil() as usize, self.h);
+        for y in 0..self.h {
+            let row = Img { w: self.w, h: 1, data: self.data[y * self.w * 4..(y + 1) * self.w * 4].to_vec() };
+            for x in 0..out.w {
+                let from = x as f32 - (self.h - 1 - y) as f32 * k;
+                for c in 0..4 {
+                    let at = |x: f32| if x < 0.0 || x >= row.w as f32 { 0.0 } else { f32::from(row.data[x as usize * 4 + c]) };
+                    out.data[(y * out.w + x) * 4 + c] = mix(at(from.floor()), at(from.floor() + 1.0), from - from.floor()).round() as u8;
+                }
+            }
+        }
+        out
     }
 
     /// Dibuja `src` encima, estirada al rectángulo (x, y, ancho, alto).
@@ -503,16 +534,21 @@ impl Maker<'_> {
     }
 
     /// El texto, de `height` píxeles de diseño de alto como mucho, centrado en (x, y).
-    fn write(&self, (x, y): (f32, f32), height: f32, width: f32) -> Result<Img> {
+    fn write(&self, at: (f32, f32), height: f32, width: f32) -> Result<Img> {
+        self.letter(&self.design.text, at, height, width, 0.0)
+    }
+
+    /// Lo mismo con cualquier texto, inclinado `lean` (fracción de su alto).
+    fn letter(&self, text: &str, (x, y): (f32, f32), height: f32, width: f32, lean: f32) -> Result<Img> {
         let mut out = Img::new(self.w, self.h);
-        let text = self.design.text.trim();
+        let text = text.trim();
         if text.is_empty() {
             return Ok(out);
         }
         let font = platform::text::Font { family: FONT.into(), weight: 700, size: height * 1.38 * self.u };
         let card =
             platform::text::render(text, &font, self.design.text_rgb & 0xFF_FFFF, None).map_err(|e| anyhow!("{e:?}"))?;
-        let card = Img { w: card.width as usize, h: card.height as usize, data: card.data }.trimmed();
+        let card = Img { w: card.width as usize, h: card.height as usize, data: card.data }.trimmed().leaning(lean);
         let k = (width * self.fw() / card.w as f32).min(height * self.u / card.h as f32).min(1.0);
         let (w, h) = (card.w as f32 * k, card.h as f32 * k);
         out.draw(&card, ((x * self.fw() - w / 2.0).round(), (y * self.fh() - h / 2.0).round(), w, h), 1.0);
@@ -522,6 +558,11 @@ impl Maker<'_> {
     /// La imagen, apoyada abajo y centrada en `x`. Si es más alta que la
     /// pantalla, lo que sobra se corta por abajo. `None` si no hay.
     fn figure(&self, path: &str, x: f32) -> Result<Option<Img>> {
+        self.figure_on(self.w, path, x)
+    }
+
+    /// Lo mismo en un lienzo de `wide` de ancho, con la pantalla en el centro.
+    fn figure_on(&self, wide: usize, path: &str, x: f32) -> Result<Option<Img>> {
         if path.is_empty() {
             return Ok(None);
         }
@@ -529,8 +570,9 @@ impl Maker<'_> {
         let h = self.design.image_scale.clamp(0.1, 2.0) * self.fh();
         let w = h * image.w as f32 / image.h as f32;
         let top = (self.fh() - h).max(26.0 * self.u);
-        let mut out = Img::new(self.w, self.h);
-        out.draw(&image, (x * self.fw() - w / 2.0, top, w, h), 1.0);
+        let mut out = Img::new(wide, self.h);
+        let left = (wide as f32 - self.fw()) / 2.0;
+        out.draw(&image, (left + x * self.fw() - w / 2.0, top, w, h), 1.0);
         Ok(Some(out.with_shadow(44.0 * self.u, 0.75)))
     }
 
@@ -814,62 +856,137 @@ impl Maker<'_> {
 
     fn clash(&mut self) -> Result<()> {
         use Ease::*;
-        let (design, u, hit, apart) = (self.design, self.u, 330.0, 1180.0);
+        const HIT: f32 = 330.0;
+        const APART: f32 = 1180.0;
+        const SLANT: f32 = 210.0;
+        let (design, u, fw, fh) = (self.design, self.u, self.fw(), self.fh());
         let shift = design.image_x - 0.5;
-        // Al chocar, las dos tiemblan.
-        let shake = [
-            (hit, 0.0, 0.0),
-            (hit + 35.0, 0.0028, 0.004),
-            (hit + 75.0, 0.002, -0.004),
-            (hit + 115.0, 0.0012, 0.002),
-            (hit + 160.0, 0.0, 0.0),
-        ];
-        for (name, image, background, rgb, left) in [
-            ("mitad1", &design.image, &design.background, design.rgb, true),
-            ("mitad2", &design.image2, &design.background2, design.rgb2, false),
-        ] {
-            let dir = if left { -1.0 } else { 1.0 };
-            let x = 0.5 + dir * (0.281 + shift);
-            let mut half = self.backdrop(background, rgb, self.w, x)?;
-            if let Some(figure) = self.figure(image, x)? {
-                half.over(&figure);
+        let mut dice = Dice(0x00C1_A5E5);
+        // El corte, en zigzag: cuánto se aparta de la recta en cada altura.
+        let teeth: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 } * dice.between(6.0, 34.0) * u).collect();
+        let zigzag = move |y: f32| {
+            let at = (y / fh * 14.0).clamp(0.0, 14.0);
+            mix(teeth[at as usize], teeth[at as usize + 1], at.fract())
+        };
+        let line = self.left_of(SLANT, 0.0);
+        let side = |x: f32, y: f32| line(x - zigzag(y), y);
+        // Todo se desliza por el corte: por cada pantalla que baja, esto a la izquierda.
+        let along = 2.0 * SLANT * u / fw;
+        let slide = |dy: f32| (-dy * along, dy);
+        // Al chocar tiemblan.
+        let shake = [(HIT, 0.0, 0.0), (HIT + 35.0, 0.003, 0.008), (HIT + 75.0, -0.002, -0.006), (HIT + 115.0, 0.001, 0.003), (HIT + 160.0, 0.0, 0.0)];
+        for (left, image, background, rgb) in
+            [(true, &design.image, &design.background, design.rgb), (false, &design.image2, &design.background2, design.rgb2)]
+        {
+            // La izquierda sube y la derecha baja; al irse siguen su camino.
+            let dir = if left { 1.0 } else { -1.0 };
+            let x = 0.5 - dir * (0.27 + shift);
+            let number = if left { 1 } else { 2 };
+            let ((fx, fy), (tx, ty)) = (slide(dir * 1.12), slide(-dir * 1.12));
+            let poses = |drift: f32| {
+                let mut poses = vec![(0.0, fx, fy, 1.0, 1.0, Linear)];
+                let start = slide(dir * drift);
+                poses.extend(shake.iter().map(|&(ms, x, y)| {
+                    (ms, start.0 + x * dir, start.1 + y * dir, 1.0, 1.0, if ms == HIT { In } else { Linear })
+                }));
+                // Nunca se quedan quietas del todo.
+                let end = slide(-dir * drift);
+                poses.extend([(APART, end.0, end.1, 1.0, 1.0, Linear), (1700.0, tx, ty, 1.0, 1.0, In)]);
+                poses
+            };
+            // Más anchas que la pantalla: al deslizarse no se les ve el canto.
+            let margin = (fw * 0.26).round();
+            let wide = self.w + 2 * margin as usize;
+            let keep = |image: Img, extra: f32| {
+                image.masked(|x, y| {
+                    let x = x - margin;
+                    extra + if left { side(x, y) } else { 1.0 - side(x, y) }
+                })
+            };
+            let back = self.backdrop(background, rgb, wide, x)?;
+            self.add(&format!("mitad{number}"), &keep(back, 2.0 * u), &poses(0.0));
+            if let Some(figure) = self.figure_on(wide, image, x)? {
+                self.add(&format!("figura{number}"), &keep(figure, 0.0), &poses(0.012));
             }
-            let side = self.left_of(210.0, -dir * 2.0 * u);
-            let half = half.masked(|x, y| if left { side(x, y) } else { 1.0 - side(x, y) });
-            let mut poses = vec![(0.0, dir * 0.72, 0.0, 1.0, 1.0, Linear)];
-            poses.extend(
-                shake.iter().map(|&(ms, x, y)| (ms, -dir * x, y, 1.0, 1.0, if ms == hit { In } else { Linear })),
-            );
-            poses.extend([(apart, 0.0, 0.0, 1.0, 1.0, Linear), (1700.0, dir * 0.72, 0.0, 1.0, 1.0, In)]);
-            self.add(name, &half, &poses);
         }
-        let side = self.left_of(210.0, 0.0);
+        let (warm, cold) = (bgr(design.rgb), bgr(design.rgb2));
         let seam = Img::paint(self.w, self.h, |x, y| {
-            let d = (side(x, y) - 0.5).abs() / u;
-            (bgr(0xFFF3DC), (9.0 - d).clamp(0.0, 1.0).max(0.7 * (-(d / 26.0).powi(2)).exp()))
+            let d = (side(x, y) - 0.5) / u;
+            let (near, glow) = ((6.5 - d.abs()).clamp(0.0, 1.0), (-(d.abs() / 34.0)).exp() * 0.85);
+            let tint = if d > 0.0 { warm } else { cold };
+            // Más blanco cuanto más cerca del corte.
+            let white = (-(d.abs() / 12.0)).exp();
+            (tint.map(|c| mix(mix(c, 255.0, 0.35), 255.0, white)), near.max(glow))
         });
         self.add(
             "corte",
             &seam,
             &[
-                (hit - 30.0, 0.0, 0.0, 1.0, 0.0, Linear),
-                (hit, 0.0, 0.0, 1.0, 1.0, Linear),
-                (apart, 0.0, 0.0, 1.0, 1.0, Linear),
-                (apart + 120.0, 0.0, 0.0, 1.0, 0.0, Linear),
+                (HIT - 30.0, 0.0, 0.0, 1.0, 0.0, Linear),
+                (HIT, 0.0, 0.0, 1.0, 1.0, Linear),
+                (APART, 0.0, 0.0, 1.0, 0.9, Linear),
+                (APART + 110.0, 0.0, 0.0, 1.0, 0.0, Linear),
             ],
         );
-        let text = self.outlined(&self.write((0.5, 0.52), 240.0, 0.6)?);
+        for i in 0..28 {
+            let angle = std::f32::consts::TAU * (i as f32 + dice.between(-0.4, 0.4)) / 28.0;
+            let (dx, dy) = (angle.cos(), angle.sin());
+            let (length, thick) = (dice.between(26.0, 95.0) * u, dice.between(1.6, 4.0) * u);
+            let color = [warm, cold, [235.0, 250.0, 255.0]][i % 3].map(|c| mix(c, 255.0, 0.3));
+            let spark = Img::paint(self.w, self.h, |x, y| {
+                let (x, y) = (x - fw / 2.0, y - fh / 2.0);
+                let (a, b) = (x * dx + y * dy, (y * dx - x * dy).abs());
+                // Se afila hacia la cola.
+                let width = thick * (a / length + 0.5).clamp(0.0, 1.0);
+                (color, if a.abs() > length / 2.0 { 0.0 } else { width + 0.5 - b })
+            });
+            let far = dice.between(260.0, 900.0) * u;
+            let late = dice.between(230.0, 480.0);
+            let at = |d: f32| (dx * d / fw, dy * d / fh);
+            let (from, to) = (at(60.0 * u), at(far));
+            self.add(
+                &format!("chispa{i:02}"),
+                &spark,
+                &[
+                    (HIT, from.0, from.1, 1.0, 1.0, Linear),
+                    (HIT + late * 0.6, from.0 + (to.0 - from.0) * 0.85, from.1 + (to.1 - from.1) * 0.85, 1.0, 1.0, Out),
+                    (HIT + late, to.0, to.1 + 0.02, 1.0, 0.0, Linear),
+                ],
+            );
+        }
+        for (i, (name, rgb)) in [(&design.name, design.rgb), (&design.name2, design.rgb2)].into_iter().enumerate() {
+            let dir = if i == 0 { -1.0 } else { 1.0 };
+            // El corte va inclinado: abajo, la izquierda tiene menos sitio.
+            let x = if i == 0 { 0.2 } else { 0.745 };
+            let mut plate = self.letter(name, (x, 0.84), 150.0, 0.34, 0.14)?;
+            let Some((bx, by, bw, bh)) = plate.bounds() else { continue };
+            let bar = Img::paint(4, 4, |_, _| (bgr(rgb).map(|c| mix(c, 255.0, 0.2)), 1.0));
+            plate.draw(&bar, (bx as f32, (by + bh) as f32 + 18.0 * u, bw as f32 * 0.9, 9.0 * u), 1.0);
+            self.add(
+                &format!("nombre{}", i + 1),
+                &plate.with_shadow(46.0 * u, 0.95),
+                &[
+                    (HIT + 40.0, dir * 0.3, 0.0, 1.0, 0.0, Linear),
+                    (HIT + 230.0, 0.0, 0.0, 1.0, 1.0, Out),
+                    (APART - 30.0, -dir * 0.012, 0.0, 1.0, 1.0, Linear),
+                    (APART + 140.0, dir * 0.35, 0.0, 1.0, 0.0, In),
+                ],
+            );
+        }
+        let text = self.outlined(&self.letter(&design.text, (0.5, 0.48), 300.0, 0.6, 0.16)?).with_shadow(80.0 * u, 0.9);
         self.add(
             "texto",
             &text,
             &[
-                (hit - 20.0, 0.0, 0.0, 2.6, 0.0, Linear),
-                (hit + 110.0, 0.0, 0.0, 1.0, 1.0, In),
-                (apart - 40.0, 0.0, 0.0, 1.06, 1.0, Linear),
-                (apart + 150.0, 0.0, 0.0, 1.5, 0.0, In),
+                (HIT - 20.0, 0.0, 0.0, 2.6, 0.0, Linear),
+                (HIT + 110.0, 0.0, 0.0, 1.0, 1.0, In),
+                (HIT + 170.0, 0.0, 0.0, 1.08, 1.0, Out),
+                (HIT + 250.0, 0.0, 0.0, 1.0, 1.0, Both),
+                (APART - 40.0, 0.0, 0.0, 1.05, 1.0, Linear),
+                (APART + 130.0, 0.0, 0.0, 1.6, 0.0, In),
             ],
         );
-        self.flash(hit, 0.75, 200.0);
+        self.flash(HIT, 0.7, 200.0);
         Ok(())
     }
 
@@ -993,54 +1110,72 @@ fn build(design: &Design, height: usize) -> Result<Built> {
 
 // ---------- Sonido ----------
 
-/// Aire: ruido filtrado cuyo tono sube hasta `peak` y luego baja.
-fn whoosh(seconds: f32, peak: f32, low: f32, high: f32, seed: u32) -> Vec<f32> {
-    let rate = SAMPLE_RATE as f32;
-    let frames = (seconds * rate) as usize;
-    let mut out = vec![0.0; frames * CHANNELS];
-    let fall = (seconds - peak).max(0.05);
-    for channel in 0..CHANNELS {
-        let mut dice = Dice(seed * 2 + channel as u32 + 1);
-        let (mut l, mut b) = (0.0, 0.0);
-        for i in 0..frames {
-            let t = i as f32 / rate;
-            let (level, pitch) = if t < peak {
-                ((t / peak).powf(2.2), t / peak)
-            } else {
-                ((-(t - peak) * 5.5 / fall).exp(), 1.0 - (t - peak) / fall)
-            };
-            let g = 2.0 * (std::f32::consts::PI * low * (high / low).powf(pitch.clamp(0.0, 1.0)) / rate).sin();
-            l += g * b;
-            let h = dice.between(-1.0, 1.0) - l - b / 1.1;
-            b += g * h;
-            out[i * CHANNELS + channel] = b * level * ((seconds - t) / 0.05).clamp(0.0, 1.0);
+/// Grabaciones de Freesound (CC0, ver `THIRD_PARTY_LICENSES.md`): estéreo de 16 bits.
+#[derive(Clone, Copy)]
+enum Clip {
+    Sweep,
+    Pass,
+    Deep,
+    Boom,
+    Wall,
+    Glass,
+    Splash,
+    Submerge,
+    Blade,
+}
+
+impl Clip {
+    /// La grabación y el momento (ms) que tiene que coincidir con la imagen.
+    fn data(self) -> (&'static [u8], f32) {
+        match self {
+            Clip::Sweep => (include_bytes!("../../resources/sounds/barrido.pcm"), 110.0),
+            Clip::Pass => (include_bytes!("../../resources/sounds/paso.pcm"), 330.0),
+            Clip::Deep => (include_bytes!("../../resources/sounds/grave.pcm"), 190.0),
+            Clip::Boom => (include_bytes!("../../resources/sounds/impacto.pcm"), 0.0),
+            Clip::Wall => (include_bytes!("../../resources/sounds/pared.pcm"), 40.0),
+            Clip::Glass => (include_bytes!("../../resources/sounds/cristal.pcm"), 20.0),
+            Clip::Splash => (include_bytes!("../../resources/sounds/salpicadura.pcm"), 10.0),
+            Clip::Submerge => (include_bytes!("../../resources/sounds/sumergir.pcm"), 550.0),
+            Clip::Blade => (include_bytes!("../../resources/sounds/espada.pcm"), 40.0),
         }
     }
-    normalized(out)
-}
 
-/// Un golpe: un grave que cae, el chasquido y los restos.
-fn hit() -> Vec<f32> {
-    let rate = SAMPLE_RATE as f32;
-    let mut dice = Dice(77);
-    let (mut phase, mut low) = (0.0, 0.0);
-    let mut out = Vec::new();
-    for i in 0..(1.1 * rate) as usize {
-        let t = i as f32 / rate;
-        phase += std::f32::consts::TAU * (44.0 + 110.0 * (-t * 26.0).exp()) / rate;
-        let white = dice.between(-1.0, 1.0);
-        low += (white - low) * 0.22;
-        let debris = low * (-t * 7.0).exp() * if dice.between(0.0, 1.0) > 0.994 { 2.5 } else { 0.5 };
-        let value: f32 = (phase.sin() * 1.2 * (-t * 7.5).exp() + white * 0.8 * (-t * 60.0).exp() + debris).tanh();
-        out.extend([value * (t / 0.0015).min(1.0) * ((1.1 - t) / 0.1).min(1.0); CHANNELS]);
+    fn samples(self) -> Vec<f32> {
+        let data = self.data().0;
+        data.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect()
     }
-    normalized(out)
 }
 
-fn normalized(mut samples: Vec<f32>) -> Vec<f32> {
+/// Lo fuerte que suena el momento más fuerte (media de 0,4 s, sin contar los
+/// graves que apenas se oyen).
+fn loudness(samples: &[f32]) -> f32 {
+    let mut low = [0.0f32; CHANNELS];
+    let squares: Vec<f32> = samples
+        .chunks_exact(CHANNELS)
+        .map(|frame| {
+            let mut sum = 0.0;
+            for (low, s) in low.iter_mut().zip(frame) {
+                *low += (s - *low) * 0.016;
+                sum += (s - *low).powi(2);
+            }
+            sum / CHANNELS as f32
+        })
+        .collect();
+    let window = SAMPLE_RATE as usize * 2 / 5;
+    let loudest = squares.chunks(window / 4).map(|c| c.iter().sum::<f32>()).collect::<Vec<_>>();
+    let loudest = (0..loudest.len()).map(|i| loudest[i..(i + 4).min(loudest.len())].iter().sum::<f32>()).fold(0.0, f32::max);
+    (loudest / window as f32).sqrt()
+}
+
+/// Todos igual de fuertes, y discretos: suenan encima del juego y de la voz.
+fn leveled(mut samples: Vec<f32>) -> Vec<f32> {
+    const LEVEL: f32 = 0.035;
+    const PEAK: f32 = 0.6;
     let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
-    if peak > 0.001 {
-        samples.iter_mut().for_each(|s| *s *= 0.95 / peak);
+    let loud = loudness(&samples);
+    if peak > 0.001 && loud > 0.0 {
+        let gain = (LEVEL / loud).min(PEAK / peak);
+        samples.iter_mut().for_each(|s| *s *= gain);
     }
     samples
 }
@@ -1048,50 +1183,50 @@ fn normalized(mut samples: Vec<f32>) -> Vec<f32> {
 fn sound(design: &Design) -> Result<Vec<f32>> {
     let (base, cut, beat) = design.template.times();
     let stretch = design.duration_ms.clamp(DURATIONS.0, DURATIONS.1) as f32 / base;
-    let mut parts: Vec<(f32, Vec<f32>, f32)> = Vec::new();
-    // El aire acompaña a lo que entra y a lo que sale.
-    let air = |level: f32| {
-        [
-            (0.0, whoosh(0.6 * stretch, 0.28 * stretch, 160.0, 1900.0, 51), level),
-            (cut + 60.0, whoosh(0.62 * stretch, 0.34 * stretch, 160.0, 2100.0, 57), level),
-        ]
+    // Cuándo entra y cuándo se va cada plantilla.
+    let (coming, leaving) = match design.template {
+        Template::Break => (190.0, 900.0),
+        Template::Wave => (330.0, 1250.0),
+        Template::Clash => (250.0, 1400.0),
+        Template::Bands => (230.0, 1120.0),
     };
-    match design.sound {
+    // Cada parte: qué suena, en qué momento de la animación y con qué fuerza.
+    let parts: &[(Clip, f32, f32)] = match design.sound {
         Sound::None => return Ok(Vec::new()),
-        Sound::Air => parts.extend(air(0.55)),
-        Sound::Water => parts.extend([
-            (0.0, whoosh(stretch, 0.5 * stretch, 110.0, 620.0, 21), 0.75),
-            (cut - 180.0, whoosh(stretch, 0.45 * stretch, 130.0, 760.0, 27), 0.6),
-            (150.0, whoosh(1.3 * stretch, 0.6 * stretch, 45.0, 120.0, 33), 0.55),
-        ]),
-        Sound::Hit => {
-            parts.extend(air(0.22));
-            parts.push((beat, hit(), 0.95));
-        }
+        Sound::Air => &[(Clip::Sweep, coming, 0.8), (Clip::Pass, leaving, 0.55)],
+        Sound::Deep => &[(Clip::Deep, cut, 1.0)],
+        Sound::Water => &[(Clip::Splash, coming - 200.0, 0.5), (Clip::Submerge, cut, 0.9), (Clip::Splash, leaving - 150.0, 0.3)],
+        Sound::Hit => &[(Clip::Sweep, beat - 170.0, 0.3), (Clip::Wall, beat, 1.0), (Clip::Boom, beat, 0.35)],
+        Sound::Glass => &[(Clip::Sweep, beat - 170.0, 0.3), (Clip::Glass, beat, 0.8), (Clip::Wall, beat, 0.5)],
+        Sound::Metal => &[(Clip::Sweep, beat - 150.0, 0.35), (Clip::Blade, beat, 0.6), (Clip::Boom, beat, 0.4)],
         Sound::File => {
             ensure!(!design.sound_file.is_empty(), "{}", tr("Elige el archivo de sonido.", "Choose the sound file."));
             let name = file_name(&design.sound_file);
-            let file = super::chime::load(&design.sound_file, 1.0)
+            let mut file = super::chime::load(&design.sound_file, 1.0)
                 .with_context(|| trf!("No se puede abrir el sonido «{name}»", "Can't open the sound “{name}”"))?;
             if design.at_hit {
-                parts.extend(air(0.22));
+                file.splice(0..0, std::iter::repeat_n(0.0, frames(beat * stretch) * CHANNELS));
             }
-            parts.push((if design.at_hit { beat } else { 0.0 }, normalized(file), 0.95));
+            return Ok(leveled(file));
         }
-    }
+    };
     let mut out: Vec<f32> = Vec::new();
-    for (ms, samples, level) in parts {
-        let at = (ms.max(0.0) * stretch / 1000.0 * SAMPLE_RATE as f32) as usize * CHANNELS;
+    for &(clip, ms, level) in parts {
+        let mut samples = clip.samples();
+        let start = ms * stretch - clip.data().1;
+        let at = frames(start) * CHANNELS;
+        // Si empezaría antes que la animación, se pierde el principio.
+        samples.drain(..(frames(-start) * CHANNELS).min(samples.len()));
         if out.len() < at + samples.len() {
             out.resize(at + samples.len(), 0.0);
         }
         out[at..].iter_mut().zip(samples).for_each(|(out, s)| *out += s * level);
     }
-    let peak = out.iter().fold(0f32, |peak, s| peak.max(s.abs()));
-    if peak > 0.95 {
-        out.iter_mut().for_each(|s| *s *= 0.95 / peak);
-    }
-    Ok(out)
+    Ok(leveled(out))
+}
+
+fn frames(ms: f32) -> usize {
+    (ms.max(0.0) / 1000.0 * SAMPLE_RATE as f32) as usize
 }
 
 // ---------- Vista previa ----------
@@ -1414,7 +1549,7 @@ mod tests {
     fn a_design_is_saved_renamed_copied_and_read_back() {
         let dir = use_folder();
         let sound = dir.path().join("pum.wav");
-        std::fs::write(&sound, super::super::chime::wav(&hit())).unwrap();
+        std::fs::write(&sound, super::super::chime::wav(&Clip::Wall.samples())).unwrap();
         let design = Design {
             image: picture(dir.path(), "figura.png"),
             sound: Sound::File,
@@ -1446,6 +1581,19 @@ mod tests {
         assert_eq!(Design::read("Suya").unwrap().text, "otro");
         let left = std::fs::read_dir(animation::folder()).unwrap().flatten();
         assert_eq!(left.filter(|e| e.file_name().to_string_lossy().starts_with('.')).count(), 0);
+    }
+
+    /// Todos suenan parecido de fuerte y ninguno se pasa.
+    #[test]
+    fn built_in_sounds_are_even_and_quiet() {
+        for template in Template::ALL {
+            for kind in Sound::ALL.into_iter().filter(|s| !matches!(s, Sound::None | Sound::File)) {
+                let out = sound(&Design { sound: kind, ..Design::new(template) }).unwrap();
+                let peak = out.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+                let loud = loudness(&out);
+                assert!(peak <= 0.601 && (0.02..0.036).contains(&loud), "{template:?} {kind:?}: {peak} {loud}");
+            }
+        }
     }
 
     #[test]
