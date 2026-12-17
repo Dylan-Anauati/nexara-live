@@ -18,6 +18,10 @@ const REPEAT_MS: u64 = 30_000;
 const REPEATS: usize = 3;
 /// Puntos por hablar, como mucho una vez por minuto.
 const POINTS: u64 = 10;
+/// Canciones en cola: en total y por persona.
+const SONGS: usize = 50;
+const SONGS_EACH: usize = 2;
+const SONG_CHARS: usize = 100;
 
 pub struct Incoming<'a> {
     pub platform: Platform,
@@ -55,8 +59,71 @@ impl Raffle {
     }
 }
 
+/// Una canción pedida en el chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Song {
+    pub id: u64,
+    who: String,
+    pub name: String,
+    /// Lo que escribió: un título o un enlace.
+    pub text: String,
+}
+
+impl Song {
+    /// Dirección que la abre. Nunca la que escribió el espectador: de un enlace
+    /// sólo se toma el identificador, y lo demás se busca como texto.
+    pub fn url(&self, spotify: bool) -> String {
+        if let Some(url) = song_link(&self.text) {
+            return url;
+        }
+        let mut search = String::new();
+        for byte in self.text.bytes() {
+            match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => search.push(byte as char),
+                _ => search += &format!("%{byte:02X}"),
+            }
+        }
+        if spotify { format!("spotify:search:{search}") } else { format!("https://www.youtube.com/results?search_query={search}") }
+    }
+}
+
+/// La canción de un enlace de Spotify o YouTube.
+fn song_link(text: &str) -> Option<String> {
+    let text = text.trim();
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).unwrap_or(text);
+    let (host, path) = rest.split_once('/')?;
+    let id = |id: &str, len: usize| {
+        let id: String = id.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+        (id.len() == len).then_some(id)
+    };
+    let youtube = |found: &str| id(found, 11).map(|id| format!("https://www.youtube.com/watch?v={id}"));
+    match host.to_lowercase().as_str() {
+        // Puede llevar el idioma delante: /intl-es/track/…
+        "open.spotify.com" => {
+            let (before, track) = path.split_once("track/")?;
+            (before.is_empty() || before.starts_with("intl-")).then(|| id(track, 22))?.map(|id| format!("spotify:track:{id}"))
+        }
+        "youtu.be" => youtube(path),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+            let query = path.strip_prefix("watch?")?;
+            youtube(query.split('&').find_map(|pair| pair.strip_prefix("v="))?)
+        }
+        _ => None,
+    }
+}
+
+/// Lo que se pide si el mensaje es una petición de canción.
+fn song_request(text: &str) -> Option<&str> {
+    let (command, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let is_song = matches!(command.to_lowercase().as_str(), "!cancion" | "!canción" | "!song" | "!sr");
+    is_song.then(|| rest.trim())
+}
+
 #[derive(Default)]
 pub struct Brain {
+    /// Canciones pedidas, por orden de llegada.
+    pub songs: VecDeque<Song>,
+    next_song: u64,
     /// Por `key`.
     pub viewers: HashMap<String, Viewer>,
     pub raffle: Raffle,
@@ -209,6 +276,10 @@ impl Brain {
         match command {
             "comandos" | "commands" => {
                 let mut all: Vec<String> = settings.commands.iter().map(|c| format!("!{}", c.name)).collect();
+                if settings.songs {
+                    all.push("!cancion".into());
+                    all.push("!cola".into());
+                }
                 if settings.points {
                     all.push("!puntos".into());
                     all.push("!top".into());
@@ -217,6 +288,14 @@ impl Brain {
                     }
                 }
                 (!all.is_empty()).then(|| trf!("Comandos: {}", "Commands: {}", all.join(" ")))
+            }
+            "cancion" | "canción" | "song" | "sr" if settings.songs => Some(self.request_song(rest, who, message.name, actions)),
+            "cola" | "queue" if settings.songs => {
+                if self.songs.is_empty() {
+                    return Some(tr("No hay canciones en cola. Pide una con !cancion y el título", "No songs queued. Ask for one with !song and the title").into());
+                }
+                let next: Vec<String> = (1..).zip(self.songs.iter().take(3)).map(|(i, s)| format!("{i}. {}", s.text)).collect();
+                Some(trf!("{} en cola: {}", "{} queued: {}", self.songs.len(), next.join("  ")))
             }
             "puntos" | "points" if settings.points => {
                 Some(trf!("{user}, tienes {points} puntos", "{user}, you have {points} points"))
@@ -246,6 +325,32 @@ impl Brain {
             }
             _ => None,
         }
+    }
+
+    fn request_song(&mut self, text: &str, who: &str, name: &str, actions: &mut Vec<Action>) -> String {
+        let user = mention(name);
+        let text: String = squeeze(text).chars().filter(|c| !c.is_control()).take(SONG_CHARS).collect();
+        if text.is_empty() {
+            return trf!("{user}, escribe !cancion y el título", "{user}, type !song and the title");
+        }
+        // Un enlace que no es de una canción no se busca ni se repite en el chat.
+        if has_link(&text) && song_link(&text).is_none() {
+            return trf!("{user}, sólo valen títulos o enlaces de Spotify y YouTube", "{user}, only titles or Spotify and YouTube links work");
+        }
+        if self.songs.iter().any(|s| s.text.to_lowercase() == text.to_lowercase()) {
+            return trf!("{user}, esa ya está en la cola", "{user}, that one is already queued");
+        }
+        if self.songs.len() >= SONGS {
+            return trf!("{user}, la cola está llena", "{user}, the queue is full");
+        }
+        if self.songs.iter().filter(|s| s.who == who).count() >= SONGS_EACH {
+            return trf!("{user}, ya tienes {SONGS_EACH} canciones en la cola", "{user}, you already have {SONGS_EACH} songs queued");
+        }
+        self.next_song += 1;
+        let name = name.trim_start_matches('@').to_string();
+        actions.push(Action::Tell(trf!("{name} pide «{text}»", "{name} asks for \"{text}\"")));
+        self.songs.push_back(Song { id: self.next_song, who: who.into(), name, text });
+        trf!("{user}, canción añadida: es la número {}", "{user}, song added: it's number {}", self.songs.len())
     }
 
     /// Lo enviado vuelve por el chat como un mensaje más.
@@ -283,6 +388,8 @@ impl Brain {
         let repeated = settings.block_repeats && repeats >= REPEATS && !text.starts_with('!');
         match () {
             _ if has_blocked(text, &settings.blocked_words) => Some(tr("palabra prohibida", "blocked word")),
+            // El enlace de una canción pedida no es spam.
+            _ if settings.songs && song_request(text).is_some_and(|s| song_link(s).is_some()) => None,
             _ if settings.block_links && has_link(text) => Some(tr("enlace", "link")),
             _ if settings.block_caps && is_shouting(text) => Some(tr("mayúsculas", "caps")),
             _ if repeated => Some(tr("mensaje repetido", "repeated message")),
@@ -402,6 +509,36 @@ mod tests {
         assert_eq!(send(&mut brain, &settings(), "ana", "!comandos", 220_000), said("Comandos: !redes !puntos !top !premios"));
         loops.enabled = false;
         assert!(send(&mut brain, &loops, "ana", "!eco", 500_000).is_empty(), "apagado no hace nada");
+    }
+
+    #[test]
+    fn songs_are_queued_and_only_known_links_open() {
+        let mut s = settings();
+        (s.songs, s.block_links, s.commands) = (true, true, Vec::new());
+        let mut brain = Brain::default();
+        let mut send = |author: &str, text: &str, now| send(&mut brain, &s, author, text, now);
+        let added = send("ana", "!Canción  Bad  Bunny & Tití", 1_000);
+        assert_eq!(added[0], Action::Tell("ana pide «Bad Bunny & Tití»".into()));
+        assert_eq!(added[1..], said("@ana, canción añadida: es la número 1"));
+        // Otra persona, enseguida: también se le contesta.
+        assert_eq!(send("luis", "!sr https://youtu.be/dQw4w9WgXcQ?si=abc", 1_100).len(), 2);
+        assert_eq!(send("eva", "!cancion bad bunny & tití", 9_000), said("@eva, esa ya está en la cola"));
+        assert!(matches!(send("eva", "!cancion https://malo.example/track/x", 20_000)[..], [Action::Remove(_)]));
+        assert_eq!(send("ana", "!cancion otra", 30_000).len(), 2);
+        assert_eq!(send("ana", "!cancion tercera", 40_000), said("@ana, ya tienes 2 canciones en la cola"));
+        assert_eq!(send("eva", "!cancion", 50_000), said("@eva, escribe !cancion y el título"));
+        let urls: Vec<String> = brain.songs.iter().map(|s| s.url(true)).collect();
+        assert_eq!(urls, ["spotify:search:Bad%20Bunny%20%26%20Tit%C3%AD", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "spotify:search:otra"]);
+        assert_eq!(brain.songs[2].url(false), "https://www.youtube.com/results?search_query=otra");
+        let track = "spotify:track:4uLU6hMCjMI75M1A2tKUQC".to_string();
+        assert_eq!(song_link("https://open.spotify.com/intl-es/track/4uLU6hMCjMI75M1A2tKUQC?si=1"), Some(track));
+        for bad in ["https://open.spotify.com.malo.tv/track/4uLU6hMCjMI75M1A2tKUQC", "https://youtu.be/corto", "file:///c:/x.exe", "https://open.spotify.com/x/track/4uLU6hMCjMI75M1A2tKUQC"] {
+            assert_eq!(song_link(bad), None, "{bad}");
+        }
+        // Apagadas, la orden no existe.
+        s.songs = false;
+        s.block_links = false;
+        assert!(super::tests::send(&mut brain, &s, "eva", "!cancion hola", 90_000).is_empty());
     }
 
     #[test]
