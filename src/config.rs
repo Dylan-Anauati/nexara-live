@@ -2366,6 +2366,8 @@ pub struct BotSettings {
     pub rewards: Vec<BotReward>,
     /// Lo que se escribe para entrar en un sorteo.
     pub raffle_word: String,
+    /// Peticiones de canciones con «!cancion».
+    pub songs: bool,
 }
 
 impl Default for BotSettings {
@@ -2381,6 +2383,7 @@ impl Default for BotSettings {
             points: false,
             rewards: Vec::new(),
             raffle_word: "!participar".into(),
+            songs: false,
         }
     }
 }

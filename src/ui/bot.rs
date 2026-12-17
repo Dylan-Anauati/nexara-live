@@ -65,7 +65,7 @@ impl Values {
             "seguidores" => Some(self.followers.to_string()),
             "subs" => Some(self.subs.to_string()),
             "espectadores" => Some(self.viewers.to_string()),
-            "ultimo_seguidor" | "ultimo_sub" | "ultimo_regalo" | "ultima_donacion" | "ultima_raid" => {
+            "ultimo_seguidor" | "ultimo_sub" | "ultimo_regalo" | "ultima_donacion" | "ultima_raid" | "cancion" => {
                 Some(self.last.get(name).cloned().unwrap_or_else(|| "—".into()))
             }
             _ => None,
@@ -270,6 +270,24 @@ impl Bot {
             // Kick: NEXARA no tiene permiso de moderación.
             _ => {}
         }
+    }
+
+    /// Abre una canción de la cola, que sale de ella, y la deja en `{cancion}`.
+    pub fn play_song(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let Some(ix) = self.brain.songs.iter().position(|s| s.id == id) else { return };
+        let Some(song) = self.brain.songs.remove(ix) else { return };
+        let spotify = main.read(cx).config.audio.music_app.to_lowercase().contains("spotify");
+        cx.open_url(&song.url(spotify));
+        // Un enlace en pantalla no dice nada: quién la pidió, sí.
+        let shown = if song.text.contains("://") { trf!("pedida por {}", "requested by {}", song.name) } else { song.text };
+        self.update_values(cx, |values| drop(values.last.insert("cancion", shown)));
+        cx.notify();
+    }
+
+    pub fn drop_song(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.brain.songs.retain(|s| s.id != id);
+        cx.notify();
     }
 
     pub fn open_raffle(&mut self, cx: &mut Context<Self>) {
@@ -491,6 +509,45 @@ impl Render for BotForm {
             }
             points.push(self.adder("bot-reward-add", [None, Some(90.)], &self.reward, add_reward, cx));
         }
+        let mut songs = vec![
+            row(
+                tr("Aceptar peticiones", "Accept requests"),
+                Some(tr(
+                    "Se piden con !cancion y el título, o un enlace de Spotify o YouTube. !cola enseña las siguientes.",
+                    "Viewers type !song and the title, or a Spotify or YouTube link. !queue shows what's next.",
+                )),
+                self.switch("bot-songs", s.songs, |s, on| s.songs = on, cx),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        for song in &bot.read(cx).brain.songs {
+            let (id, play, remove) = (song.id, bot.clone(), bot.clone());
+            let buttons = h_flex()
+                .gap_2()
+                .child(
+                    Button::new(("bot-song-open", id))
+                        .outline()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label(tr("Abrir", "Open"))
+                        .on_click(move |_, _, cx| play.update(cx, |b, cx| b.play_song(id, cx))),
+                )
+                .child(
+                    Button::new(("bot-song-drop", id))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip(tr("Quitar", "Remove"))
+                        .on_click(move |_, _, cx| remove.update(cx, |b, cx| b.drop_song(id, cx))),
+                );
+            let texts = v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().font_medium().truncate().child(song.text.clone()))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(song.name.clone()));
+            songs.push(h_flex().px_4().py_2().gap_3().child(texts).child(buttons).into_any_element());
+        }
         let title = match (raffle_open, entries) {
             (true, n) => trf!("Abierto · {n} participantes", "Open · {n} entries"),
             (false, 0) => tr("Ningún sorteo abierto", "No giveaway open").to_string(),
@@ -593,6 +650,14 @@ impl Render for BotForm {
                 tr(
                     "Cada premio, con su nombre y lo que cuesta. Se piden con «!canjear» y el nombre, y te llega el aviso al chat de NEXARA.",
                     "Each reward with its name and cost. Viewers ask with \"!redeem\" and the name, and you get a notice in NEXARA's chat.",
+                ),
+                cx,
+            ))
+            .child(section(
+                group(tr("Canciones", "Songs"), songs, cx).into_any_element(),
+                tr(
+                    "Nada suena solo: «Abrir» la busca en Spotify si es tu programa de música (Ajustes → Audio); si no, en YouTube. Con {cancion} en una fuente Texto sale la última que abriste.",
+                    "Nothing plays by itself: \"Open\" looks it up in Spotify if that's your music app (Settings → Audio), otherwise on YouTube. {cancion} in a Text source shows the last one you opened.",
                 ),
                 cx,
             ))
