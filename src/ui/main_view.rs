@@ -28,7 +28,7 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{AnimationSettings, AppVolume, 
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MouseAction, MouseBinding, Platform,
+    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MicEffects, MouseAction, MouseBinding, Platform,
     Rect, SavedBounds, Scene, Source,
     FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -1149,6 +1149,12 @@ impl MainView {
         self.engine.apply_audio(&self.config.audio);
         self.dirty = true;
         cx.notify();
+    }
+
+    /// Cambia el efecto de voz del micrófono, también en directo.
+    pub fn set_voice(&mut self, voice: MicEffects, cx: &mut Context<Self>) {
+        self.config.audio.set_voice(voice);
+        self.audio_changed(cx);
     }
 
     /// Volumen propio de un programa; `None` lo deja como los demás.
@@ -2919,6 +2925,42 @@ fn own_clicks<E: InteractiveElement>(el: E) -> E {
     el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// Botón de la barra superior con el efecto de voz puesto y los que hay.
+fn voice_menu(main: &Entity<MainView>, m: &MainView) -> impl IntoElement + use<> {
+    let audio = &m.config.audio;
+    let (voices, current) = (audio.voices(), audio.voice());
+    let main = main.clone();
+    Button::new("voice-menu")
+        .ghost()
+        .small()
+        .icon(Icon::default().path("midulive/audio-lines.svg"))
+        // La natural es no llevar efecto: el botón sólo destaca con uno puesto.
+        .label(if current == 0 { tr("Voz", "Voice") } else { voices[current].0 })
+        .selected(current != 0)
+        .dropdown_caret(true)
+        .disabled(!audio.mic_enabled)
+        .tooltip(if audio.mic_enabled {
+            tr("Efecto de voz del micrófono; cambia al momento, también en directo", "Microphone voice effect; changes at once, even while live")
+        } else {
+            tr("Activa el micrófono para cambiar la voz", "Turn the microphone on to change your voice")
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            for (ix, (name, voice)) in voices.iter().copied().enumerate() {
+                let main = main.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name)
+                        .checked(ix == current)
+                        .on_click(move |_, _, cx| main.update(cx, |m, cx| m.set_voice(voice, cx))),
+                );
+            }
+            let main = main.clone();
+            menu.separator().item(
+                PopupMenuItem::new(tr("Ajustar la voz…", "Adjust the voice…"))
+                    .on_click(move |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, settings::AUDIO_TAB, window, cx))),
+            )
+        })
+}
+
 impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.main.clone();
@@ -3046,6 +3088,7 @@ impl Render for TopBar {
                             ),
                         ))
                     })
+                    .child(own_clicks(div().id("voice-switch").debug_selector(|| "voice-menu".into()).child(voice_menu(&main, m))))
                     .child(own_clicks(div().id("preview-switch").debug_selector(|| "preview-toggle".into()).child({
                         let off = m.config.ui.preview_off;
                         Button::new("preview-toggle")

@@ -150,7 +150,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
     "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
-    "picture-in-picture-2", "music",
+    "picture-in-picture-2", "music", "audio-lines",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
@@ -459,7 +459,7 @@ mod tests {
     /// Un icono que no está incrustado no se ve y llena el registro de errores.
     #[core::prelude::v1::test]
     fn panel_icons_are_embedded() {
-        for path in ["midulive/picture-in-picture-2.svg", "midulive/music.svg", "icons/panel-bottom.svg", "icons/panel-right.svg", "icons/refresh-cw.svg"] {
+        for path in ["midulive/picture-in-picture-2.svg", "midulive/music.svg", "midulive/audio-lines.svg", "icons/panel-bottom.svg", "icons/panel-right.svg", "icons/refresh-cw.svg"] {
             assert!(matches!(AppAssets.load(path), Ok(Some(_))), "{path}");
         }
     }
