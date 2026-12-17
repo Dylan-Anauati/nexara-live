@@ -143,21 +143,25 @@ impl FrameSlot {
     }
 }
 
-/// Frame con la máscara de la persona calculada sobre él (quitar el fondo).
+/// Frame, la máscara de la persona calculada sobre él y, si se pide, su fondo
+/// desenfocado.
+type Masked = (PixelBuffer, PixelBuffer, Option<PixelBuffer>);
+
+/// Lo último que se ha recortado de una captura (quitar el fondo).
 #[derive(Default)]
 pub struct MaskedSlot {
-    pair: Mutex<Option<(PixelBuffer, PixelBuffer)>>,
+    latest: Mutex<Option<Masked>>,
     generation: AtomicU64,
 }
 
 impl MaskedSlot {
-    pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer) {
-        *self.pair.lock() = Some((frame, mask));
+    pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer, background: Option<PixelBuffer>) {
+        *self.latest.lock() = Some((frame, mask, background));
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    pub fn get(&self) -> Option<(PixelBuffer, PixelBuffer)> {
-        self.pair.lock().clone()
+    pub fn get(&self) -> Option<Masked> {
+        self.latest.lock().clone()
     }
 
     pub fn generation(&self) -> u64 {

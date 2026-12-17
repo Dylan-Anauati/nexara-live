@@ -528,19 +528,22 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Lo que está en las dos escenas viaja de un sitio a otro.
+    Move,
     /// Un vídeo pasa por delante y tapa el cambio (ver [`Stinger`]).
     Video,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 4] =
-        [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack, TransitionKind::Video];
+    pub const ALL: [TransitionKind; 5] =
+        [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Move, TransitionKind::FadeToBlack, TransitionKind::Video];
 
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Move => tr("Movimiento", "Move"),
             TransitionKind::Video => tr("Vídeo", "Video"),
         }
     }
@@ -676,6 +679,8 @@ pub struct AudioSettings {
     pub voice_processing: bool,
     /// Quita el ruido de fondo del micrófono (RNNoise).
     pub noise_reduction: bool,
+    /// Efectos del micrófono (ver `crate::engine::mic_effects`).
+    pub mic_effects: MicEffects,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -684,6 +689,54 @@ pub struct AudioSettings {
     pub music_app: String,
     /// Programas con su propio volumen. Vacío: todos al del sistema.
     pub app_volumes: Vec<AppVolume>,
+}
+
+/// Efectos del micrófono; de fábrica, ninguno.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MicEffects {
+    /// Calla el micrófono por debajo de `gate_db`.
+    pub gate: bool,
+    pub gate_db: f32,
+    /// Ecualizador (dB).
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    /// Cuánto se bajan las eses (0-1).
+    pub de_esser: f32,
+    /// Tono, en semitonos.
+    pub pitch: f32,
+    pub radio: bool,
+    /// Eco de sala (0-1).
+    pub room: f32,
+}
+
+impl Default for MicEffects {
+    fn default() -> Self {
+        Self { gate: false, gate_db: -45.0, bass: 0.0, mid: 0.0, treble: 0.0, de_esser: 0.0, pitch: 0.0, radio: false, room: 0.0 }
+    }
+}
+
+impl MicEffects {
+    /// Puntos de partida. La puerta no es cosa suya: depende de cada cuarto.
+    pub fn presets() -> [(&'static str, MicEffects); 8] {
+        let none = MicEffects::default();
+        [
+            (tr("Natural (sin efectos)", "Natural (no effects)"), none),
+            (tr("Locutor", "Broadcaster"), MicEffects { bass: 4.0, mid: -2.0, treble: 3.0, de_esser: 0.5, ..none }),
+            (tr("Clara", "Clear"), MicEffects { bass: -3.0, mid: 1.5, treble: 4.0, de_esser: 0.6, ..none }),
+            (tr("Cálida", "Warm"), MicEffects { bass: 3.0, mid: 0.0, treble: -3.0, de_esser: 0.3, ..none }),
+            (tr("Radio táctica", "Tactical radio"), MicEffects { radio: true, ..none }),
+            (tr("Voz grave", "Deep voice"), MicEffects { pitch: -5.0, bass: 2.0, ..none }),
+            (tr("Voz aguda", "High voice"), MicEffects { pitch: 6.0, ..none }),
+            (tr("Sala grande", "Large room"), MicEffects { room: 0.7, ..none }),
+        ]
+    }
+
+    /// Lo mismo con la puerta de `other`.
+    pub fn with_gate_of(self, other: &MicEffects) -> Self {
+        Self { gate: other.gate, gate_db: other.gate_db, ..self }
+    }
 }
 
 /// Volumen de un programa («Discord.exe»), además del que tenga el sistema.
@@ -715,6 +768,7 @@ impl Default for AudioSettings {
             mic_muted: false,
             voice_processing: true,
             noise_reduction: false,
+            mic_effects: MicEffects::default(),
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
@@ -1101,6 +1155,8 @@ impl Mask {
 pub struct Effects {
     /// Recorta a la persona con Vision (sin croma).
     pub remove_background: bool,
+    /// Con `remove_background`: en vez de quitarlo, lo desenfoca (0-1; 0, no).
+    pub background_blur: f32,
     /// Recorte más ligero: la mitad de CPU a cambio de bordes algo peores.
     pub fast_cutout: bool,
     pub mask: Mask,
@@ -1127,6 +1183,7 @@ impl Default for Effects {
     fn default() -> Self {
         Self {
             remove_background: false,
+            background_blur: 0.0,
             fast_cutout: false,
             mask: Mask::None,
             radius: 32.0,

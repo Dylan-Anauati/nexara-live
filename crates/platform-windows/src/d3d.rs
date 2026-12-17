@@ -149,8 +149,13 @@ float smooth(float e0, float e1, float x) {
 float matte(float2 c, float2 offset) {
     float2 t = saturate((c - rect.xy) / max(rect.zw, 1e-3));
     float2 uv = saturate(region.xy + t * (region.zw - region.xy) + offset);
-    int2 i = min(int2(uv * person.xy), person.xy - 1);
-    return smooth(0.3, 0.7, t2.Load(int3(i, 0)).r);
+    float2 at = clamp(uv * person.xy - 0.5, 0, person.xy - 1);
+    int2 a = int2(at);
+    int2 b = min(a + 1, person.xy - 1);
+    float2 f = at - a;
+    float top = lerp(t2.Load(int3(a, 0)).r, t2.Load(int3(b.x, a.y, 0)).r, f.x);
+    float bottom = lerp(t2.Load(int3(a.x, b.y, 0)).r, t2.Load(int3(b, 0)).r, f.x);
+    return smooth(0.3, 0.7, lerp(top, bottom, f.y));
 }
 
 // `Grade::apply`: chroma key and color of a premultiplied pixel.

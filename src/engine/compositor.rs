@@ -361,6 +361,9 @@ struct Raster {
 pub struct SourceFrame {
     pub frame: PixelBuffer,
     pub person: Option<PixelBuffer>,
+    /// Su fondo desenfocado; en macOS todavía no se usa.
+    #[allow(dead_code)]
+    pub background: Option<PixelBuffer>,
 }
 
 /// Forma a la que se recorta una capa (px de lienzo).
@@ -2555,7 +2558,7 @@ mod preview_tests {
                 let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None }, (w as u32, h as u32));
                 source.set_rect((0.0, 0.0, w as f32, sh as f32 / factor as f32));
                 scene.sources.push(source);
-                let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None }));
+                let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None, background: None }));
                 let out = comp.render(&layers, Target::Program).unwrap();
                 let luma = nv12_pixels(&out);
                 let row = &luma[(sh / factor / 2) * w..][..w];

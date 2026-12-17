@@ -330,6 +330,16 @@ fn feed(mixer: &Mixer, samples: &[f32]) {
     std::thread::sleep(AHEAD * 3);
 }
 
+/// Suena sólo en este equipo, y vuelve al acabar.
+pub fn play_here(samples: &[f32]) {
+    #[cfg(windows)]
+    if !cfg!(test) {
+        platform::sound::play_wav(&wav(samples));
+    }
+    #[cfg(not(windows))]
+    let _ = samples;
+}
+
 /// Archivo WAV PCM de 16 bits en memoria.
 #[cfg(windows)]
 fn wav(samples: &[f32]) -> Vec<u8> {
