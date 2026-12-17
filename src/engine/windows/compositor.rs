@@ -18,7 +18,7 @@ pub use twitch_alerts::alert_image;
 
 use crate::config::{
     ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
-    CountdownWeight, Mask, Scene, SourceKind, contain,
+    CountdownWeight, Effects, Mask, Scene, SourceKind, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -26,6 +26,7 @@ use platform::cv::formats::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_OneComponent8,
 };
+use platform::d3d::Grade;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -113,6 +114,8 @@ struct Fx {
     shape: Option<Shape>,
     shadow: Option<(f32, f32)>,
     person: Option<PixelBuffer>,
+    /// Chroma key and color.
+    grade: Option<Grade>,
 }
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -159,6 +162,8 @@ pub struct Compositor {
     /// Where the chat message sits on the canvas, in canvas pixels (x, y, w, h).
     pub chat_rect: Option<(f32, f32, f32, f32)>,
     canvas: (u32, u32),
+    /// Pixel size of the program; that of the canvas unless more is asked for.
+    output: (u32, u32),
     sizes_changed: bool,
     out_pool: Option<BufferPool>,
     preview_pool: Option<BufferPool>,
@@ -212,6 +217,7 @@ impl Compositor {
             native_sizes: HashMap::new(),
             chat_rect: None,
             canvas: (1920, 1080),
+            output: (1920, 1080),
             sizes_changed: false,
             out_pool: None,
             preview_pool: None,
@@ -245,6 +251,16 @@ impl Compositor {
     pub fn set_canvas(&mut self, width: u32, height: u32) {
         if self.canvas != (width, height) {
             self.canvas = (width, height);
+            self.output = (width, height);
+            self.out_pool = None;
+        }
+    }
+
+    /// Pixel size of the program. Layers keep their canvas coordinates and
+    /// are drawn scaled, so a canvas can go out with more resolution.
+    pub fn set_output(&mut self, size: (u32, u32)) {
+        if self.output != size {
+            self.output = size;
             self.out_pool = None;
         }
     }
@@ -426,7 +442,8 @@ impl Compositor {
                 border,
                 border_rgb: effects.border_rgb,
             };
-            if effects.shadow {
+            // The shadow is that of the box, which the key leaves empty.
+            if effects.shadow && !effects.chroma_key {
                 let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
                 let dy = blur * 0.45;
                 // The person's silhouette casts its shadow in the same
@@ -453,6 +470,7 @@ impl Compositor {
                         shape: Some(shape),
                         shadow: Some((blur, 0.5)),
                         person: person.clone(),
+                        grade: None,
                     },
                 });
             }
@@ -469,6 +487,7 @@ impl Compositor {
                     shape: shaped.then_some(shape),
                     shadow: None,
                     person,
+                    grade: grade_of(effects),
                 },
             });
         }
@@ -573,6 +592,7 @@ impl Compositor {
                 }),
                 shadow: Some((blur, 0.45)),
                 person: None,
+                grade: None,
             },
         });
         layers.push(Layer {
@@ -763,7 +783,7 @@ impl Compositor {
     ) -> Option<PixelBuffer> {
         let (w, h, format, matrix) = match target {
             Target::Program => {
-                let (w, h) = self.canvas;
+                let (w, h) = self.output;
                 (
                     w,
                     h,
@@ -933,6 +953,21 @@ impl Compositor {
         }
     }
 
+    /// A transition video covering the whole canvas; `key` is its transparent color.
+    pub fn stinger_layer(&self, frame: PixelBuffer, key: Option<u32>) -> Layer {
+        let (fw, fh) = (frame.width().max(1) as f32, frame.height().max(1) as f32);
+        let mut layer = self.full_layer(frame, 1.0);
+        // Cut what does not fit instead of stretching it (the vertical canvas).
+        let ratio = (layer.w / layer.h.max(1.0)) / (fw / fh);
+        let (u, v) = if ratio < 1.0 { (ratio, 1.0) } else { (1.0, 1.0 / ratio) };
+        layer.region = [(1.0 - u) / 2.0, (1.0 - v) / 2.0, (1.0 + u) / 2.0, (1.0 + v) / 2.0];
+        layer.fx.grade = key.map(|key| Grade {
+            key: Some((key, 0.4, 0.08)),
+            ..Grade::default()
+        });
+        layer
+    }
+
     pub fn render_preview_from_output(
         &mut self,
         output: &PixelBuffer,
@@ -1010,6 +1045,10 @@ pub fn to_bgra(frame: &PixelBuffer) -> Option<Vec<u8>> {
     let lock = frame.lock_read()?;
     let sampler = Sampler::new(frame, &lock)?;
     let mut out = vec![255u8; w * h * 4];
+    if frame.is_planar() {
+        sampler.planar_to_bgra(w, h, &mut out)?;
+        return Some(out);
+    }
     for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
         for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let [r, g, b] = sampler.rgb(x, y);
@@ -1042,6 +1081,53 @@ impl<'a> Sampler<'a> {
             coeffs,
             video_range: format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         })
+    }
+
+    /// NV12 to BGRA with the chroma interpolated: repeating each sample over
+    /// its 2x2 block leaves jagged color edges.
+    fn planar_to_bgra(&self, w: usize, h: usize, out: &mut [u8]) -> Option<()> {
+        let (luma, chroma) = (self.planes[0].as_ref()?, self.planes[1].as_ref()?);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (r_cr, g_cb, g_cr, b_cb) = self.coeffs;
+        let (black, luma_gain, chroma_gain) = if self.video_range {
+            (16, 255.0 / 219.0, 255.0 / 224.0)
+        } else {
+            (0, 1.0, 1.0)
+        };
+        // Fixed point and one plain loop per step, which the compiler turns
+        // into SIMD: this runs on the UI thread for every preview frame.
+        let fixed = |v: f32| (v * 4096.0).round() as i32;
+        let luma_gain = fixed(luma_gain) * 16;
+        let [r_cr, g_cb, g_cr, b_cb] = [r_cr, g_cb, g_cr, b_cb].map(|c| fixed(c * chroma_gain));
+        // Cb and Cr of a row: at their size (with the ends repeated) and at full width.
+        let mut small = [vec![0i32; cw + 2], vec![0i32; cw + 2]];
+        let mut full = [vec![0i32; cw * 2], vec![0i32; cw * 2]];
+        for (y, line) in out.chunks_exact_mut(w * 4).enumerate() {
+            // Chroma sits at the center of its block: the nearest sample weighs
+            // 3/4 and the next one 1/4, on each axis.
+            let far = if y % 2 == 0 { (y / 2).saturating_sub(1) } else { (y / 2 + 1).min(ch - 1) };
+            let near = chroma.data.get(y / 2 * chroma.stride..)?.get(..cw * 2)?.as_chunks::<2>().0;
+            let far = chroma.data.get(far * chroma.stride..)?.get(..cw * 2)?.as_chunks::<2>().0;
+            for (i, (small, full)) in small.iter_mut().zip(&mut full).enumerate() {
+                for ((c, n), f) in small[1..].iter_mut().zip(near).zip(far) {
+                    *c = i32::from(n[i]) * 3 + i32::from(f[i]);
+                }
+                small[0] = small[1];
+                small[cw + 1] = small[cw];
+                for (pair, c) in full.as_chunks_mut::<2>().0.iter_mut().zip(small.array_windows::<3>()) {
+                    *pair = [c[1] * 3 + c[0] - 128 * 16, c[1] * 3 + c[2] - 128 * 16];
+                }
+            }
+            let luma = luma.data.get(y * luma.stride..)?.get(..w)?;
+            let [cb, cr] = &full;
+            for (((px, l), cb), cr) in line.as_chunks_mut::<4>().0.iter_mut().zip(luma).zip(cb).zip(cr) {
+                let l = (i32::from(*l) - black) * luma_gain + (1 << 15);
+                let q = |v: i32| (v >> 16).clamp(0, 255) as u32;
+                let (b, g, r) = (q(l + b_cb * cb), q(l - g_cb * cb - g_cr * cr), q(l + r_cr * cr));
+                *px = (b | g << 8 | r << 16 | 0xFF << 24).to_le_bytes();
+            }
+        }
+        Some(())
     }
 
     #[inline]
@@ -1090,6 +1176,17 @@ impl<'a> Sampler<'a> {
     }
 }
 
+/// Chroma key and color of a source, if it uses them.
+fn grade_of(fx: &Effects) -> Option<Grade> {
+    let grade = Grade {
+        key: fx.chroma_key.then_some((fx.chroma_rgb, fx.chroma_similarity, fx.chroma_smoothness)),
+        brightness: fx.brightness * 0.5,
+        contrast: 1.0 + fx.contrast,
+        saturation: 1.0 + fx.saturation,
+    };
+    (grade != Grade::default()).then_some(grade)
+}
+
 /// Blends `layers` into the RGB canvas `rgb` (`tw` x `th`). With `clear`, the
 /// canvas starts from the color of the last opaque full-canvas color layer, or black.
 fn draw(
@@ -1127,7 +1224,7 @@ fn draw(
         if x0 >= x1 || y0 >= y1 {
             continue;
         }
-        if layer.fx.shape.is_some() || layer.fx.person.is_some() {
+        if layer.fx.shape.is_some() || layer.fx.person.is_some() || layer.fx.grade.is_some() {
             draw_shaped(rgb, tw, (x0, x1, y0, y1), (sx, sy), layer, alpha);
             continue;
         }
@@ -1296,6 +1393,10 @@ fn draw_shaped(
                     };
                     (unpack(u32::from_be_bytes([0, r, g, b])), a as f32 / 255.0)
                 }
+            };
+            let (src, a) = match &layer.fx.grade {
+                Some(grade) => grade.apply(src, a),
+                None => (src, a),
             };
             let (src, a) = match (&person, layer.fx.shadow) {
                 (Some(matte), None) => {
@@ -1532,6 +1633,34 @@ mod tests {
         comp
     }
 
+    /// More output pixels keep the framing: what filled the right half of the
+    /// canvas still fills the right half of the picture.
+    #[test]
+    fn a_bigger_output_keeps_the_layout() {
+        let mut comp = compositor(192, 108);
+        let layer = Layer {
+            content: Content::Color(0xffffff),
+            x: 96.0,
+            y: 0.0,
+            w: 96.0,
+            h: 108.0,
+            opacity: 1.0,
+            region: FULL_REGION,
+            fx: Fx::default(),
+        };
+        comp.set_output((256, 144));
+        let out = comp.render(&[layer], Target::Program).unwrap();
+        assert_eq!((out.width(), out.height()), (256, 144));
+        let lock = out.lock_read().unwrap();
+        let luma = lock.plane(0).unwrap();
+        let at = |x: usize, y: usize| luma.data[y * luma.stride + x];
+        assert!(at(120, 140) < 30 && at(135, 140) > 220, "{} {}", at(120, 140), at(135, 140));
+        drop(lock);
+        comp.set_canvas(96, 54);
+        let out = comp.render(&[], Target::Program).unwrap();
+        assert_eq!((out.width(), out.height()), (96, 54), "a new canvas starts at its own size");
+    }
+
     /// NV12 frame with a gradient in every plane.
     fn nv12_gradient(w: u32, h: u32) -> PixelBuffer {
         let mut frame = PixelBufferMut::new(
@@ -1602,6 +1731,7 @@ mod tests {
             }),
             shadow: Some((8.0, 0.6)),
             person: None,
+            grade: None,
         };
         let mut circle = layer(
             Content::Frame(bgra(32, 32, 200, 40, 90)),
@@ -1618,6 +1748,7 @@ mod tests {
             }),
             shadow: Some((6.0, 0.5)),
             person: Some(mask.clone()),
+            grade: None,
         };
         let mut person = layer(
             Content::Frame(bgra(64, 36, 30, 220, 120)),
@@ -1625,6 +1756,17 @@ mod tests {
             1.0,
         );
         person.fx.person = Some(mask);
+        let mut graded = layer(
+            Content::Frame(bgra(64, 36, 60, 120, 190)),
+            (100.0, 5.0, 40.0, 24.0),
+            0.8,
+        );
+        graded.fx.grade = Some(Grade {
+            key: Some((0x00FF00, 0.3, 0.4)),
+            brightness: 0.1,
+            contrast: 1.3,
+            saturation: 0.6,
+        });
         vec![
             layer(Content::Color(0x203040), (0.0, 0.0, 160.0, 90.0), 1.0),
             video,
@@ -1637,6 +1779,7 @@ mod tests {
                 (5.0, 50.0, 48.0, 36.0),
                 0.5,
             ),
+            graded,
         ]
     }
 
@@ -1681,11 +1824,33 @@ mod tests {
         );
     }
 
+    /// `mixed_scene` with images both paths draw alike: only the GPU filters
+    /// when scaling. Patterned at their own size, or `flat` for any size.
+    fn unfiltered_scene(flat: bool) -> Vec<Layer> {
+        let mut layers = mixed_scene();
+        let video = if flat { bgra(64, 48, 90, 160, 40) } else { nv12_gradient(128, 96) };
+        layers[1] = layer(Content::Frame(video), (10.0, 8.0, 96.0, 60.0), 0.7);
+        layers[1].region = [0.125, 0.25, 0.875, 0.875];
+        let data = (0..48 * 36)
+            .flat_map(|i| {
+                let a = if flat { 150 } else { (i * 3 % 256) as u8 };
+                [a / 2, a / 3, a, a]
+            })
+            .collect();
+        let raster = Raster { width: 48, height: 36, data };
+        layers[6].content = Content::Raster(Arc::new(raster));
+        layers
+    }
+
     #[test]
     fn gpu_matches_the_cpu() {
-        let layers = mixed_scene();
-        let fade = &layers[1..3];
-        for target in [Target::Program, Target::Preview(120, 68)] {
+        for (target, flat) in [
+            (Target::Program, false),
+            (Target::Program, true),
+            (Target::Preview(120, 68), true),
+        ] {
+            let layers = unfiltered_scene(flat);
+            let fade = &layers[1..3];
             for (second, opacity) in [(None, 1.0), (Some(fade), 0.4), (None, 0.3)] {
                 let mut gpu = compositor(160, 90);
                 assert!(gpu.gpu.is_some(), "Direct3D 11 or WARP");
@@ -1945,6 +2110,45 @@ mod tests {
         }
     }
 
+    /// A green screen lets the background through and keeps the person.
+    #[test]
+    fn the_chroma_key_removes_green() {
+        let (mut comp, mut scene) = screen_with(crate::config::Effects {
+            chroma_key: true,
+            ..Default::default()
+        });
+        let white = Source::new("fondo", SourceKind::Color { rgb: 0xffffff }, (64, 64));
+        scene.sources.insert(0, white);
+        let mut shown = |b, g, r| {
+            let layers = comp.compose_at(&scene, 0, |i| {
+                (i == 1).then(|| SourceFrame { frame: bgra(64, 64, b, g, r), person: None })
+            });
+            let out = comp.render(&layers, Target::Program).unwrap();
+            luma_at(&out, 32, 32)
+        };
+        assert!(shown(0, 255, 0) > 230, "a green screen");
+        assert!(shown(60, 190, 70) > 230, "a badly lit one");
+        let skin = shown(120, 150, 200);
+        assert!((125..175).contains(&skin), "skin: {skin}");
+        assert!(shown(20, 20, 20) < 45, "black clothes");
+    }
+
+    #[test]
+    fn color_filters_change_the_picture() {
+        let shown = |effects| {
+            let (mut comp, scene) = screen_with(effects);
+            let layers = comp.compose_at(&scene, 0, |_| {
+                Some(SourceFrame { frame: bgra(64, 64, 100, 100, 100), person: None })
+            });
+            luma_at(&comp.render(&layers, Target::Program).unwrap(), 32, 32)
+        };
+        let effects = crate::config::Effects::default;
+        let normal = shown(effects());
+        assert!(shown(crate::config::Effects { brightness: 0.4, ..effects() }) > normal + 30);
+        assert!(shown(crate::config::Effects { contrast: 0.5, ..effects() }) < normal);
+        assert!(shown(crate::config::Effects { saturation: -1.0, ..effects() }).abs_diff(normal) <= 1);
+    }
+
     #[test]
     fn border_draws_its_color_inside_the_edge() {
         let (mut comp, scene) = screen_with(crate::config::Effects {
@@ -2070,6 +2274,45 @@ mod tests {
         assert!(r > 240 && g < 20 && b < 20, "expected red, got {r} {g} {b}");
     }
 
+    /// Between two chroma samples the color changes in steps, not at once.
+    #[test]
+    fn the_preview_blends_the_color_between_blocks() {
+        let format = platform::cv::formats::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        let mut frame = PixelBufferMut::new(4, 2, format, ColorMatrix::Bt601).unwrap();
+        {
+            let mut lock = frame.lock().unwrap();
+            lock.plane_mut(0).unwrap().data.fill(128);
+            lock.plane_mut(1).unwrap().data[..4].copy_from_slice(&[128, 88, 128, 168]);
+        }
+        let pixels = to_bgra(&frame.into_shared()).unwrap();
+        let red: Vec<u8> = (0..4).map(|x| pixels[x * 4 + 2]).collect();
+        assert_eq!(red, [72, 100, 156, 184]);
+        assert!(pixels.chunks_exact(4).all(|p| p[0] == 128 && p[3] == 255));
+    }
+
+    #[test]
+    #[ignore = "measurement: cargo test preview_conversion_cost -- --ignored --nocapture"]
+    fn preview_conversion_cost() {
+        let frame = nv12_gradient(1280, 720);
+        let start = Instant::now();
+        for _ in 0..200 {
+            std::hint::black_box(to_bgra(&frame));
+        }
+        eprintln!("new: {:.2} ms", start.elapsed().as_secs_f64() * 5.0);
+        let start = Instant::now();
+        for _ in 0..200 {
+            let lock = frame.lock_read().unwrap();
+            let sampler = Sampler::new(&frame, &lock).unwrap();
+            let mut out = vec![255u8; 1280 * 720 * 4];
+            for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [r, g, b] = sampler.rgb(i % 1280, i / 1280);
+                px[..3].copy_from_slice(&[b, g, r]);
+            }
+            std::hint::black_box(out);
+        }
+        eprintln!("old: {:.2} ms", start.elapsed().as_secs_f64() * 5.0);
+    }
+
     /// A 24-bit BMP of one color.
     fn bmp(w: u32, h: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
         let stride = (w * 3).div_ceil(4) * 4;
@@ -2187,6 +2430,58 @@ mod tests {
         let id = scene.sources[0].id;
         assert_eq!(comp.compose_at(&scene, 0, |_| None).len(), 1);
         assert_eq!(comp.native_sizes.get(&id), Some(&(w + pad, h + pad)));
+    }
+
+    /// Draws the scenes of a saved config, with sample chat messages and no
+    /// captures: `SCENES_CONFIG=config.json SCENES_PNG=folder`.
+    #[test]
+    #[ignore]
+    fn scenes_of_a_saved_config() {
+        let text = std::fs::read_to_string(std::env::var("SCENES_CONFIG").unwrap()).unwrap();
+        let config: crate::config::Config = serde_json::from_str(&text).unwrap();
+        let folder = std::env::var("SCENES_PNG").unwrap();
+        let message = |platform, key, name: &str, color, text: &str| crate::config::ChatMessage {
+            platform,
+            content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() },
+        };
+        use crate::config::Platform::{Kick, Twitch, YouTube};
+        let messages = Arc::new(vec![
+            message(Twitch, 1, "Persona_1", 0x6DB5F0, "Buenas, llegué temprano"),
+            message(YouTube, 2, "Persona 2", 0xFF9A2E, "Hoy se juega ranked?"),
+            message(Kick, 3, "persona3", 0x53FC18, "Saludos a todos, qué bien se ve el directo hoy"),
+        ]);
+        for (i, scene) in config.scenes.iter().enumerate() {
+            for canvas in crate::config::Canvas::ALL {
+                let (w, h) = config.canvas_size(canvas);
+                let mut comp = compositor(w, h);
+                let scene = scene.for_canvas(canvas);
+                comp.update_feeds(&messages, true);
+                let deadline = Instant::now() + std::time::Duration::from_secs(3);
+                let mut layers = Vec::new();
+                while Instant::now() < deadline {
+                    comp.update_feeds(&messages, true);
+                    layers = comp.compose_at(&scene, crate::config::now_ms(), |_| None);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                for source in scene.sources.iter().filter(|s| s.visible) {
+                    println!("{} {canvas:?}: {:?}", source.name, comp.native_sizes.get(&source.id));
+                }
+                let out = comp.render(&layers, Target::Preview(w, h)).unwrap();
+                let lock = out.lock_read().unwrap();
+                let (y, uv) = (lock.plane(0).unwrap(), lock.plane(1).unwrap());
+                let bgra: Vec<u8> = (0..(w * h) as usize)
+                    .flat_map(|p| {
+                        let (px, py) = (p % w as usize, p / w as usize);
+                        let luma = y.data[py * y.stride + px] as f32;
+                        let c = py / 2 * uv.stride + px / 2 * 2;
+                        let (u, v) = (uv.data[c] as f32 - 128.0, uv.data[c + 1] as f32 - 128.0);
+                        [luma + 1.772 * u, luma - 0.344 * u - 0.714 * v, luma + 1.402 * v, 255.0]
+                            .map(|c| c.clamp(0.0, 255.0) as u8)
+                    })
+                    .collect();
+                platform::wic::write_png(&format!("{folder}/escena{i}-{canvas:?}.png"), w, h, &bgra).unwrap();
+            }
+        }
     }
 
     #[test]

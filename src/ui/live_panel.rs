@@ -3,6 +3,7 @@
 
 use super::chat::{self, Chat};
 use super::kick::Kick;
+use super::kick_account::KickAccount;
 use super::main_view::MainView;
 use super::twitch::{Twitch, languages, lucide};
 use super::youtube::YouTube;
@@ -42,20 +43,22 @@ pub fn toggle_button(selected: bool) -> Button {
         .tooltip(tr("Panel de chat e información del stream", "Chat and stream info panel"))
 }
 
-/// A qué chats se envía lo que se escribe (si están los dos conectados).
+/// A qué chats se envía lo que se escribe (si hay varios conectados).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendTarget {
     All,
     Twitch,
     YouTube,
+    Kick,
 }
 
 impl SendTarget {
     fn label(self) -> &'static str {
         match self {
-            SendTarget::All => tr("Twitch y YouTube", "Twitch and YouTube"),
+            SendTarget::All => tr("Todos los chats", "All chats"),
             SendTarget::Twitch => tr("Sólo Twitch", "Twitch only"),
             SendTarget::YouTube => tr("Sólo YouTube", "YouTube only"),
+            SendTarget::Kick => tr("Sólo Kick", "Kick only"),
         }
     }
 }
@@ -81,6 +84,7 @@ pub struct LivePanel {
     twitch: Entity<Twitch>,
     youtube: Entity<YouTube>,
     kick: Entity<Kick>,
+    kick_account: Entity<KickAccount>,
     tab: usize,
     target: SendTarget,
     message: Entity<InputState>,
@@ -114,6 +118,7 @@ impl LivePanel {
         twitch: Entity<Twitch>,
         youtube: Entity<YouTube>,
         kick: Entity<Kick>,
+        kick_account: Entity<KickAccount>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -126,6 +131,7 @@ impl LivePanel {
             cx.observe(&chat, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
             cx.observe(&kick, |_, _, cx| cx.notify()),
+            cx.observe(&kick_account, |_, _, cx| cx.notify()),
             cx.observe_in(&twitch, window, |this: &mut Self, twitch, window, cx| {
                 this.sync_form(&twitch, window, cx);
                 cx.notify();
@@ -156,6 +162,7 @@ impl LivePanel {
             twitch: twitch.clone(),
             youtube,
             kick,
+            kick_account,
             tab: 0,
             target: SendTarget::All,
             message,
@@ -212,22 +219,22 @@ impl LivePanel {
         }
     }
 
-    /// (Twitch, YouTube): chats conectados a los que se puede escribir.
-    fn available(&self, cx: &App) -> (bool, bool) {
+    /// (Twitch, YouTube, Kick): chats conectados a los que se puede escribir.
+    fn available(&self, cx: &App) -> (bool, bool, bool) {
         let t = self.twitch.read(cx);
         let y = self.youtube.read(cx);
-        (t.user.is_some() && !t.expired, y.channel.is_some() && !y.expired)
+        (t.user.is_some() && !t.expired, y.channel.is_some() && !y.expired, self.kick_account.read(cx).can_write())
     }
 
-    /// (Twitch, YouTube): a dónde va el próximo mensaje según el selector.
-    fn targets(&self, cx: &App) -> (bool, bool) {
-        let (twitch, youtube) = self.available(cx);
+    /// (Twitch, YouTube, Kick): a dónde va el próximo mensaje según el selector.
+    fn targets(&self, cx: &App) -> (bool, bool, bool) {
+        let (twitch, youtube, kick) = self.available(cx);
         match self.target {
-            SendTarget::All => (twitch, youtube),
-            SendTarget::Twitch if twitch => (true, false),
-            SendTarget::YouTube if youtube => (false, true),
-            // El elegido ya no está conectado: se usa el que quede.
-            _ => (twitch, youtube),
+            SendTarget::Twitch if twitch => (true, false, false),
+            SendTarget::YouTube if youtube => (false, true, false),
+            SendTarget::Kick if kick => (false, false, true),
+            // Todos, o el elegido ya no está conectado: se usan los que queden.
+            _ => (twitch, youtube, kick),
         }
     }
 
@@ -236,7 +243,7 @@ impl LivePanel {
         if text.trim().is_empty() {
             return;
         }
-        let (to_twitch, to_youtube) = self.targets(cx);
+        let (to_twitch, to_youtube, to_kick) = self.targets(cx);
         let command = text.trim_start().starts_with('/');
         let mut sent = false;
         if to_twitch {
@@ -247,8 +254,11 @@ impl LivePanel {
         if to_youtube && !command {
             sent |= self.youtube.update(cx, |y, cx| y.send_message(&text, cx));
         }
-        if !to_twitch && !to_youtube {
-            self.chat.update(cx, |c, cx| c.push(chat::Line::Error(tr("Conecta Twitch o YouTube para escribir en el chat", "Connect Twitch or YouTube to write in the chat").into()), cx));
+        if to_kick && !command {
+            sent |= self.kick_account.update(cx, |k, cx| k.send_message(&text, cx));
+        }
+        if !to_twitch && !to_youtube && !to_kick {
+            self.chat.update(cx, |c, cx| c.push(chat::Line::Error(tr("Conecta Twitch, YouTube o Kick para escribir en el chat", "Connect Twitch, YouTube or Kick to write in the chat").into()), cx));
         }
         if sent {
             self.message.update(cx, |s, cx| s.set_value("", window, cx));
@@ -386,6 +396,13 @@ impl LivePanel {
                 KickStatus::Error(error) => statuses.push((Platform::Kick, error.clone(), palette::warn())),
             }
         }
+        if self.kick_account.read(cx).needs_chat_permission() {
+            statuses.push((
+                Platform::Kick,
+                tr("Para escribir, vuelve a conectar en Ajustes → Emisión", "To write, reconnect in Settings → Stream").into(),
+                muted,
+            ));
+        }
         statuses
     }
 
@@ -404,9 +421,10 @@ impl LivePanel {
             .collect();
         let rows = alert_rows.clone();
         let scroller_state = c.scroller.clone();
-        let (twitch_ok, youtube_ok) = self.available(cx);
+        let (twitch_ok, youtube_ok, kick_ok) = self.available(cx);
         let writable = (twitch_ok && self.twitch.read(cx).chat_status == ChatStatus::Connected)
-            || (youtube_ok && self.youtube.read(cx).is_live());
+            || (youtube_ok && self.youtube.read(cx).is_live())
+            || kick_ok;
         let (weak_chat, weak_twitch) = (self.chat.downgrade(), self.twitch.downgrade());
         let scroller = MessageScroller::new("live-chat", scroller_state, move |ix, _, cx| {
             let (Some(chat), Some(twitch)) = (weak_chat.upgrade(), weak_twitch.upgrade()) else {
@@ -547,19 +565,26 @@ impl LivePanel {
             )
     }
 
-    /// Selector de destino del mensaje, sólo con Twitch y YouTube conectados a la vez.
+    /// Selector de destino del mensaje, sólo con varios chats conectados a la vez.
     fn target_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (twitch, youtube) = self.available(cx);
-        if !(twitch && youtube) {
+        let (twitch, youtube, kick) = self.available(cx);
+        let options: Vec<SendTarget> = [(twitch, SendTarget::Twitch), (youtube, SendTarget::YouTube), (kick, SendTarget::Kick)]
+            .into_iter()
+            .filter_map(|(ok, target)| ok.then_some(target))
+            .collect();
+        if options.len() < 2 {
             return None;
         }
+        let (to_twitch, to_youtube, to_kick) = self.targets(cx);
         let muted = cx.theme().muted_foreground;
         let logos = h_flex()
             .gap_0p5()
-            .when(self.target != SendTarget::YouTube, |el| el.child(super::platform_logo_sized(Platform::Twitch, 14., muted)))
-            .when(self.target != SendTarget::Twitch, |el| el.child(super::platform_logo_sized(Platform::YouTube, 14., muted)));
+            .when(to_twitch, |el| el.child(super::platform_logo_sized(Platform::Twitch, 14., muted)))
+            .when(to_youtube, |el| el.child(super::platform_logo_sized(Platform::YouTube, 14., muted)))
+            .when(to_kick, |el| el.child(super::platform_logo_sized(Platform::Kick, 14., muted)));
         let weak = cx.entity().downgrade();
-        let current = self.target;
+        // Si el elegido se desconectó, se envía a todos: que el menú lo diga.
+        let current = if options.contains(&self.target) { self.target } else { SendTarget::All };
         Some(
             Button::new("chat-target")
                 .ghost()
@@ -567,7 +592,7 @@ impl LivePanel {
                 .child(logos)
                 .tooltip(trf!("Enviar a: {}", "Send to: {}", current.label()))
                 .dropdown_menu(move |mut menu, _, _| {
-                    for target in [SendTarget::All, SendTarget::Twitch, SendTarget::YouTube] {
+                    for target in std::iter::once(SendTarget::All).chain(options.iter().copied()) {
                         let weak = weak.clone();
                         menu = menu.item(PopupMenuItem::new(target.label()).checked(target == current).on_click(move |_, _, cx| {
                             weak.update(cx, |this, cx| {
@@ -1430,8 +1455,19 @@ mod tests {
             assert!([Platform::Twitch, Platform::YouTube].iter().all(|p| feed.iter().any(|m| m.platform == *p)));
             assert!(feed.iter().all(|m| m.content.key != deleted) && feed.is_sorted_by_key(|m| m.content.key));
         });
-        // Los dos conectados: aparece el selector de destino.
-        assert!(panel.read_with(cx, |p, cx| p.available(cx) == (true, true)));
+        // Varios conectados: aparece el selector de destino.
+        assert!(panel.read_with(cx, |p, cx| p.available(cx) == (true, true, false)));
+        let kick = main.read_with(cx, |m, _| m.kick_account.clone());
+        kick.update(cx, |k, cx| k.fake_session(cx));
+        panel.update(cx, |p, cx| {
+            assert_eq!(p.targets(cx), (true, true, true));
+            p.target = SendTarget::Kick;
+            assert_eq!(p.targets(cx), (false, false, true));
+        });
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        // Al desconectar Kick, el mensaje vuelve a ir a los que quedan.
+        kick.update(cx, |k, cx| k.logout(cx));
+        assert_eq!(panel.read_with(cx, |p, cx| p.targets(cx)), (true, true, false));
 
         // Mostrar un mensaje en el directo añade la fuente «Chat individual» a la escena.
         let key = chat.read_with(cx, |c, _| c.lines()[1].key);

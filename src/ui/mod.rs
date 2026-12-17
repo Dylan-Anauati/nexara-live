@@ -11,6 +11,7 @@ macro_rules! primary {
 mod about;
 mod activity;
 mod alerts;
+mod bot;
 mod clipboard;
 mod dialogs;
 mod floating;

@@ -8,6 +8,7 @@
 //!   o de la interfaz no se puede reparar, sólo avisar.
 
 use super::audio::SAMPLE_RATE;
+use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 
 const CHANNELS: usize = 2;
@@ -171,6 +172,43 @@ impl VoiceChain {
     }
 }
 
+/// Reducción de ruido con RNNoise: una red pequeña, entrenada con voces, que
+/// trabaja en la CPU. Mezcla los dos canales (es un micrófono) y retrasa la voz
+/// 20 ms: un bloque suyo y otro de solape.
+pub struct Denoiser {
+    state: Box<DenoiseState<'static>>,
+    input: Vec<f32>,
+    output: VecDeque<f32>,
+}
+
+impl Default for Denoiser {
+    fn default() -> Self {
+        Self {
+            state: DenoiseState::new(),
+            input: Vec::with_capacity(DenoiseState::FRAME_SIZE),
+            output: VecDeque::from(vec![0.0; DenoiseState::FRAME_SIZE]),
+        }
+    }
+}
+
+impl Denoiser {
+    /// RNNoise trabaja con la escala de un entero de 16 bits.
+    const SCALE: f32 = 32768.0;
+
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+        for frame in frames {
+            self.input.push((frame[0] + frame[1]) / 2.0 * Self::SCALE);
+            if self.input.len() == DenoiseState::FRAME_SIZE {
+                let mut clean = [0.0; DenoiseState::FRAME_SIZE];
+                self.state.process_frame(&mut clean, &self.input);
+                self.input.clear();
+                self.output.extend(clean);
+            }
+            *frame = [self.output.pop_front().unwrap_or(0.0) / Self::SCALE; CHANNELS];
+        }
+    }
+}
+
 /// Cuenta los recortes de la señal tal como llega del dispositivo.
 #[derive(Clone, Copy, Default)]
 pub struct ClipDetector {
@@ -301,6 +339,25 @@ mod tests {
 
     fn rms(frames: &[[f32; 2]]) -> f32 {
         (frames.iter().map(|f| f[0] * f[0]).sum::<f32>() / frames.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn the_denoiser_silences_steady_noise() {
+        // Un ventilador: ruido grave a unos -40 dBFS.
+        let (mut seed, mut low) = (1u32, 0f32);
+        let mut noise: Vec<[f32; 2]> = (0..SAMPLE_RATE as usize * 3)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                low = low * 0.98 + (seed as f32 / u32::MAX as f32 - 0.5) * 0.006;
+                [low; 2]
+            })
+            .collect();
+        let before = rms(&noise);
+        let mut denoiser = Denoiser::default();
+        // En bloques que no son múltiplos de los de RNNoise.
+        noise.chunks_mut(1024).for_each(|part| denoiser.process(part));
+        let after = rms(&noise[96_000..]);
+        assert!(after < before * 0.05, "{before} -> {after}");
     }
 
     #[test]

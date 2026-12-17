@@ -141,7 +141,7 @@ struct Output {
     stop: Arc<AtomicBool>,
     /// Paquetes de vídeo que admite la cola (el audio no tiene límite: ver `push`).
     capacity: usize,
-    /// Audio que recibe (ver `flv::audio_track`).
+    /// Audio que recibe (ver `flv::audio_variant`).
     audio_track: u8,
 }
 
@@ -277,7 +277,8 @@ impl Broadcaster {
                 status.set(DestState::Failed(trf!("No se pudo iniciar el envío: {e}", "Could not start sending: {e}")));
             }
         }
-        self.outputs.push(Output { tx, rx, status, stop, capacity, audio_track: flv::audio_track(dest.platform.audio_rate()) });
+        let audio_track = flv::audio_variant(dest.platform.audio_rate(), dest.no_music);
+        self.outputs.push(Output { tx, rx, status, stop, capacity, audio_track });
     }
 
     /// Deja de enviar a un destino (el cierre de red sigue en segundo plano).

@@ -9,7 +9,7 @@ use super::palette;
 use crate::config::{LiveInfo, Platform};
 use crate::i18n::tr;
 use crate::twitch::api::Category;
-use crate::youtube::api::BroadcastInfo;
+use crate::youtube::api::{BroadcastInfo, latency_for};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -359,7 +359,13 @@ impl GoLive {
         }
         if !self.youtube_keys.is_empty() {
             let keys = self.youtube_keys.clone();
-            let info = BroadcastInfo { title, category_id: self.youtube_category.clone(), privacy: self.privacy.clone() };
+            let size = self.main.read_with(cx, |m, _| m.config.youtube_size()).unwrap_or((1920, 1080));
+            let info = BroadcastInfo {
+                title,
+                category_id: self.youtube_category.clone(),
+                privacy: self.privacy.clone(),
+                latency: latency_for(size),
+            };
             jobs.push(("YouTube", self.youtube.update(cx, |y, cx| y.apply_info(keys, info, cx))));
         }
         self.busy = true;

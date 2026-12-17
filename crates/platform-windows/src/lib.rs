@@ -23,6 +23,7 @@ pub mod process;
 pub mod sound;
 pub mod speech;
 pub mod text;
+pub mod virtual_camera;
 pub mod wasapi;
 pub mod web;
 pub mod wic;

@@ -1,7 +1,7 @@
 //! Deshacer y rehacer, copiar y pegar, y columnas redimensionables del panel inferior.
 
 use super::{frame, open, test_config};
-use crate::config::{MouseAction, MouseBinding, SourceKind};
+use crate::config::{MouseAction, MouseBinding, Platform, SourceKind};
 use crate::ui::main_view::Shell;
 use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
 
@@ -132,6 +132,138 @@ fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
     let saved = main.read_with(cx, |m, _| m.config.ui.dock_columns.clone());
     assert_eq!(saved[0], 140., "{saved:?}");
     main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Los chats llegan al bot, que los contesta y pone al día el texto en pantalla;
+/// lo que se guarda en la escena sigue siendo la plantilla.
+#[gpui_kit::test]
+fn the_bot_listens_to_the_chat_and_texts_follow_the_stream(cx: &mut TestAppContext) {
+    use super::super::activity::Entry;
+    use super::super::chat::{Line, Message};
+    let dir = tempfile::tempdir().unwrap();
+    crate::config::use_test_dir(dir.path().to_path_buf());
+    let (_, main) = open(cx);
+    let template = "Último: {ultimo_seguidor} · faltan {faltan_seguidores:5}";
+    let (chat, activity, bot) = main.update(cx, |m, cx| {
+        m.config.bot.enabled = true;
+        m.config.bot.block_links = true;
+        m.add_source("Meta".into(), SourceKind::Text { text: template.into(), size: 48., rgb: 0 }, cx);
+        (m.chat.clone(), m.activity.clone(), m.bot.clone())
+    });
+    activity.update(cx, |a, cx| a.push([Entry::follow(Platform::Kick, "ana".into())], cx));
+    let texts = |scene: &crate::config::Scene| -> Vec<String> {
+        scene.sources.iter().filter_map(|s| if let SourceKind::Text { text, .. } = &s.kind { Some(text.clone()) } else { None }).collect()
+    };
+    main.read_with(cx, |m, _| {
+        assert!(texts(m.config.active_scene()).contains(&template.to_string()));
+        assert!(texts(&m.engine.scene()).contains(&"Último: ana · faltan 4".to_string()));
+    });
+    let message = |id: &str, text: &str| {
+        Line::Message(Message {
+            platform: Platform::Kick,
+            id: id.into(),
+            author: "1".into(),
+            name: "luis".into(),
+            color: None,
+            text: text.into(),
+            action: false,
+            badges: Vec::new(),
+            label: None,
+            super_chat: None,
+            emotes: Vec::new(),
+            avatar: None,
+        })
+    };
+    bot.update(cx, |b, cx| b.open_raffle(cx));
+    chat.update(cx, |c, cx| c.push_history([message("viejo", "!participar")], cx));
+    bot.read_with(cx, |b, _| assert_eq!(b.brain.raffle.len(), 0, "los de antes de conectarse no cuentan"));
+    chat.update(cx, |c, cx| c.push_batch([message("a", "!participar"), message("b", "entra en malo.com")], cx));
+    bot.read_with(cx, |b, _| assert_eq!(b.brain.raffle.len(), 1));
+    chat.read_with(cx, |c, _| {
+        let deleted: Vec<&str> =
+            c.lines().iter().filter(|l| l.deleted).filter_map(|l| if let Line::Message(m) = &l.line { Some(&*m.id) } else { None }).collect();
+        assert_eq!(deleted, ["b"]);
+    });
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Las órdenes de fuera (la red se prueba en `control`).
+#[gpui_kit::test]
+fn orders_from_other_programs_are_carried_out(cx: &mut TestAppContext) {
+    use crate::control::Order;
+    let (handle, main) = open(cx);
+    let first = main.update(cx, |m, cx| {
+        let first = m.config.active_scene;
+        m.add_scene(cx);
+        m.config.scenes[0].name = "Sólo cámara".into();
+        m.config.control.port = 0;
+        m.set_control(true, cx);
+        assert_eq!((m.control_error.clone(), m.config.control.key.len()), (None, 32));
+        first
+    });
+    let mut run = |order: Order| {
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.run_order(order, window, cx))).unwrap()
+    };
+    let answer = run(Order::Scene("sólo CÁMARA".into())).unwrap();
+    assert!(answer.contains(r#""al_aire":"Sólo cámara""#) && answer.contains(r#""directo":false"#), "{answer}");
+    assert_eq!(run(Order::Scene("no existe".into())), None);
+    // Pedir que pare lo que no está en marcha no lo enciende.
+    assert!(run(Order::Stream(false)).unwrap().contains(r#""directo":false"#));
+    assert!(run(Order::Record(false)).unwrap().contains(r#""grabando":false"#));
+    main.update(cx, |m, cx| {
+        assert_eq!(m.config.active_scene, first);
+        m.set_control(false, cx);
+        m.engine.shutdown();
+    });
+}
+
+/// Modo estudio: ni cambiar de escena ni editarla sale hasta pasarla al directo.
+#[gpui_kit::test]
+fn studio_mode_keeps_edits_off_air(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    main.update(cx, |m, cx| {
+        let first = m.config.active_scene;
+        m.toggle_studio(cx);
+        m.add_scene(cx);
+        let second = m.config.active_scene;
+        assert_eq!(m.engine.scene().id, first, "cambiar de escena no la saca");
+        let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0xFF }, cx);
+        m.run_mouse_action(MouseAction::GoOnAir, cx);
+        assert_eq!((m.engine.scene().id, m.engine.scene().sources.len()), (second, 1));
+        m.source_mut(id).unwrap().visible = false;
+        m.scene_changed(cx);
+        assert!(m.engine.scene().sources[0].visible, "ni editar la que está al aire");
+    });
+    frame_of(handle, cx);
+    main.update(cx, |m, cx| {
+        let on_air = m.engine.scene().id;
+        m.step_scene(1, cx);
+        assert_ne!(m.config.active_scene, on_air);
+        m.toggle_studio(cx);
+        assert_eq!((m.config.active_scene, m.engine.scene().id), (on_air, on_air), "al salir sigue la misma al aire");
+        assert!(!m.engine.scene().sources[0].visible, "y ya con lo editado");
+        m.engine.shutdown();
+    });
+}
+
+fn frame_of(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+}
+
+#[gpui_kit::test]
+fn programs_get_their_own_volume(cx: &mut TestAppContext) {
+    let (_, main) = open(cx);
+    main.update(cx, |m, cx| {
+        m.set_app_volume("Discord.exe", Some(1.0), cx);
+        m.set_app_volume("discord.exe", Some(0.3), cx);
+        m.config.set_music_app("Spotify.exe".into());
+        assert_eq!(m.config.audio.app_volumes.len(), 1);
+        assert_eq!(m.config.audio.app_volumes[0].volume, 0.3);
+        assert_eq!(m.config.audio.apart(), ["Spotify.exe", "Discord.exe"]);
+        m.set_app_volume("Discord.exe", None, cx);
+        assert!(m.config.audio.app_volumes.is_empty());
+        m.engine.shutdown();
+    });
 }
 
 #[gpui_kit::test]

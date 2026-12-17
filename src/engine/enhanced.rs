@@ -89,12 +89,51 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
     plan(config, key, canvases)
 }
 
+/// La GPU que codifica: según ella decide Twitch las calidades.
+#[cfg(windows)]
+fn gpu_info() -> serde_json::Value {
+    match platform::d3d::shared().and_then(|gpu| gpu.adapter_info()) {
+        Some(gpu) => json!([{
+            "model": gpu.name,
+            "vendor_id": gpu.vendor_id,
+            "device_id": gpu.device_id,
+            "dedicated_video_memory": gpu.dedicated_memory,
+            "shared_system_memory": gpu.shared_memory,
+            "driver_version": gpu.driver_version,
+        }]),
+        None => json!([]),
+    }
+}
+
+/// Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
+#[cfg(target_os = "macos")]
+fn gpu_info() -> serde_json::Value {
+    json!([{
+        "model": sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into()),
+        "vendor_id": 0x106b,
+        "device_id": 0,
+        "dedicated_video_memory": 0,
+        "shared_system_memory": 0,
+        "driver_version": null,
+    }])
+}
+
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
+    let gpu = gpu_info();
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
     #[cfg(windows)]
-    let (os_version_string, release) = (String::from("Windows"), "windows");
+    let system = platform::process::windows_build().map_or(serde_json::Value::Null, |w| json!({
+        "version": "10.0",
+        "name": "Windows",
+        "build": w.build,
+        "release": w.release,
+        "revision": w.revision.to_string(),
+        "bits": 64,
+        "arm": cfg!(target_arch = "aarch64"),
+        "armEmulation": false,
+    }));
     #[cfg(target_os = "macos")]
     let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
@@ -106,6 +145,17 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             _ => "unknown",
         };
         (info.operatingSystemVersionString().to_string(), release)
+    });
+    #[cfg(target_os = "macos")]
+    let system = json!({
+        "version": os_version_string,
+        "name": "macOS",
+        "build": 0,
+        "release": release,
+        "revision": "",
+        "bits": 64,
+        "arm": cfg!(target_arch = "aarch64"),
+        "armEmulation": false,
     });
     json!({
         "service": "IVS",
@@ -125,25 +175,8 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             },
             "memory": { "total": total, "free": free },
             "gaming_features": null,
-            "system": {
-                "version": os_version_string,
-                "name": "macOS",
-                "build": 0,
-                "release": release,
-                "revision": "",
-                "bits": 64,
-                "arm": cfg!(target_arch = "aarch64"),
-                "armEmulation": false,
-            },
-            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
-            "gpu": [{
-                "model": cpu,
-                "vendor_id": 0x106b,
-                "device_id": 0,
-                "dedicated_video_memory": 0,
-                "shared_system_memory": 0,
-                "driver_version": null,
-            }],
+            "system": system,
+            "gpu": gpu,
         },
         "preferences": {
             "maximum_aggregate_bitrate": null,
@@ -322,10 +355,19 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     Ok(Plan { server: server.to_string(), key, tracks, warning })
 }
 
-/// Tipo de codificador que pide Twitch → el de VideoToolbox equivalente. Sólo los de
-/// VideoToolbox (o el códec a secas): un x264 no se puede cumplir por hardware.
+/// Tipo de codificador que pide Twitch → el equivalente aquí. Sólo los de
+/// hardware (o el códec a secas): un x264 no se puede cumplir, ni AV1.
 fn encoder_kind(requested: &str) -> Option<EncoderKind> {
     let t = requested.to_ascii_lowercase();
+    // Los nombres de OBS en Windows: `obs_nvenc_hevc_tex`, `h264_texture_amf`,
+    // `obs_qsv11_v2` (éste, H.264 sin decirlo).
+    if ["nvenc", "amf", "qsv"].iter().any(|vendor| t.contains(vendor)) {
+        return match () {
+            _ if t.contains("av1") => None,
+            _ if t.contains("hevc") || t.contains("h265") => Some(EncoderKind::HevcHardware),
+            _ => Some(EncoderKind::H264Hardware),
+        };
+    }
     let codec = match t.strip_prefix("com.apple.videotoolbox.videoencoder.") {
         Some(rest) => rest.rsplit('.').next().unwrap_or_default(),
         None => t.as_str(),
@@ -521,6 +563,37 @@ mod tests {
         let mut config: Config = serde_json::from_str(DUAL).unwrap();
         config.encoder_configurations[0].kind = "obs_x264".into();
         assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware de VideoToolbox");
+    }
+
+    #[test]
+    fn entiende_los_codificadores_de_windows() {
+        for (name, kind) in [
+            ("obs_nvenc_h264_tex", Some(EncoderKind::H264Hardware)),
+            ("jim_nvenc", Some(EncoderKind::H264Hardware)),
+            ("obs_nvenc_hevc_tex", Some(EncoderKind::HevcHardware)),
+            ("h265_texture_amf", Some(EncoderKind::HevcHardware)),
+            ("obs_qsv11_v2", Some(EncoderKind::H264Hardware)),
+            ("obs_nvenc_av1_tex", None),
+            ("obs_x264", None),
+        ] {
+            assert_eq!(encoder_kind(name), kind, "{name}");
+        }
+    }
+
+    /// Twitch elige las calidades según la GPU: tiene que ser la de verdad.
+    #[cfg(windows)]
+    #[test]
+    fn describe_este_equipo_y_no_una_mac() {
+        let body = post_body("k", &canvases());
+        let caps = &body["capabilities"];
+        assert_eq!(caps["system"]["name"], "Windows");
+        assert!(caps["system"]["build"].as_u64().unwrap() > 10_000);
+        assert!(caps["cpu"]["physical_cores"].as_u64() <= caps["cpu"]["logical_cores"].as_u64());
+        if let Some(gpu) = caps["gpu"].get(0) {
+            assert_ne!(gpu["vendor_id"], 0x106b);
+            assert!(!gpu["model"].as_str().unwrap().is_empty());
+        }
+        println!("{caps:#}");
     }
 
     #[test]

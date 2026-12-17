@@ -116,6 +116,7 @@ impl YouTube {
                 member: !moderator,
                 verified: false,
                 avatar: String::new(),
+                old: false,
             })
         };
         self.on_event(message("y1", "Laura", "¡Hola desde YouTube!", None, true), cx);
@@ -501,7 +502,12 @@ impl YouTube {
                         what: format!("Super Chat · {amount}"),
                         note: message.text.clone(),
                     }));
-                    lines.push(Line::Message(to_message(message)));
+                    if message.old {
+                        flush(&self.chat, &mut lines, cx);
+                        self.chat.update(cx, |c, cx| c.push_history([Line::Message(to_message(message))], cx));
+                    } else {
+                        lines.push(Line::Message(to_message(message)));
+                    }
                 }
                 Event::Member { name, text, gift } => {
                     lines.push(Line::Notice(format!("YouTube · {name}: {text}")));
@@ -533,6 +539,19 @@ impl YouTube {
         if let Some(main) = self.main.upgrade() {
             main.update(cx, |m, cx| m.set_viewers(Platform::YouTube, viewers, cx));
         }
+    }
+
+    /// Borra un mensaje del chat (el bot, por spam).
+    pub fn delete_message(&self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let Err(e) = blocking(move || client.delete_message(&id)).await else { return };
+            this.update(cx, |this, cx| {
+                this.push(Line::Error(trf!("YouTube: no se pudo borrar el mensaje ({e:#})", "YouTube: couldn't delete the message ({e:#})")), cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Envía un mensaje al chat del directo activo. Aparece al confirmarlo YouTube.

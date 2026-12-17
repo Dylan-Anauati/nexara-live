@@ -1,0 +1,656 @@
+//! El bot con la app: escucha los tres chats, envía y borra lo que decide
+//! `crate::bot`, pone al día los datos que se pueden escribir en pantalla y
+//! pinta Ajustes → Bot.
+
+use super::activity::{Activity, Entry, Kind};
+use super::chat::{Badge, Chat, Incoming, Line, Message};
+use super::main_view::MainView;
+use super::settings::{footnote, group, row};
+use crate::bot::{Action, Brain, CHATS, Viewer, fill};
+use crate::config::{BotCommand, BotReward, BotSettings, BotTimer, Config, Platform};
+use crate::i18n::tr;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Cada cuántos segundos se guardan los puntos, si han cambiado.
+const SAVE_EVERY: u32 = 30;
+
+/// Lo ocurrido en el directo que se puede escribir en pantalla o en el chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Values {
+    last: HashMap<&'static str, String>,
+    followers: u64,
+    subs: u64,
+    viewers: u64,
+}
+
+impl Values {
+    fn add(&mut self, entry: &Entry) {
+        let name = match entry.kind {
+            Kind::Follow => {
+                self.followers += 1;
+                "ultimo_seguidor"
+            }
+            Kind::Subscription | Kind::Resubscription => {
+                self.subs += 1;
+                "ultimo_sub"
+            }
+            Kind::Gift => "ultimo_regalo",
+            Kind::Money => "ultima_donacion",
+            Kind::Raid => "ultima_raid",
+        };
+        if !entry.who.is_empty() {
+            self.last.insert(name, entry.who.clone());
+        }
+    }
+
+    /// El valor de `{nombre}`, o `None` si no es uno de los conocidos.
+    pub fn get(&self, name: &str) -> Option<String> {
+        if let Some((name, goal)) = name.split_once(':') {
+            let goal: u64 = goal.trim().parse().ok()?;
+            return match name.trim() {
+                "faltan_seguidores" => Some(goal.saturating_sub(self.followers).to_string()),
+                "faltan_subs" => Some(goal.saturating_sub(self.subs).to_string()),
+                _ => None,
+            };
+        }
+        match name {
+            "seguidores" => Some(self.followers.to_string()),
+            "subs" => Some(self.subs.to_string()),
+            "espectadores" => Some(self.viewers.to_string()),
+            "ultimo_seguidor" | "ultimo_sub" | "ultimo_regalo" | "ultima_donacion" | "ultima_raid" => {
+                Some(self.last.get(name).cloned().unwrap_or_else(|| "—".into()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn fill(&self, text: &str) -> String {
+        fill(text, |name| self.get(name))
+    }
+}
+
+pub struct Bot {
+    main: WeakEntity<MainView>,
+    chat: Entity<Chat>,
+    pub brain: Brain,
+    started: Instant,
+    was_live: bool,
+    ticks: u32,
+    _subs: [Subscription; 3],
+}
+
+/// Los puntos, junto a la configuración.
+fn points_path() -> PathBuf {
+    Config::path().with_file_name("puntos.json")
+}
+
+fn load_points(path: &std::path::Path) -> HashMap<String, Viewer> {
+    let Ok(data) = std::fs::read(path) else { return HashMap::new() };
+    serde_json::from_slice(&data).unwrap_or_else(|e| {
+        // No se pisa: puede tener arreglo a mano.
+        log::warn!("No se pudieron leer los puntos: {e}");
+        let _ = std::fs::rename(path, path.with_extension("json.roto"));
+        HashMap::new()
+    })
+}
+
+fn save_points(path: &std::path::Path, viewers: &HashMap<String, Viewer>) -> std::io::Result<()> {
+    let data = serde_json::to_vec(viewers).map_err(std::io::Error::other)?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, data)?;
+    std::fs::rename(temp, path)
+}
+
+impl Bot {
+    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>, activity: &Entity<Activity>, cx: &mut Context<Self>) -> Self {
+        let path = points_path();
+        let last_save = path.clone();
+        let subs = [
+            cx.subscribe(&chat, |this: &mut Self, _, ev: &Incoming, cx| this.on_messages(&ev.0, cx)),
+            cx.subscribe(activity, |this: &mut Self, _, entries: &Vec<Entry>, cx| {
+                this.update_values(cx, |values| entries.iter().for_each(|e| values.add(e)));
+            }),
+            // Al cerrar, lo ganado desde el último guardado.
+            cx.on_release(move |this, _| {
+                if this.brain.dirty {
+                    let _ = save_points(&last_save, &this.brain.viewers);
+                }
+            }),
+        ];
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mut brain = Brain::default();
+        brain.viewers = load_points(&path);
+        Self { main, chat, brain, started: Instant::now(), was_live: false, ticks: 0, _subs: subs }
+    }
+
+    fn now(&self) -> u64 {
+        // Nunca 0: es «todavía no» en los plazos.
+        self.started.elapsed().as_millis() as u64 + 1
+    }
+
+    fn update_values(&self, cx: &mut App, change: impl FnOnce(&mut Values)) {
+        let Some(main) = self.main.upgrade() else { return };
+        let mut values = main.read(cx).values.clone();
+        change(&mut values);
+        if values != main.read(cx).values {
+            main.update(cx, |m, cx| m.set_values(values, cx));
+        }
+    }
+
+    fn on_messages(&mut self, messages: &[Message], cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let m = main.read(cx);
+        let (settings, live, values) = (m.config.bot.clone(), m.engine.is_streaming(), m.values.clone());
+        if !settings.enabled {
+            return;
+        }
+        let now = self.now();
+        for message in messages {
+            let trusted = message.badges.iter().any(|badge| match badge {
+                Badge::Owner | Badge::Moderator => true,
+                Badge::Twitch((set, _)) => matches!(set.as_str(), "broadcaster" | "moderator" | "lead_moderator" | "vip"),
+                _ => false,
+            });
+            let incoming = crate::bot::Incoming {
+                platform: message.platform,
+                author: &message.author,
+                name: &message.name,
+                text: &message.text,
+                trusted,
+            };
+            let actions = self.brain.on_message(&settings, incoming, now, live, &|name| values.get(name));
+            for action in actions {
+                match action {
+                    Action::Remove(reason) => self.remove(message, reason, cx),
+                    other => self.act(other, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let m = main.read(cx);
+        let live = m.engine.is_streaming();
+        let viewers = [m.viewers.twitch, m.viewers.youtube, m.viewers.kick].into_iter().flatten().sum();
+        let fresh = live && !self.was_live;
+        self.was_live = live;
+        self.update_values(cx, |values| {
+            if fresh {
+                (values.followers, values.subs) = (0, 0);
+            }
+            values.viewers = viewers;
+        });
+        let m = main.read(cx);
+        let (settings, values) = (m.config.bot.clone(), m.values.clone());
+        let open = self.open_chats(cx);
+        let actions = self.brain.tick(&settings, &open, self.now(), live, &|name| values.get(name));
+        actions.into_iter().for_each(|a| self.act(a, cx));
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(SAVE_EVERY) && std::mem::take(&mut self.brain.dirty) {
+            let viewers = self.brain.viewers.clone();
+            let path = points_path();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = save_points(&path, &viewers) {
+                        log::warn!("No se pudieron guardar los puntos: {e}");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    /// Los chats en los que se puede escribir ahora.
+    fn open_chats(&self, cx: &App) -> Vec<Platform> {
+        let Some(main) = self.main.upgrade() else { return Vec::new() };
+        let m = main.read(cx);
+        CHATS
+            .into_iter()
+            .filter(|platform| match platform {
+                Platform::Twitch => m.twitch.read(cx).can_write(),
+                Platform::YouTube => m.youtube.read(cx).is_live(),
+                _ => m.kick_account.read(cx).can_write(),
+            })
+            .collect()
+    }
+
+    fn act(&self, action: Action, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        match action {
+            Action::Say { platform, text } => {
+                let m = main.read(cx);
+                let (twitch, youtube, kick) = (m.twitch.clone(), m.youtube.clone(), m.kick_account.clone());
+                // Como texto, nunca como comando: una respuesta no puede expulsar a nadie.
+                match platform {
+                    Platform::Twitch => twitch.update(cx, |t, cx| t.say(&text, cx)),
+                    Platform::YouTube => youtube.update(cx, |y, cx| y.is_live() && y.send_message(&text, cx)),
+                    _ => kick.update(cx, |k, cx| k.send_message(&text, cx)),
+                };
+            }
+            Action::Tell(text) => self.chat.update(cx, |c, cx| c.push(Line::Notice(format!("Bot · {text}")), cx)),
+            Action::Remove(_) => {}
+        }
+    }
+
+    /// Quita un mensaje del chat en pantalla y, donde se puede, de la plataforma.
+    fn remove(&self, message: &Message, reason: &str, cx: &mut Context<Self>) {
+        let (platform, id) = (message.platform, message.id.clone());
+        let (name, place) = (&message.name, platform.label());
+        let notice = trf!(
+            "Bot · {place}: borrado un mensaje de {name} ({reason})",
+            "Bot · {place}: removed a message from {name} ({reason})"
+        );
+        self.chat.update(cx, |c, cx| {
+            c.mark_deleted(|m| m.platform == platform && m.id == id, cx);
+            c.push(Line::Notice(notice), cx);
+        });
+        let Some(main) = self.main.upgrade() else { return };
+        let m = main.read(cx);
+        let (twitch, youtube) = (m.twitch.clone(), m.youtube.clone());
+        match platform {
+            Platform::Twitch => twitch.update(cx, |t, cx| t.delete_message(id, cx)),
+            Platform::YouTube => youtube.update(cx, |y, cx| y.delete_message(id, cx)),
+            // Kick: NEXARA no tiene permiso de moderación.
+            _ => {}
+        }
+    }
+
+    pub fn open_raffle(&mut self, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let settings = main.read(cx).config.bot.clone();
+        let open = self.open_chats(cx);
+        let actions = self.brain.open_raffle(&settings, &open, self.now());
+        actions.into_iter().for_each(|a| self.act(a, cx));
+        cx.notify();
+    }
+
+    pub fn draw_raffle(&mut self, cx: &mut Context<Self>) {
+        let mut random = [0; 8];
+        if getrandom::fill(&mut random).is_err() {
+            return;
+        }
+        let open = self.open_chats(cx);
+        if let Some(actions) = self.brain.draw(u64::from_le_bytes(random), &open, self.now()) {
+            actions.into_iter().for_each(|a| self.act(a, cx));
+        }
+        cx.notify();
+    }
+}
+
+type Fields = [Entity<InputState>; 2];
+type AddFn = fn(&mut BotSettings, String, String) -> bool;
+
+/// Ajustes → Bot.
+pub struct BotForm {
+    main: Entity<MainView>,
+    command: Fields,
+    timer: Fields,
+    reward: Fields,
+    blocked: Entity<InputState>,
+    word: Entity<InputState>,
+    _subs: Vec<Subscription>,
+}
+
+impl BotForm {
+    pub fn new(main: Entity<MainView>, bot: &Entity<Bot>, saved: BotSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut input = |value: String, placeholder: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder))
+        };
+        let command = [
+            input(String::new(), tr("redes", "socials")),
+            input(String::new(), tr("{usuario}, sígueme en Instagram: …", "{usuario}, follow me on Instagram: …")),
+        ];
+        let timer = [
+            input("15".into(), "15"),
+            input(String::new(), tr("¡Sígueme para no perderte el próximo directo!", "Follow so you don't miss the next stream!")),
+        ];
+        let reward = [input(String::new(), tr("Elegir mapa", "Pick the map")), input(String::new(), "500")];
+        let blocked = input(saved.blocked_words, tr("separadas por comas", "separated by commas"));
+        let word = input(saved.raffle_word, "!participar");
+        let mut subs = vec![cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(bot, |_, _, cx| cx.notify())];
+        let fields: [(&Entity<InputState>, fn(&mut BotSettings, String)); 2] = [
+            (&blocked, |s, v| s.blocked_words = v),
+            (&word, |s, v| {
+                // Una sola palabra: se compara con la primera del mensaje.
+                if !v.is_empty() && !v.contains(char::is_whitespace) {
+                    s.raffle_word = v;
+                }
+            }),
+        ];
+        for (state, set) in fields {
+            subs.push(cx.subscribe(state, move |this: &mut Self, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let value = state.read(cx).value().trim().to_string();
+                    this.change(cx, |s| set(s, value));
+                }
+            }));
+        }
+        Self { main, command, timer, reward, blocked, word, _subs: subs }
+    }
+
+    fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut BotSettings)) {
+        self.main.update(cx, |m, cx| {
+            change(&mut m.config.bot);
+            m.settings_changed(cx);
+        });
+    }
+
+    fn switch(&self, id: &'static str, value: bool, set: fn(&mut BotSettings, bool), cx: &Context<Self>) -> Switch {
+        Switch::new(id).checked(value).on_change(cx.listener(move |this, on: &bool, _, cx| {
+            let on = *on;
+            this.change(cx, |s| set(s, on))
+        }))
+    }
+
+    /// Fila de algo ya añadido, con su botón de quitar.
+    fn item(
+        &self,
+        id: (&'static str, usize),
+        title: String,
+        hint: String,
+        remove: fn(&mut BotSettings, usize),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ix = id.1;
+        h_flex()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_medium().child(title))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint)),
+            )
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .tooltip(tr("Quitar", "Remove"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |s| remove(s, ix)))),
+            )
+            .into_any_element()
+    }
+
+    /// Los dos campos para añadir algo; con `None`, el que ocupa lo que sobra.
+    fn adder(&self, id: &'static str, widths: [Option<f32>; 2], fields: &Fields, add: AddFn, cx: &Context<Self>) -> AnyElement {
+        let inputs = fields.clone();
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .children(fields.iter().zip(widths).map(|(input, width)| {
+                let field = match width {
+                    Some(width) => div().w(px(width)).flex_none(),
+                    None => div().flex_1().min_w_0(),
+                };
+                field.child(Input::new(input).small())
+            }))
+            .child(
+                Button::new(id).outline().small().icon(IconName::Plus).label(tr("Agregar", "Add")).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let [a, b] = inputs.each_ref().map(|f| f.read(cx).value().trim().to_string());
+                        let mut added = false;
+                        this.change(cx, |s| added = add(s, a, b));
+                        if added {
+                            for field in &inputs {
+                                field.update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                        }
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+}
+
+fn add_command(s: &mut BotSettings, name: String, reply: String) -> bool {
+    let name = name.trim_start_matches('!').to_lowercase();
+    if name.is_empty() || name.contains(char::is_whitespace) || reply.is_empty() {
+        return false;
+    }
+    // Con el mismo nombre, se cambia su respuesta.
+    s.commands.retain(|c| c.name != name);
+    s.commands.push(BotCommand { name, reply });
+    true
+}
+
+fn add_timer(s: &mut BotSettings, minutes: String, text: String) -> bool {
+    let Ok(minutes @ 1..=1440) = minutes.parse() else { return false };
+    if text.is_empty() {
+        return false;
+    }
+    s.timers.retain(|t| t.text != text);
+    s.timers.push(BotTimer { text, minutes });
+    true
+}
+
+fn add_reward(s: &mut BotSettings, name: String, cost: String) -> bool {
+    let Ok(cost @ 1..) = cost.parse() else { return false };
+    if name.is_empty() {
+        return false;
+    }
+    s.rewards.retain(|r| !r.name.eq_ignore_ascii_case(&name));
+    s.rewards.push(BotReward { name, cost });
+    true
+}
+
+impl Render for BotForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.main.read(cx);
+        let (s, bot) = (m.config.bot.clone(), m.bot.clone());
+        let raffle = &bot.read(cx).brain.raffle;
+        let (raffle_open, entries) = (raffle.open, raffle.len());
+        let mut commands: Vec<AnyElement> = Vec::new();
+        for (ix, c) in s.commands.iter().enumerate() {
+            let remove = |s: &mut BotSettings, ix| drop(s.commands.remove(ix));
+            commands.push(self.item(("bot-command", ix), format!("!{}", c.name), c.reply.clone(), remove, cx));
+        }
+        commands.push(self.adder("bot-command-add", [Some(130.), None], &self.command, add_command, cx));
+        let mut timers: Vec<AnyElement> = Vec::new();
+        for (ix, t) in s.timers.iter().enumerate() {
+            let title = trf!("Cada {} min", "Every {} min", t.minutes);
+            timers.push(self.item(("bot-timer", ix), title, t.text.clone(), |s, ix| drop(s.timers.remove(ix)), cx));
+        }
+        timers.push(self.adder("bot-timer-add", [Some(60.), None], &self.timer, add_timer, cx));
+        let mut points = vec![
+            row(
+                tr("Dar puntos por hablar", "Give points for chatting"),
+                Some(tr(
+                    "10 por minuto a quien escriba durante el directo. Se consultan con !puntos y !top.",
+                    "10 a minute to anyone who writes during the stream. Checked with !points and !top.",
+                )),
+                self.switch("bot-points", s.points, |s, on| s.points = on, cx),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if s.points {
+            for (ix, r) in s.rewards.iter().enumerate() {
+                let hint = trf!("{} puntos", "{} points", r.cost);
+                points.push(self.item(("bot-reward", ix), r.name.clone(), hint, |s, ix| drop(s.rewards.remove(ix)), cx));
+            }
+            points.push(self.adder("bot-reward-add", [None, Some(90.)], &self.reward, add_reward, cx));
+        }
+        let title = match (raffle_open, entries) {
+            (true, n) => trf!("Abierto · {n} participantes", "Open · {n} entries"),
+            (false, 0) => tr("Ningún sorteo abierto", "No giveaway open").to_string(),
+            (false, n) => trf!("Cerrado · quedan {n} participantes", "Closed · {n} entries left"),
+        };
+        let (open_bot, draw_bot) = (bot.clone(), bot);
+        let raffle = h_flex()
+            .gap_2()
+            .child(
+                Button::new("bot-raffle-open")
+                    .outline()
+                    .small()
+                    .label(if raffle_open { tr("Empezar de nuevo", "Start over") } else { tr("Abrir sorteo", "Open giveaway") })
+                    .disabled(!s.enabled)
+                    .on_click(move |_, _, cx| open_bot.update(cx, |b, cx| b.open_raffle(cx))),
+            )
+            .child(
+                Button::new("bot-raffle-draw")
+                    .primary()
+                    .small()
+                    .label(tr("Sacar ganador", "Draw winner"))
+                    .disabled(!s.enabled || entries == 0)
+                    .on_click(move |_, _, cx| draw_bot.update(cx, |b, cx| b.draw_raffle(cx))),
+            );
+        let section = |group: AnyElement, note: &'static str, cx: &App| v_flex().gap_2().child(group).child(footnote(note, cx));
+        v_flex()
+            .gap_6()
+            .child(section(
+                group(
+                    tr("Bot del chat", "Chat bot"),
+                    [row(
+                        tr("Activar el bot", "Turn on the bot"),
+                        Some(tr(
+                            "Escribe en los chats de Twitch, YouTube y Kick con tu propia cuenta.",
+                            "Writes in your Twitch, YouTube and Kick chats with your own account.",
+                        )),
+                        self.switch("bot-enabled", s.enabled, |s, on| s.enabled = on, cx),
+                        cx,
+                    )],
+                    cx,
+                )
+                .into_any_element(),
+                tr(
+                    "Si ya usas el bot de StreamElements, no repitas aquí los mismos comandos: contestarían los dos. En YouTube cada mensaje gasta del cupo diario de tu cuenta de Google.",
+                    "If you already use the StreamElements bot, don't repeat the same commands here: both would answer. On YouTube every message uses up your Google account's daily quota.",
+                ),
+                cx,
+            ))
+            .child(section(
+                group(tr("Comandos", "Commands"), commands, cx).into_any_element(),
+                tr(
+                    "Escribe el nombre sin «!». En la respuesta puedes poner {usuario}, {espectadores}, {seguidores}, {ultimo_seguidor} o {ultimo_sub}. !comandos enseña la lista.",
+                    "Type the name without \"!\". Replies can use {usuario}, {espectadores}, {seguidores}, {ultimo_seguidor} or {ultimo_sub}. !commands shows the list.",
+                ),
+                cx,
+            ))
+            .child(section(
+                group(tr("Mensajes automáticos", "Timed messages"), timers, cx).into_any_element(),
+                tr(
+                    "Los minutos y el mensaje. Sólo durante el directo, y si se ha escrito algo desde el anterior.",
+                    "The minutes and the message. Only while live, and if people have chatted since the last one.",
+                ),
+                cx,
+            ))
+            .child(section(
+                group(
+                    tr("Filtro de spam", "Spam filter"),
+                    [
+                        row(tr("Enlaces", "Links"), None, self.switch("bot-links", s.block_links, |s, on| s.block_links = on, cx), cx),
+                        row(
+                            tr("Mensajes en mayúsculas", "Messages in all caps"),
+                            None,
+                            self.switch("bot-caps", s.block_caps, |s, on| s.block_caps = on, cx),
+                            cx,
+                        ),
+                        row(
+                            tr("El mismo mensaje tres veces seguidas", "The same message three times in a row"),
+                            None,
+                            self.switch("bot-repeats", s.block_repeats, |s, on| s.block_repeats = on, cx),
+                            cx,
+                        ),
+                        row(
+                            tr("Palabras prohibidas", "Blocked words"),
+                            None,
+                            div().w(px(320.)).child(Input::new(&self.blocked).small()),
+                            cx,
+                        ),
+                    ],
+                    cx,
+                )
+                .into_any_element(),
+                tr(
+                    "No afecta a moderadores ni VIP. En Twitch y YouTube borra el mensaje; en Kick sólo lo quita de NEXARA y de tu directo.",
+                    "Doesn't affect moderators or VIPs. On Twitch and YouTube it deletes the message; on Kick it's only removed from NEXARA and your stream.",
+                ),
+                cx,
+            ))
+            .child(section(
+                group(tr("Puntos y premios", "Points and rewards"), points, cx).into_any_element(),
+                tr(
+                    "Cada premio, con su nombre y lo que cuesta. Se piden con «!canjear» y el nombre, y te llega el aviso al chat de NEXARA.",
+                    "Each reward with its name and cost. Viewers ask with \"!redeem\" and the name, and you get a notice in NEXARA's chat.",
+                ),
+                cx,
+            ))
+            .child(group(
+                tr("Sorteo", "Giveaway"),
+                [
+                    row(
+                        tr("Palabra para participar", "Word to enter"),
+                        None,
+                        div().w(px(160.)).child(Input::new(&self.word).small()),
+                        cx,
+                    )
+                    .into_any_element(),
+                    row(title, None, raffle, cx).into_any_element(),
+                ],
+                cx,
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Sin `super::*`: traería el `#[test]` de GPUI.
+    use super::{Entry, Values, add_command, add_reward, add_timer, load_points, save_points};
+    use crate::bot::Viewer;
+    use crate::config::{BotCommand, BotSettings, Platform};
+    use std::collections::HashMap;
+
+    #[test]
+    fn goals_count_down_with_each_follower() {
+        let mut values = Values::default();
+        assert_eq!(values.fill("Faltan {faltan_seguidores:12} · {ultimo_seguidor}"), "Faltan 12 · —");
+        for who in ["ana", "luis"] {
+            values.add(&Entry::follow(Platform::Kick, who.into()));
+        }
+        assert_eq!(values.fill("Faltan {faltan_seguidores:12} · {ultimo_seguidor}"), "Faltan 10 · luis");
+        assert_eq!(values.fill("{faltan_seguidores: 1} {faltan_subs:x} {nada}"), "0 {faltan_subs:x} {nada}");
+    }
+
+    #[test]
+    fn only_valid_entries_are_added() {
+        let mut s = BotSettings::default();
+        assert!(add_command(&mut s, "!Redes".into(), "a".into()) && add_command(&mut s, "redes".into(), "b".into()));
+        assert_eq!(s.commands, [BotCommand { name: "redes".into(), reply: "b".into() }]);
+        assert!(!add_command(&mut s, "dos palabras".into(), "a".into()) && !add_command(&mut s, "x".into(), String::new()));
+        assert!(!add_timer(&mut s, "0".into(), "a".into()) && add_timer(&mut s, "5".into(), "a".into()));
+        assert!(!add_reward(&mut s, "a".into(), "gratis".into()) && add_reward(&mut s, "a".into(), "5".into()));
+    }
+
+    #[test]
+    fn points_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("puntos.json");
+        let viewers = HashMap::from([("Kick:1".to_string(), Viewer { name: "ana".into(), points: 40 })]);
+        save_points(&path, &viewers).unwrap();
+        assert_eq!(load_points(&path), viewers);
+        std::fs::write(&path, "{roto").unwrap();
+        assert!(load_points(&path).is_empty());
+        assert!(path.with_extension("json.roto").exists(), "el archivo dañado se conserva");
+    }
+}

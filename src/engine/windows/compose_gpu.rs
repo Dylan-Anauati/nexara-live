@@ -157,6 +157,7 @@ impl GpuState {
                     shadow: layer.fx.shadow,
                 }),
                 person: mask.as_ref(),
+                grade: layer.fx.grade,
             });
         }
         if second.is_none() && opacity < 1.0 {
@@ -169,6 +170,7 @@ impl GpuState {
                 opacity: 1.0 - k as f32 / 256.0,
                 shape: None,
                 person: None,
+                grade: None,
             });
         }
 

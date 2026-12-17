@@ -7,8 +7,8 @@ use crate::i18n::tr;
 use crate::kick::Status as KickStatus;
 use crate::tips::Status as TipsStatus;
 use crate::config::{
-    AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
-    RateControl,
+    AUDIO_BITRATES, REPLAY_SECS, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
+    RateControl, StreamQuality,
     RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient, KickClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
@@ -52,6 +52,8 @@ pub struct SettingsView {
     streamelements: Entity<InputState>,
     /// Sección «Alertas».
     alerts: Entity<super::alerts::AlertsView>,
+    /// Sección «Bot».
+    bot: Entity<super::bot::BotForm>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -81,9 +83,10 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let kick = m.kick.clone();
     let kick_account = m.kick_account.clone();
     let tips = m.tips.clone();
+    let bot = m.bot.clone();
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, live, &config, window, cx);
+        let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, &bot, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
         view.expanded = expanded;
         view
@@ -103,9 +106,10 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     });
 }
 
-const SECTIONS: usize = 7;
+const SECTIONS: usize = 8;
 /// Índice de la sección «Alertas».
 pub const ALERTS_TAB: usize = 5;
+const BOT_TAB: usize = 6;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 const NAV_WIDTH: f32 = 208.;
@@ -120,6 +124,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
         tr("Alertas", "Alerts"),
+        "Bot",
         tr("General", "General"),
     ]
 }
@@ -133,6 +138,8 @@ fn section_lead(ix: usize) -> &'static str {
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         ALERTS_TAB => tr("Avisos de seguidores, suscripciones y donaciones en el directo.", "On-stream alerts for followers, subscriptions and donations."),
+        BOT_TAB => tr("Comandos, mensajes automáticos, filtro de spam, puntos y sorteos.", "Commands, timed messages, spam filter, points and giveaways."),
+        _ if cfg!(windows) => tr("Idioma, privacidad y atajos.", "Language, privacy and shortcuts."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
 }
@@ -145,6 +152,7 @@ fn section_icon(ix: usize) -> Icon {
         3 => AppIcon::Volume.icon(),
         4 => AppIcon::Record.icon(),
         ALERTS_TAB => AppIcon::Sparkles.icon(),
+        BOT_TAB => AppIcon::MessageSquare.icon(),
         _ => lucide("settings"),
     }
 }
@@ -224,6 +232,7 @@ impl SettingsView {
         kick: Entity<super::kick::Kick>,
         kick_account: Entity<super::kick_account::KickAccount>,
         tips: Entity<super::tips::Tips>,
+        bot: &Entity<super::bot::Bot>,
         live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
         window: &mut Window,
@@ -374,6 +383,7 @@ impl SettingsView {
             }
         }));
         let alerts = cx.new(|cx| super::alerts::AlertsView::new(main.clone(), config.alerts.clone(), window, cx));
+        let bot = cx.new(|cx| super::bot::BotForm::new(main.clone(), bot, config.bot.clone(), window, cx));
         let streamelements = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(config.streamelements_token.clone())
@@ -416,6 +426,7 @@ impl SettingsView {
             kick_channel,
             streamelements,
             alerts,
+            bot,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -717,6 +728,7 @@ fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
 enum TwitchOption {
     Enhanced,
     DualFormat,
+    Qhd,
     TestMode,
 }
 
@@ -727,6 +739,7 @@ fn set_twitch(main: &Entity<MainView>, id: u64, option: TwitchOption) -> impl Fn
             match option {
                 TwitchOption::Enhanced => d.enhanced = *on,
                 TwitchOption::DualFormat => d.enhanced_vertical = *on,
+                TwitchOption::Qhd => d.enhanced_qhd = *on,
                 TwitchOption::TestMode => d.bandwidth_test = *on,
             }
             m.settings_changed(cx);
@@ -803,6 +816,24 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 )
             }))
         })
+        .when(dest.enhanced, |el| {
+            el.child(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(div().flex_1().text_sm().child(tr("Ofrecer 1440p a Twitch", "Offer 1440p to Twitch")))
+                    .child(
+                        Switch::new(("enhanced-qhd", ix))
+                            .small()
+                            .checked(dest.enhanced_qhd)
+                            .on_change(set_twitch(&main, id, TwitchOption::Qhd)),
+                    ),
+            )
+            .child(hint(tr(
+                "Sólo para Afiliados y Partners: Twitch decide si lo acepta y con qué bitrate. Los demás destinos no cambian.",
+                "Affiliates and Partners only: Twitch decides whether to take it and at what bitrate. Other destinations don't change.",
+            )))
+        })
         .when(dest.enhanced && vertical_on && dest.canvas == Canvas::Vertical, |el| {
             el.child(hint(tr(
                 "Sólo funciona con Twitch en el lienzo principal; en el vertical emite como siempre.",
@@ -845,7 +876,7 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         })
 }
 
-fn notice(text: &'static str, cx: &App) -> Div {
+fn notice(text: impl Into<SharedString>, cx: &App) -> Div {
     h_flex()
         .gap_2()
         .px_3()
@@ -857,7 +888,7 @@ fn notice(text: &'static str, cx: &App) -> Div {
         .text_color(palette::warn())
         .text_xs()
         .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none())
-        .child(div().flex_1().child(text))
+        .child(div().flex_1().child(text.into()))
 }
 
 impl SettingsView {
@@ -1274,6 +1305,49 @@ impl SettingsView {
                         cx,
                     ),
                     row(
+                        tr("Resolución de YouTube", "YouTube resolution"),
+                        Some(tr(
+                            "Necesita «YouTube aparte». A 1440p YouTube recomienda 34000 kbps en H.264 (24000 en HEVC) y tiene algo más de retraso. Los demás siguen igual. Se aplica en la próxima emisión.",
+                            "Needs \"Separate YouTube\". At 1440p YouTube recommends 34000 kbps in H.264 (24000 in HEVC) and has a bit more delay. The rest don't change. Applies from the next stream.",
+                        )),
+                        {
+                            let (input, weak) = (self.youtube_bitrate.clone(), main.downgrade());
+                            let canvas = m.config.canvas_size(Canvas::Main);
+                            let (current, hevc) = (out.youtube_quality, out.encoder.is_hevc());
+                            let options = [
+                                (StreamQuality::Canvas, format!("{}p", canvas.1), 17_000),
+                                (StreamQuality::Qhd, "1440p".to_string(), if hevc { 24_000 } else { 34_000 }),
+                            ];
+                            Button::new("youtube-quality")
+                                .outline()
+                                .small()
+                                .label(options.iter().find(|o| o.0 == current).map(|o| o.1.clone()).unwrap_or_default())
+                                .dropdown_caret(true)
+                                .disabled(!out.youtube_separate || StreamQuality::Qhd.size(canvas) == canvas)
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (quality, label, kbps) in options.iter().cloned() {
+                                        let (input, weak) = (input.clone(), weak.clone());
+                                        menu = menu.item(PopupMenuItem::new(label).checked(quality == current).on_click(
+                                            move |_, window, cx| {
+                                                if quality == current {
+                                                    return;
+                                                }
+                                                weak.update(cx, |m, cx| {
+                                                    m.config.output.youtube_quality = quality;
+                                                    m.config.output.youtube_bitrate_kbps = kbps;
+                                                    m.settings_changed(cx);
+                                                })
+                                                .ok();
+                                                input.update(cx, |s, cx| s.set_value(kbps.to_string(), window, cx));
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                })
+                        },
+                        cx,
+                    ),
+                    row(
                         tr("Perfil H.264", "H.264 profile"),
                         out.encoder.is_hevc().then_some(tr("Sólo se aplica con H.264.", "Only applies to H.264.")),
                         choice(
@@ -1509,6 +1583,22 @@ impl SettingsView {
                         ),
                         cx,
                     ),
+                    row(
+                        tr("Reducción de ruido", "Noise reduction"),
+                        Some(tr(
+                            "Quita el ventilador, el teclado y el ruido de fondo. Usa el procesador, no la tarjeta gráfica. \
+                             No la juntes con la de NVIDIA Broadcast: la voz saldría robótica.",
+                            "Removes fans, keyboard and background noise. It uses the processor, not the graphics card. \
+                             Don't combine it with NVIDIA Broadcast's: your voice would sound robotic.",
+                        )),
+                        Switch::new("noise-reduction").checked(audio.noise_reduction).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.noise_reduction = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
@@ -1535,6 +1625,178 @@ impl SettingsView {
                 )],
                 cx,
             ))
+            .when(cfg!(windows), |el| el.child(self.music_group(cx)).child(self.volumes_group(cx)))
+    }
+
+    /// Qué programa es la música y en qué destinos se oye.
+    fn music_group(&self, cx: &App) -> AnyElement {
+        let main = &self.main;
+        let m = main.read(cx);
+        let app = m.config.audio.music_app.clone();
+        let system_on = m.config.audio.system_enabled;
+        let streaming = m.engine.is_streaming();
+        let name = app_name;
+        let label = if app.is_empty() { tr("No separar", "Don't separate").into() } else { name(&app) };
+        let (weak, current) = (main.downgrade(), app.clone());
+        let picker = Button::new("music-app").outline().small().label(label).dropdown_caret(true).disabled(!system_on).dropdown_menu(
+            move |mut menu, _, _| {
+                // Se leen al abrir: los programas con sonido cambian a cada rato.
+                let mut apps = crate::engine::list_audio_apps();
+                for exe in ["Spotify.exe", current.as_str()] {
+                    if !exe.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(exe)) {
+                        apps.insert(0, exe.to_string());
+                    }
+                }
+                let none = (tr("No separar", "Don't separate").to_string(), String::new());
+                for (label, exe) in std::iter::once(none).chain(apps.into_iter().map(|exe| (name(&exe), exe))) {
+                    let weak = weak.clone();
+                    let checked = exe.eq_ignore_ascii_case(&current);
+                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                        weak.update(cx, |m, cx| {
+                            m.config.set_music_app(exe.clone());
+                            m.audio_changed(cx);
+                        })
+                        .ok();
+                    }));
+                }
+                menu
+            },
+        );
+        let mut rows = vec![row(
+            tr("Programa de la música", "Music program"),
+            Some(if system_on {
+                tr(
+                    "Elige en qué plataformas se oye. Las grabaciones la llevan siempre.",
+                    "Choose which platforms hear it. Recordings always include it.",
+                )
+            } else {
+                tr("Activa el audio del sistema para separarla.", "Turn on system audio to separate it.")
+            }),
+            picker,
+            cx,
+        )];
+        if !app.is_empty() {
+            for (ix, dest) in m.config.destinations.iter().enumerate().filter(|(_, d)| d.enabled) {
+                let id = dest.id;
+                let hint = match () {
+                    _ if streaming => Some(tr("Se puede cambiar al terminar el directo.", "You can change it once the stream ends.")),
+                    _ if dest.no_music && dest.enhanced => Some(tr(
+                        "Sin música, Twitch recibe la emisión normal: sin Enhanced Broadcasting ni vertical.",
+                        "Without music, Twitch gets the regular stream: no Enhanced Broadcasting or vertical.",
+                    )),
+                    _ => None,
+                };
+                rows.push(row(
+                    trf!("Se oye en {}", "Heard on {}", dest.name),
+                    hint,
+                    Switch::new(("music-on", ix)).checked(!dest.no_music).disabled(streaming).on_change(on(
+                        main,
+                        move |m, on: &bool, _, cx| {
+                            if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
+                                d.no_music = !*on;
+                                m.settings_changed(cx);
+                            }
+                        },
+                    )),
+                    cx,
+                ));
+            }
+        }
+        group(tr("Música", "Music"), rows, cx).into_any_element()
+    }
+
+    /// Programas con su propio volumen.
+    fn volumes_group(&self, cx: &App) -> AnyElement {
+        let main = &self.main;
+        let m = main.read(cx);
+        let system_on = m.config.audio.system_enabled;
+        let volumes = m.config.audio.app_volumes.clone();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (ix, v) in volumes.iter().enumerate() {
+            // Un valor que no está en la lista (escrito a mano) también se enseña.
+            let percent = (v.volume * 100.0).round() as u32;
+            let mut steps = vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 200];
+            if let Err(at) = steps.binary_search(&percent) {
+                steps.insert(at, percent);
+            }
+            let (app, removed) = (v.app.clone(), v.app.clone());
+            rows.push(
+                row(
+                    app_name(&v.app),
+                    None,
+                    h_flex()
+                        .gap_2()
+                        .child(choice(
+                            ("app-volume", ix),
+                            main,
+                            steps.into_iter().map(|p| (format!("{p} %"), p)).collect(),
+                            percent,
+                            !system_on,
+                            move |m, p, cx| m.set_app_volume(&app, Some(p as f32 / 100.0), cx),
+                        ))
+                        .child(
+                            Button::new(("app-volume-remove", ix))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .tooltip(tr("Quitar", "Remove"))
+                                .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.set_app_volume(&removed, None, cx))),
+                        ),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let (weak, taken) = (main.downgrade(), volumes);
+        let add = Button::new("app-volume-add")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Agregar programa", "Add program"))
+            .disabled(!system_on)
+            .dropdown_menu(move |mut menu, _, _| {
+                let free: Vec<String> = crate::engine::list_audio_apps()
+                    .into_iter()
+                    .filter(|a| !taken.iter().any(|v| v.app.eq_ignore_ascii_case(a)))
+                    .collect();
+                if free.is_empty() {
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("Ningún otro programa tiene sonido ahora", "No other program has sound right now"))
+                            .disabled(true),
+                    );
+                }
+                for exe in free {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(app_name(&exe)).on_click(move |_, _, cx| {
+                        weak.update(cx, |m, cx| m.set_app_volume(&exe, Some(1.0), cx)).ok();
+                    }));
+                }
+                menu
+            });
+        rows.push(
+            row(
+                tr("Otro programa", "Another program"),
+                Some(if system_on {
+                    tr("Abre el programa y haz que suene para verlo en la lista.", "Open the program and play something to see it in the list.")
+                } else {
+                    tr("Activa el audio del sistema para usarlo.", "Turn on system audio to use this.")
+                }),
+                add,
+                cx,
+            )
+            .into_any_element(),
+        );
+        v_flex()
+            .gap_2()
+            .child(group(tr("Volumen por programa", "Volume per program"), rows, cx))
+            .child(footnote(
+                tr(
+                    "Cambia lo que se oye en el directo y en las grabaciones, no lo que oyes tú. Con algún programa en la lista, los que abras después pueden tardar medio segundo en oírse.",
+                    "Changes what your stream and recordings hear, not what you hear. With any program on the list, ones you open later can take half a second to be heard.",
+                ),
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn record_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1542,6 +1804,8 @@ impl SettingsView {
         let m = main.read(cx);
         let quality = m.config.output.record_quality;
         let codec = m.config.output.record_codec;
+        let replay = m.config.output.replay_secs;
+        let tracks = m.config.output.record_tracks;
         let recording = m.stats.recording;
         let dir_state = self.record_dir.clone();
         let browse = Button::new("browse-dir").outline().small().label(tr("Elegir…", "Choose…")).on_click(cx.listener(
@@ -1656,6 +1920,39 @@ impl SettingsView {
                             ),
                             app,
                         ),
+                        row(
+                            tr("Pistas de audio separadas", "Separate audio tracks"),
+                            Some(tr(
+                                "Además de la mezcla, graba el micrófono y el sonido del equipo en pistas aparte, para ajustarlos al editar. La música va en la suya si la separas en Ajustes → Audio. No afecta al directo.",
+                                "Besides the mix, records the microphone and computer sound on their own tracks, to adjust them when editing. Music gets its own if you separate it in Settings → Audio. Doesn't affect the stream.",
+                            )),
+                            Switch::new("record-tracks").checked(tracks).disabled(recording).on_change(on(
+                                &main,
+                                |m, on: &bool, _, cx| {
+                                    m.config.output.record_tracks = *on;
+                                    m.settings_changed(cx);
+                                },
+                            )),
+                            app,
+                        ),
+                        row(
+                            tr("Repetición", "Replay"),
+                            Some(tr(
+                                "En directo o grabando, guarda en memoria lo último y lo pasa a un archivo cuando lo pidas, con el botón de Controles o un atajo. Usa la calidad del directo.",
+                                "While live or recording, keeps the latest footage in memory and saves it to a file when you ask, from Controls or with a shortcut. Uses the stream's quality.",
+                            )),
+                            choice(
+                                "replay-secs",
+                                &main,
+                                std::iter::once((tr("Apagada", "Off").to_string(), 0))
+                                    .chain(REPLAY_SECS.iter().map(|s| (duration_label(*s), *s)))
+                                    .collect(),
+                                replay,
+                                false,
+                                |m, v, cx| m.set_replay_secs(v, cx),
+                            ),
+                            app,
+                        ),
                     ],
                     app,
                 )
@@ -1682,7 +1979,9 @@ impl SettingsView {
                 }
                 row(
                     mouse_button_name(button),
-                    None,
+                    m.shortcut_is_taken(button).then(|| {
+                        tr("Otro programa ya usa esta combinación: elige otra.", "Another program already uses this combination: pick another.")
+                    }),
                     h_flex()
                         .gap_1()
                         .child(choice(("mouse-action", button as usize), main, options, (button, binding.action), false, |m, (b, a), cx| {
@@ -1711,7 +2010,14 @@ impl SettingsView {
                             .flex_1()
                             .text_sm()
                             .text_color(theme.primary)
-                            .child(tr("Pulsa el botón del ratón que quieras asignar…", "Press the mouse button you want to assign…")),
+                            .child(if cfg!(windows) {
+                                tr(
+                                    "Pulsa la tecla (sola, o con Ctrl, Alt o Mayús) o el botón del ratón que quieras asignar…",
+                                    "Press the key (alone, or with Ctrl, Alt or Shift) or mouse button you want to assign…",
+                                )
+                            } else {
+                                tr("Pulsa el botón del ratón que quieras asignar…", "Press the mouse button you want to assign…")
+                            }),
                     )
                     .child(
                         Button::new("mouse-learn-cancel")
@@ -1729,7 +2035,11 @@ impl SettingsView {
                     .py_3()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(tr("Todavía no hay botones asignados.", "No buttons assigned yet."))
+                    .child(if cfg!(windows) {
+                        tr("Todavía no hay atajos.", "No shortcuts yet.")
+                    } else {
+                        tr("Todavía no hay botones asignados.", "No buttons assigned yet.")
+                    })
                     .into_any_element(),
             );
         }
@@ -1806,7 +2116,10 @@ impl SettingsView {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(group_title(tr("Botones del ratón", "Mouse buttons"), cx))
+                    .child(group_title(
+                        if cfg!(windows) { tr("Atajos", "Shortcuts") } else { tr("Botones del ratón", "Mouse buttons") },
+                        cx,
+                    ))
                     .when(missing_permission, |el| {
                         // El aviso se va solo al volver a la app con el permiso
                         // dado: la ventana se repinta al activarse.
@@ -1834,10 +2147,15 @@ impl SettingsView {
                     })
                     .child(card(rows, cx))
                     .child(footnote(
-                        tr(
+                        if cfg!(windows) {
+                            tr(
+                                "Funcionan aunque estés en otra app o en un juego. Esa tecla deja de llegarle al juego: elige una que no uses en él, como F8. Las letras y los números necesitan Ctrl o Alt. Los botones del ratón no se oyen mientras está delante un programa abierto como administrador (algunos juegos lo están); ahí usa una tecla.",
+                                "They work while you're in another app or a game. The game no longer gets that key, so pick one you don't use in it, like F8. Letters and numbers need Ctrl or Alt. Mouse buttons can't be heard while a program run as administrator is in front (some games are); use a key there.",
+                            )
+                        } else { tr(
                             "Los botones extra del ratón (la rueda y los laterales; nunca el izquierdo ni el derecho) funcionan aunque estés en otra app, y allí dejan de hacer lo que hacían: por ejemplo, atrás y adelante en el navegador.",
                             "Extra mouse buttons (the wheel and side buttons; never left or right) work even while you're in another app, and stop doing what they did there: back and forward in the browser, for example.",
-                        ),
+                        ) },
                         cx,
                     ))
                     .when(!learning, |el| {
@@ -1847,17 +2165,101 @@ impl SettingsView {
                                     .outline()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .label(tr("Asignar botón", "Assign button"))
+                                    .label(if cfg!(windows) { tr("Asignar atajo", "Assign shortcut") } else { tr("Asignar botón", "Assign button") })
                                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.learn_mouse_button(true, cx))),
                             ),
                         )
                     }),
             )
+            .child(control_group(main, m, &scenes, cx))
     }
 }
 
-/// Nombre de un botón del ratón por su `buttonNumber` de macOS.
+/// Ajustes → General → Control externo, y las direcciones para copiar.
+fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)], cx: &App) -> Div {
+    use crate::control::{Order, address, scene_path};
+    let control = &m.config.control;
+    let mut rows = vec![row(
+        tr("Permitir órdenes de otros programas", "Let other programs send commands"),
+        Some(tr(
+            "Para un Stream Deck, AutoHotkey o un script de este equipo. Nadie puede entrar desde fuera.",
+            "For a Stream Deck, AutoHotkey or a script on this PC. Nobody can get in from outside.",
+        )),
+        Switch::new("control-enabled").checked(control.enabled).on_change(on(main, |m, on: &bool, _, cx| m.set_control(*on, cx))),
+        cx,
+    )];
+    if control.enabled {
+        let name = |order: &Order| match order {
+            Order::NextScene => tr("Escena siguiente", "Next scene"),
+            Order::PreviousScene => tr("Escena anterior", "Previous scene"),
+            Order::OnAir => tr("Pasar la escena al directo (modo estudio)", "Put the scene on air (studio mode)"),
+            Order::Mic => tr("Silenciar o activar el micrófono", "Mute or unmute the mic"),
+            Order::System => tr("Silenciar o activar el audio del sistema", "Mute or unmute system audio"),
+            Order::Countdowns => tr("Iniciar o pausar las cuentas atrás", "Start or pause the countdowns"),
+            Order::Replay => tr("Guardar la repetición", "Save the replay"),
+            Order::Record(true) => tr("Empezar a grabar", "Start recording"),
+            Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
+            Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
+            Order::Stream(false) => tr("Terminar el directo", "End the stream"),
+            Order::Scene(_) | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
+        };
+        let mut addresses: Vec<(String, String)> =
+            scenes.iter().map(|(_, scene)| (trf!("Ir a «{scene}»", "Go to “{scene}”"), scene_path(scene))).collect();
+        addresses.extend(Order::PATHS.iter().map(|(path, order)| (name(order).to_string(), path.to_string())));
+        for (_, path) in &mut addresses {
+            *path = address(control.port, &control.key, path);
+        }
+        rows.push(row(
+            tr("Dirección de cada orden", "Address of each command"),
+            None,
+            Button::new("control-copy")
+                .outline()
+                .small()
+                .icon(IconName::Copy)
+                .label(tr("Copiar dirección", "Copy address"))
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, address) in &addresses {
+                        let address = address.clone();
+                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+                            window.push_notification(gpui_kit::component::notification::Notification::info(tr("Dirección copiada", "Address copied")), cx);
+                        }));
+                    }
+                    menu.scrollable(true).max_h(px(360.))
+                }),
+            cx,
+        ));
+    }
+    let group = group(tr("Control externo", "External control"), rows, cx);
+    match &m.control_error {
+        Some(error) => group.child(notice(error.clone(), cx)),
+        None => group.child(footnote(
+            tr(
+                "En el Stream Deck: acción «Sitio web», pega la dirección y marca «Petición GET en segundo plano». La dirección lleva tu clave: no la enseñes en el directo.",
+                "On the Stream Deck: use the “Website” action, paste the address and tick “GET request in background”. The address contains your key: don't show it on stream.",
+            ),
+            cx,
+        )),
+    }
+}
+
+/// «Discord.exe» → «Discord».
+fn app_name(exe: &str) -> String {
+    exe.rsplit_once('.').map_or(exe, |(name, _)| name).to_string()
+}
+
+/// «30 s», «2 min».
+pub(super) fn duration_label(secs: u32) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) { format!("{} min", secs / 60) } else { format!("{secs} s") }
+}
+
+/// Nombre de un botón del ratón por su `buttonNumber` de macOS, o de una tecla.
 fn mouse_button_name(button: i64) -> String {
+    #[cfg(windows)]
+    if let Some(key) = ::platform::input::key_name(button) {
+        return key;
+    }
     match button {
         2 => tr("Rueda (clic central)", "Wheel (middle click)").into(),
         3 => tr("Lateral trasero", "Back side button").into(),
@@ -1883,6 +2285,8 @@ fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
             MouseAction::ToggleCountdowns,
         ),
         (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), MouseAction::ClearChatHighlight),
+        (tr("Guardar la repetición", "Save the replay").into(), MouseAction::SaveReplay),
+        (tr("Pasar la escena al directo (modo estudio)", "Put the scene on air (studio mode)").into(), MouseAction::GoOnAir),
     ]);
     out
 }
@@ -1910,6 +2314,7 @@ impl Render for SettingsView {
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
             ALERTS_TAB => div().child(self.alerts.clone()),
+            BOT_TAB => div().child(self.bot.clone()),
             _ => self.mouse_tab(cx),
         };
         let theme = cx.theme();

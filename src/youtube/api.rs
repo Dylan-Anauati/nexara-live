@@ -414,6 +414,14 @@ pub struct BroadcastInfo {
     pub category_id: String,
     /// `public`, `unlisted` o `private`.
     pub privacy: String,
+    /// `normal`, `low` o `ultraLow` (ver `latency_for`).
+    pub latency: &'static str,
+}
+
+/// La menor espera que YouTube admite para ese tamaño: `ultraLow` (menos de
+/// 5 s para casi todos) llega hasta 1080p.
+pub fn latency_for((width, height): (u32, u32)) -> &'static str {
+    if width.min(height) <= 1080 { "ultraLow" } else { "low" }
 }
 
 pub struct ChatPage {
@@ -586,6 +594,13 @@ impl Client {
                 let body = serde_json::json!({ "id": waiting.id, "status": { "privacyStatus": info.privacy } });
                 self.call("PUT", "/liveBroadcasts?part=status", Some(&body))?;
             }
+            // Una vez en marcha ya no se puede cambiar. Si falla, se emite con la que tenga.
+            if waiting.details["latencyPreference"].as_str() != Some(info.latency) {
+                let body = latency_body(&waiting, info.latency);
+                if let Err(e) = self.call("PUT", "/liveBroadcasts?part=contentDetails", Some(&body)) {
+                    log::warn!("YouTube: no se pudo reducir la latencia del directo: {e:#}");
+                }
+            }
             waiting.id
         } else {
             self.create_broadcast(&stream, info)?
@@ -603,6 +618,7 @@ impl Client {
             "contentDetails": {
                 "enableAutoStart": true,
                 "enableAutoStop": true,
+                "latencyPreference": info.latency,
                 "monitorStream": { "enableMonitorStream": false },
             },
         });
@@ -670,6 +686,10 @@ impl Client {
         });
         self.call("POST", "/liveChat/messages?part=snippet,authorDetails", Some(&body))
     }
+
+    pub fn delete_message(&self, id: &str) -> Result<()> {
+        self.call("DELETE", &format!("/liveChat/messages?id={}", encode(id)), None).map(drop)
+    }
 }
 
 /// Id de la emisión (`liveStreams`) que usa esa clave.
@@ -683,6 +703,8 @@ fn stream_id(data: &Value, key: &str) -> Option<String> {
 struct Bound {
     id: String,
     privacy: String,
+    /// Su `contentDetails`.
+    details: Value,
 }
 
 /// El directo asociado a la emisión `stream`; con `auto_start`, sólo los que
@@ -697,7 +719,27 @@ fn bound_broadcast(data: &Value, stream: &str, auto_start: bool) -> Option<Bound
     Some(Bound {
         id: item["id"].as_str()?.to_string(),
         privacy: item["status"]["privacyStatus"].as_str().unwrap_or_default().to_string(),
+        details: item["contentDetails"].clone(),
     })
+}
+
+/// YouTube exige reenviar `monitorStream`, y sin `closedCaptionsType` quitaría
+/// los subtítulos; lo demás que falte se queda como estaba.
+fn latency_body(broadcast: &Bound, latency: &str) -> Value {
+    let mut details = serde_json::json!({
+        "latencyPreference": latency,
+        "monitorStream": { "enableMonitorStream": false },
+    });
+    if broadcast.details["monitorStream"]["enableMonitorStream"].as_bool() == Some(true) {
+        details["monitorStream"] = serde_json::json!({
+            "enableMonitorStream": true,
+            "broadcastStreamDelayMs": broadcast.details["monitorStream"]["broadcastStreamDelayMs"].as_u64().unwrap_or(0),
+        });
+    }
+    if let Some(captions) = broadcast.details.get("closedCaptionsType") {
+        details["closedCaptionsType"] = captions.clone();
+    }
+    serde_json::json!({ "id": broadcast.id, "contentDetails": details })
 }
 
 /// YouTube borra lo que no se le reenvía: se copia lo que ya tenía el vídeo.
@@ -786,15 +828,37 @@ mod tests {
             item("tarde", "s2", true, "2026-01-04T00:00:00Z"),
             item("pronto", "s2", true, "2026-01-03T00:00:00Z")
         ]});
-        assert_eq!(bound_broadcast(&data, "s2", true), Some(Bound { id: "pronto".into(), privacy: "unlisted".into() }));
+        let found = bound_broadcast(&data, "s2", true).unwrap();
+        assert_eq!((found.id.as_str(), found.privacy.as_str()), ("pronto", "unlisted"));
         assert_eq!(bound_broadcast(&data, "s2", false).unwrap().id, "manual");
         assert_eq!(bound_broadcast(&data, "s3", false), None);
     }
 
     #[test]
+    fn lowers_the_latency_without_losing_the_rest() {
+        assert_eq!(latency_for((1920, 1080)), "ultraLow");
+        assert_eq!(latency_for((1080, 1920)), "ultraLow");
+        assert_eq!(latency_for((2560, 1440)), "low");
+        let bound = |details: Value| Bound { id: "b1".into(), privacy: "public".into(), details };
+        assert_eq!(
+            latency_body(&bound(serde_json::json!({ "latencyPreference": "normal", "closedCaptionsType": "closedCaptionsDisabled" })), "ultraLow"),
+            serde_json::json!({ "id": "b1", "contentDetails": {
+                "latencyPreference": "ultraLow",
+                "monitorStream": { "enableMonitorStream": false },
+                "closedCaptionsType": "closedCaptionsDisabled"
+            }})
+        );
+        let monitored = bound(serde_json::json!({ "monitorStream": { "enableMonitorStream": true, "broadcastStreamDelayMs": 0, "embedHtml": "x" } }));
+        assert_eq!(
+            latency_body(&monitored, "low")["contentDetails"]["monitorStream"],
+            serde_json::json!({ "enableMonitorStream": true, "broadcastStreamDelayMs": 0 })
+        );
+    }
+
+    #[test]
     fn video_update_keeps_the_other_fields() {
         let current = serde_json::json!({ "title": "Viejo", "categoryId": "24", "description": "Mis redes", "tags": ["r6"], "channelId": "UC1" });
-        let info = BroadcastInfo { title: "Nuevo".into(), category_id: "20".into(), privacy: "public".into() };
+        let info = BroadcastInfo { title: "Nuevo".into(), category_id: "20".into(), privacy: "public".into(), latency: "low" };
         assert_eq!(
             video_snippet(&current, &info),
             serde_json::json!({ "title": "Nuevo", "categoryId": "20", "description": "Mis redes", "tags": ["r6"] })

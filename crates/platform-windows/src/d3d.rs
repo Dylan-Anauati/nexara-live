@@ -39,6 +39,8 @@ cbuffer Params : register(b0) {
     float4 shadow;   // blur strength
     int4 src;        // kind width height flags
     int4 person;     // person mask width height
+    float4 key;      // keyed color cb cr, similarity, smoothness
+    float4 adjust;   // brightness contrast saturation
 };
 Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
@@ -49,6 +51,8 @@ static const int SHADOW = 2;
 static const int VIDEO_RANGE = 4;
 static const int BT601 = 8;
 static const int PERSON = 16;
+static const int GRADED = 32;
+static const int KEYED = 64;
 
 float4 vs_quad(uint id : SV_VertexID) : SV_Position {
     float x = (id & 1) != 0 ? bounds.z : bounds.x;
@@ -66,12 +70,9 @@ float q(float v) {
     return floor(clamp(v * 255 + 0.5, 0, 255)) / 255;
 }
 
-// Premultiplied color and alpha of the source.
-float4 fetch(float2 c) {
+// Premultiplied color and alpha of the source pixel `i`.
+float4 texel(int2 i) {
     int kind = src.x;
-    if (kind == 0) return float4(tint.rgb, 1);
-    int2 i = int2(pick(c.x, rect.x, rect.z, region.x, region.z, src.y),
-                  pick(c.y, rect.y, rect.w, region.y, region.w, src.z));
     float4 p = t0.Load(int3(i, 0));
     if (kind == 1) return float4(p.rgb, 1);
     if (kind == 2) return p;
@@ -87,6 +88,49 @@ float4 fetch(float2 c) {
     float4 k = (src.w & BT601) != 0 ? float4(1.402, 0.344136, 0.714136, 1.772)
                                      : float4(1.5748, 0.187324, 0.468124, 1.8556);
     return float4(q(l + k.x * cr), q(l - k.y * cb - k.z * cr), q(l + k.w * cb), 1);
+}
+
+// Catmull-Rom, the bicubic filter OBS scales with.
+float cubic(float x) {
+    x = abs(x);
+    if (x >= 2) return 0;
+    if (x >= 1) return ((-0.5 * x + 2.5) * x - 4) * x + 2;
+    return (1.5 * x - 2.5) * x * x + 1;
+}
+
+// Premultiplied color and alpha of the source at the target pixel centered
+// on `c`. Taking the nearest pixel when scaling would drop whole rows and
+// columns (one in four from 1440p to 1080p): broken text, noisy textures.
+float4 fetch(float2 c) {
+    if (src.x == 0) return float4(tint.rgb, 1);
+    float2 size = src.yz;
+    // Source pixels per target pixel.
+    float2 ratio = (region.zw - region.xy) * size / max(rect.zw, 1e-3);
+    if (all(abs(ratio - 1) < 1e-3)) {
+        return texel(int2(pick(c.x, rect.x, rect.z, region.x, region.z, src.y),
+                          pick(c.y, rect.y, rect.w, region.y, region.w, src.z)));
+    }
+    float2 t = saturate((c - rect.xy) / max(rect.zw, 1e-3));
+    float2 center = (region.xy + t * (region.zw - region.xy)) * size - 0.5;
+    // Shrinking widens the filter to cover every source pixel; the cap bounds the cost.
+    float2 spread = clamp(ratio, 1, 4);
+    int2 from = int2(ceil(center - 2 * spread));
+    int2 to = int2(floor(center + 2 * spread));
+    // Neither outside the source nor into what is cropped away.
+    int2 lo = clamp(int2(floor(region.xy * size + 1e-3)), 0, src.yz - 1);
+    int2 hi = clamp(int2(ceil(region.zw * size - 1e-3)) - 1, lo, src.yz - 1);
+    float4 sum = 0;
+    float total = 0;
+    [loop] for (int y = from.y; y <= to.y; y++) {
+        float wy = cubic((y - center.y) / spread.y);
+        [loop] for (int x = from.x; x <= to.x; x++) {
+            float w = wy * cubic((x - center.x) / spread.x);
+            sum += w * texel(clamp(int2(x, y), lo, hi));
+            total += w;
+        }
+    }
+    float4 p = saturate(sum / total);
+    return float4(min(p.rgb, p.a), p.a);
 }
 
 float rounded_box(float2 p, float2 h, float r) {
@@ -109,8 +153,27 @@ float matte(float2 c, float2 offset) {
     return smooth(0.3, 0.7, t2.Load(int3(i, 0)).r);
 }
 
+// `Grade::apply`: chroma key and color of a premultiplied pixel.
+float4 grade(float4 p) {
+    if (p.a <= 0) return p;
+    static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+    float3 c = p.rgb / p.a;
+    float a = p.a;
+    if ((src.w & KEYED) != 0) {
+        float y = dot(c, LUMA);
+        float over = distance(float2((c.b - y) / 1.8556, (c.r - y) / 1.5748), key.xy) - key.z;
+        a *= pow(saturate(over / key.w), 1.5);
+        c = lerp(float3(y, y, y), c, pow(saturate(over / 0.1), 1.5));
+    }
+    c = (c - 0.5) * adjust.y + 0.5 + adjust.x;
+    float y = dot(c, LUMA);
+    c = saturate(lerp(float3(y, y, y), c, adjust.z));
+    return float4(c * a, a);
+}
+
 float4 ps_quad(float4 pos : SV_Position) : SV_Target {
     float4 s = fetch(pos.xy);
+    if ((src.w & GRADED) != 0) s = grade(s);
     float3 rgb = s.rgb;
     float a = s.a;
     bool person = (src.w & PERSON) != 0;
@@ -194,6 +257,8 @@ const SHADOW: i32 = 2;
 const VIDEO_RANGE: i32 = 4;
 const BT601: i32 = 8;
 const PERSON: i32 = 16;
+const GRADED: i32 = 32;
+const KEYED: i32 = 64;
 
 /// Constant buffer of every pass; mirrors `Params` in the shaders.
 #[repr(C)]
@@ -210,6 +275,8 @@ struct Params {
     shadow: [f32; 4],
     src: [i32; 4],
     person: [i32; 4],
+    key: [f32; 4],
+    adjust: [f32; 4],
 }
 
 /// How long `shared` waits before trying again to create a device.
@@ -224,6 +291,17 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     gpu: None,
     tried: None,
 });
+
+/// A graphics adapter. Memory in bytes.
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_memory: u64,
+    pub shared_memory: u64,
+    pub driver_version: Option<String>,
+}
 
 /// The shared device, or `None` when Direct3D 11 is unavailable. A failed
 /// creation is tried again at most every few seconds.
@@ -396,6 +474,64 @@ pub struct Shape {
     pub shadow: Option<(f32, f32)>,
 }
 
+/// Chroma key and color correction. The shader does the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    /// Keyed color `0xRRGGBB`, how close a color must be to it to go away, and
+    /// how soft the edge is.
+    pub key: Option<(u32, f32, f32)>,
+    /// Added to every channel.
+    pub brightness: f32,
+    /// Multiplier around middle gray.
+    pub contrast: f32,
+    /// 0 is gray, 1 leaves the color alone.
+    pub saturation: f32,
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Self { key: None, brightness: 0.0, contrast: 1.0, saturation: 1.0 }
+    }
+}
+
+impl Grade {
+    fn luma([r, g, b]: [f32; 3]) -> f32 {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn chroma(c: [f32; 3]) -> [f32; 2] {
+        let y = Self::luma(c);
+        [(c[2] - y) / 1.8556, (c[0] - y) / 1.5748]
+    }
+
+    /// The key as the shader takes it: cb, cr, similarity, smoothness.
+    fn key_params(&self) -> [f32; 4] {
+        self.key.map_or([0.0; 4], |(color, similarity, smoothness)| {
+            let [cb, cr] = Self::chroma(rgb(color));
+            [cb, cr, similarity, smoothness.max(1e-3)]
+        })
+    }
+
+    /// Premultiplied color and alpha, in 0..=1.
+    pub fn apply(&self, color: [f32; 3], alpha: f32) -> ([f32; 3], f32) {
+        if alpha <= 0.0 {
+            return (color, alpha);
+        }
+        let (mut c, mut a) = (color.map(|v| v / alpha), alpha);
+        if self.key.is_some() {
+            let [key_cb, key_cr, similarity, smoothness] = self.key_params();
+            let [cb, cr] = Self::chroma(c);
+            let over = (cb - key_cb).hypot(cr - key_cr) - similarity;
+            a *= (over / smoothness).clamp(0.0, 1.0).powf(1.5);
+            let (y, keep) = (Self::luma(c), (over / 0.1).clamp(0.0, 1.0).powf(1.5));
+            c = c.map(|v| y + (v - y) * keep);
+        }
+        c = c.map(|v| (v - 0.5) * self.contrast + 0.5 + self.brightness);
+        let y = Self::luma(c);
+        (c.map(|v| (y + (v - y) * self.saturation).clamp(0.0, 1.0) * a), a)
+    }
+}
+
 pub struct Quad<'a> {
     pub fill: Fill<'a>,
     /// Target pixels covered: x0, y0, x1, y1.
@@ -410,6 +546,7 @@ pub struct Quad<'a> {
     /// Person mask (one channel) multiplying the source; with a shadow, the
     /// shadow is the blurred silhouette instead of the box.
     pub person: Option<&'a Texture>,
+    pub grade: Option<Grade>,
 }
 
 /// Render targets of one output size, reused between frames.
@@ -698,6 +835,28 @@ impl Gpu {
         Some((u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart))
     }
 
+    /// What the adapter is, as the system reports it.
+    pub fn adapter_info(&self) -> Option<AdapterInfo> {
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        let dxgi: IDXGIDevice = self.device.cast().ok()?;
+        // SAFETY: plain queries on a live device.
+        let (desc, driver) = unsafe {
+            let adapter = dxgi.GetAdapter().ok()?;
+            (adapter.GetDesc().ok()?, adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+        };
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(AdapterInfo {
+            name: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            dedicated_memory: desc.DedicatedVideoMemory as u64,
+            shared_memory: desc.SharedSystemMemory as u64,
+            driver_version: driver.map(|v| {
+                format!("{}.{}.{}.{}", (v >> 48) & 0xffff, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+            }),
+        })
+    }
+
     /// Whether `render_frame` can keep outputs on the GPU.
     pub fn nv12_frames(&self) -> bool {
         self.nv12
@@ -893,6 +1052,7 @@ impl Gpu {
             opacity: 1.0,
             shape: None,
             person: None,
+            grade: None,
         };
         let video_range = frame.pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         let p = self.lock();
@@ -1325,6 +1485,14 @@ impl Gpu {
                         params.src[3] |= SHADOW;
                     }
                 }
+                if let Some(grade) = &quad.grade {
+                    params.key = grade.key_params();
+                    params.adjust = [grade.brightness, grade.contrast, grade.saturation, 0.0];
+                    params.src[3] |= GRADED;
+                    if grade.key.is_some() {
+                        params.src[3] |= KEYED;
+                    }
+                }
                 match quad.person {
                     Some(mask) => {
                         params.person = [mask.width as i32, mask.height as i32, 0, 0];
@@ -1403,6 +1571,7 @@ mod tests {
             opacity: 1.0,
             shape: None,
             person: None,
+            grade: None,
         };
         let mut targets = None;
         gpu.render(&mut targets, 0x000000, &[quad], &mut out, false, true)
@@ -1530,6 +1699,7 @@ mod tests {
                 opacity: 1.0,
                 shape: None,
                 person: None,
+                grade: None,
             };
             let mut out = nv12(6, 4, true);
             gpu.render(&mut None, 0, &[quad], &mut out, false, true)
@@ -1549,6 +1719,73 @@ mod tests {
         );
     }
 
+    /// One white column in a black 16x4 image shrunk to 12x4 (the ratio from
+    /// 1440p to 1080p): wherever it is, it must still show.
+    #[test]
+    fn shrinking_keeps_every_source_column() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        for column in 0..16 {
+            let pixels: Vec<u8> = (0..16 * 4)
+                .flat_map(|i| [if i % 16 == column { 255 } else { 0 }; 3].into_iter().chain([255]))
+                .collect();
+            let texture = gpu.upload_premultiplied(16, 4, &pixels).unwrap();
+            let quad = Quad {
+                fill: Fill::Texture(&texture),
+                bounds: [0, 0, 12, 4],
+                rect: [0.0, 0.0, 12.0, 4.0],
+                region: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+                shape: None,
+                person: None,
+                grade: None,
+            };
+            let mut out = nv12(12, 4, true);
+            gpu.render(&mut None, 0, &[quad], &mut out, false, false)
+                .unwrap();
+            let light: u32 = planes(&out.into_shared()).0[..12].iter().map(|&v| v as u32).sum();
+            // The outermost columns weigh more: they also stand for what lies beyond.
+            let most = if (1..15).contains(&column) { 260 } else { 400 };
+            assert!((140..=most).contains(&light), "column {column}: {light}");
+        }
+    }
+
+    /// GPU time of a 1440p screen drawn into a 1080p canvas, against the same
+    /// canvas without scaling.
+    #[test]
+    #[ignore = "measurement: cargo test scaling_cost -- --ignored --nocapture"]
+    fn scaling_cost() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let pixels: Vec<u8> = (0..w * h * 4).map(|i| if i % 4 == 3 { 255 } else { (i * 7 % 251) as u8 }).collect();
+            let texture = gpu.upload_premultiplied(w as _, h as _, &pixels).unwrap();
+            let mut pool = FramePool::default();
+            let mut targets = None;
+            let mut draw = |frames: u32| {
+                let start = std::time::Instant::now();
+                let mut last = None;
+                for _ in 0..frames {
+                    let quad = Quad {
+                        fill: Fill::Texture(&texture),
+                        bounds: [0, 0, 1920, 1080],
+                        rect: [0.0, 0.0, 1920.0, 1080.0],
+                        region: [0.0, 0.0, 1.0, 1.0],
+                        opacity: 1.0,
+                        shape: None,
+                        person: None,
+                        grade: None,
+                    };
+                    last = gpu.render_frame(&mut targets, 0, &[quad], (1920, 1080), false, true, &mut pool);
+                }
+                // Reading the last one waits for all of them.
+                drop(last.unwrap().lock_read().unwrap());
+                start.elapsed().as_secs_f64() * 1000.0
+            };
+            draw(20);
+            let (few, many) = (draw(10), draw(310));
+            eprintln!("{w}x{h}: {:.3} ms per frame", (many - few) / 300.0);
+        }
+    }
+
     /// A white square on black, drawn by `quads` into an 8x4 target.
     fn square() -> Quad<'static> {
         Quad {
@@ -1559,6 +1796,7 @@ mod tests {
             opacity: 1.0,
             shape: None,
             person: None,
+            grade: None,
         }
     }
 
@@ -1635,6 +1873,7 @@ mod tests {
                 opacity: 1.0,
                 shape: None,
                 person: None,
+                grade: None,
             };
             let mut out = nv12(8, 4, true);
             gpu.render(&mut None, 0, &[quad], &mut out, true, false)

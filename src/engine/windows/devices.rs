@@ -3,7 +3,7 @@
 //! from the Media Foundation source reader.
 
 use crate::config::VideoSettings;
-use crate::engine::audio::AudioInput;
+use crate::engine::audio::{AudioInput, Mixer};
 use crate::engine::capture::{DisplayRef, FrameSlot};
 use platform::capture::{Session, Target};
 use platform::cv::formats::kCVPixelFormatType_32BGRA;
@@ -152,7 +152,7 @@ impl ScreenCapture {
             let flag = cancelled.clone();
             let spawned = std::thread::Builder::new()
                 .name("midulive-system-audio".into())
-                .spawn(move || run_system_audio(input, flag));
+                .spawn(move || run_loopback("System audio", Stream::system, input, flag));
             if let Err(e) = spawned {
                 log::error!("Could not start the system audio thread: {e}");
             }
@@ -315,15 +315,91 @@ fn sleep_unless(cancelled: &AtomicBool, total: Duration) {
     }
 }
 
-/// System audio for as long as the capture lives, reopened after errors.
-fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
+/// How often new programs with sound are looked for.
+const APPS_POLL: Duration = Duration::from_millis(500);
+
+/// What every program plays except this one, each in its own mixer input, until
+/// dropped. Those in `apart` come with their name.
+pub struct AppAudio {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AppAudio {
+    pub fn start(apart: Vec<String>, mixer: Arc<Mixer>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nexara-app-audio".into())
+            .spawn(move || run_app_audio(&apart, &mixer, &flag));
+        if let Err(e) = spawned {
+            log::error!("Could not start the program audio thread: {e}");
+        }
+        Self { cancelled }
+    }
+}
+
+impl Drop for AppAudio {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Stops a program's capture when it is no longer wanted.
+struct AppCapture(Arc<AtomicBool>);
+
+impl Drop for AppCapture {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run_app_audio(apart: &[String], mixer: &Mixer, cancelled: &AtomicBool) {
+    let mut running: HashMap<u32, AppCapture> = HashMap::new();
     let mut warned = false;
     while !cancelled.load(Ordering::Relaxed) {
-        let mut stream = match Stream::system() {
+        match wasapi::processes_apart(apart) {
+            Ok(wanted) => {
+                running.retain(|pid, _| wanted.iter().any(|(p, _)| p == pid));
+                for (pid, group) in wanted {
+                    if running.contains_key(&pid) {
+                        continue;
+                    }
+                    let (input, flag) = (Arc::new(AudioInput::default()), Arc::new(AtomicBool::new(false)));
+                    mixer.add_app(&input, group.map(|i| apart[i].clone()));
+                    let stop = flag.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("nexara-app-audio".into())
+                        .spawn(move || run_loopback("Program audio", || Stream::process(pid), input, flag));
+                    match spawned {
+                        Ok(_) => drop(running.insert(pid, AppCapture(stop))),
+                        Err(e) => log::error!("Could not start a program audio thread: {e}"),
+                    }
+                }
+            }
+            Err(e) if !warned => {
+                log::warn!("Could not list the programs with sound: {e}");
+                warned = true;
+            }
+            Err(_) => {}
+        }
+        sleep_unless(cancelled, APPS_POLL);
+    }
+}
+
+/// A loopback for as long as the capture lives, reopened after errors.
+fn run_loopback<E: std::fmt::Display>(
+    what: &str,
+    open: impl Fn() -> Result<Stream, E>,
+    input: Arc<AudioInput>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let mut warned = false;
+    while !cancelled.load(Ordering::Relaxed) {
+        let mut stream = match open() {
             Ok(stream) => stream,
             Err(e) => {
                 if !warned {
-                    log::warn!("System audio could not start, retrying: {e}");
+                    log::warn!("{what} could not start, retrying: {e}");
                     warned = true;
                 }
                 sleep_unless(&cancelled, RETRY_INTERVAL);
@@ -337,7 +413,7 @@ fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
         }
         if let Err(e) = pumped {
             if !warned {
-                log::warn!("System audio failed, reopening: {e}");
+                log::warn!("{what} failed, reopening: {e}");
                 warned = true;
             }
             sleep_unless(&cancelled, reopen_delay(opened.elapsed()));
