@@ -1315,6 +1315,11 @@ impl Engine {
         self.inner.session.lock().as_ref().and_then(|s| s.pipelines[feed_ix(feed)].as_ref()).map(|p| p.hub.clone())
     }
 
+    /// Lo que lleva el directo; 0 si no lo hay.
+    pub fn live_secs(&self) -> u64 {
+        self.inner.stream_started.lock().map_or(0, |t| t.elapsed().as_secs())
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.inner.stream_started.lock().is_some()
     }
