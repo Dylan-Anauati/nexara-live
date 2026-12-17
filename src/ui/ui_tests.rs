@@ -5,7 +5,7 @@ use super::main_view::{BOTTOM, LEFT, MainView, RIGHT, Shell, TOP, drag_crop};
 use super::{dialogs, gpu, settings};
 use crate::config::{Canvas, Config, Crop, MIN_VISIBLE, Platform, SourceKind};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowOptions};
 
 mod canvases;
 mod editing;
@@ -472,6 +472,67 @@ fn source_editing_flow(cx: &mut TestAppContext) {
         let s = m.source(color_id).unwrap();
         assert_eq!((s.x, s.y, s.w, s.h), (0., 0., 1920., 1080.));
     });
+}
+
+/// El chat y la información del stream salen cada uno a su ventana y vuelven.
+#[gpui_kit::test]
+fn chat_and_stream_info_float(cx: &mut TestAppContext) {
+    use crate::config::DockPanel::{Chat, StreamInfo};
+    use gpui_kit::{px, size};
+    let mut config = test_config();
+    config.ui.twitch_panel = true;
+    config.kick_channel = "canal".into();
+    for dest in &mut config.destinations {
+        (dest.enabled, dest.key) = (true, "clave".into());
+    }
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let sessions = main.read_with(cx, |m, _| (m.twitch.clone(), m.youtube.clone(), m.kick_account.clone()));
+    let draw = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    };
+    draw(cx);
+    let side = |cx: &mut TestAppContext| main.read_with(cx, |m, cx| m.side_panels(cx));
+    assert_eq!(side(cx), [Chat], "sin cuentas conectadas no hay dónde poner el título");
+    let base = cx.windows().len();
+    sessions.0.update(cx, |t, cx| t.fake_session(cx));
+    sessions.1.update(cx, |y, cx| y.fake_session(cx));
+    sessions.2.update(cx, |k, cx| k.fake_session(cx));
+    draw(cx);
+    assert_eq!(side(cx), [Chat, StreamInfo]);
+    let reaches = shell.read_with(cx, |s, cx| s.chat_panel().unwrap().read(cx).info().read(cx).reaches());
+    assert_eq!(reaches, (true, true, true), "el título va a las tres");
+
+    let at = gpui_kit::point(px(50.), px(60.));
+    main.update(cx, |m, cx| m.float_panel(Chat, at, cx));
+    draw(cx);
+    assert_eq!((cx.windows().len(), side(cx)), (base + 1, vec![StreamInfo]));
+    main.update(cx, |m, cx| m.float_panel(StreamInfo, at, cx));
+    draw(cx);
+    assert_eq!((cx.windows().len(), side(cx)), (base + 2, vec![]));
+    assert!(shell.read_with(cx, |s, _| s.chat_panel().is_none()), "sin nada dentro, el panel lateral se quita");
+    for window in cx.windows() {
+        cx.update_window(window, |_, window, cx| frame(window, cx)).unwrap();
+    }
+    // Lo que dice una ventana al ocultarse no se guarda.
+    main.update(cx, |m, _| {
+        m.panel_moved(Chat, Bounds { origin: at, size: size(px(-16.), px(-8.)) });
+        m.settings_moved(Bounds { origin: at, size: size(px(-16.), px(-8.)) });
+        assert!(m.config.ui.floating.iter().all(|f| f.width > 300.));
+        assert!(m.config.ui.settings_window.is_none());
+    });
+    // Cada una vuelve sola; y el botón de la barra las trae todas.
+    main.update(cx, |m, cx| m.dock_side(Chat, cx));
+    draw(cx);
+    assert_eq!((cx.windows().len(), side(cx)), (base + 1, vec![Chat]));
+    main.update(cx, |m, cx| m.float_panel(Chat, at, cx));
+    draw(cx);
+    main.update(cx, |m, cx| m.toggle_chat_panel(cx));
+    draw(cx);
+    assert_eq!((cx.windows().len(), side(cx)), (base, vec![Chat, StreamInfo]));
+    assert!(shell.read_with(cx, |s, _| s.chat_panel().is_some()));
+    main.update(cx, |m, _| m.engine.shutdown());
 }
 
 /// Con una cuenta conectada, iniciar pide antes título y categoría y no emite.
@@ -1114,6 +1175,44 @@ fn chat_source_styles(cx: &mut TestAppContext) {
         assert_eq!(feed(&cx), ChatFeed::default().with_preset(preset), "{name}");
     }
     assert_eq!(feed(&cx).background, ChatBackground::Bubbles);
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// «Canción»: del programa elegido como música, y cada aspecto deja sus campos y
+/// su caja a juego.
+#[gpui_kit::test]
+fn song_source_looks(cx: &mut TestAppContext) {
+    use crate::config::{SongLook, SongStyle};
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| {
+                m.config.audio.music_app = "Spotify.exe".into();
+                dialogs::add_source(m, dialogs::NewSource::Song, window, cx);
+            });
+            frame(window, cx);
+            main.read(cx).selected.expect("queda seleccionada")
+        })
+        .unwrap();
+    let style = |cx: &gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| match &m.source(id).unwrap().kind {
+            SourceKind::NowPlaying(style) => style.clone(),
+            kind => panic!("{kind:?}"),
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let first = SongStyle { app: "Spotify".into(), ..SongStyle::default() };
+    assert_eq!(style(&cx), first);
+    for (i, look) in SongLook::ALL.into_iter().enumerate().rev() {
+        let selector: &'static str = Box::leak(format!("song-look-{i}").into_boxed_str());
+        let button = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| frame(window, cx));
+        assert_eq!(style(&cx), first.with_look(look), "{look:?}");
+        let size = main.read_with(&cx, |m, _| m.source(id).map(|s| (s.w, s.h)).unwrap());
+        assert_eq!(size, first.with_look(look).box_size(), "{look:?}");
+    }
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

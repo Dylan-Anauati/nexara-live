@@ -21,6 +21,8 @@ pub mod recorder;
 pub mod animation;
 #[cfg(windows)]
 pub mod design;
+#[cfg(windows)]
+pub mod now_playing;
 pub mod mic_effects;
 pub mod motion;
 pub mod replay;

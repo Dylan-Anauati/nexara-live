@@ -1095,6 +1095,8 @@ pub enum SourceKind {
     Browser(BrowserSource),
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
+    /// «Canción»: lo que suena en el equipo.
+    NowPlaying(SongStyle),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1785,6 +1787,186 @@ impl Default for AlertLooks {
     }
 }
 
+/// A qué lado se pega la canción dentro de su caja: 0, al principio; 1, al final.
+pub fn song_anchor(center: f32, canvas: f32) -> f32 {
+    match center / canvas.max(1.0) {
+        c if c < 0.4 => 0.0,
+        c if c > 0.6 => 1.0,
+        _ => 0.5,
+    }
+}
+
+/// Cómo se reparte la fuente «Canción».
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SongLook {
+    /// Carátula a la izquierda y los textos al lado.
+    #[default]
+    Card,
+    /// Como la tarjeta, con la raya y las esquinas de las alertas tácticas.
+    Tactical,
+    /// Todo en una línea.
+    Slim,
+    /// Carátula grande y los textos debajo.
+    Poster,
+}
+
+impl SongLook {
+    pub const ALL: [Self; 4] = [Self::Card, Self::Tactical, Self::Slim, Self::Poster];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Card => tr("Tarjeta", "Card"),
+            Self::Tactical => tr("Táctica", "Tactical"),
+            Self::Slim => tr("Una línea", "One line"),
+            Self::Poster => tr("Carátula grande", "Big cover"),
+        }
+    }
+}
+
+/// Fuente «Canción». Las medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SongStyle {
+    pub look: SongLook,
+    /// El programa («Spotify»); vacío, cualquiera que suene.
+    pub app: String,
+    /// Tamaño de letra del título (el resto va en proporción).
+    pub size: f32,
+    pub font: CountdownFont,
+    pub rgb: u32,
+    /// El de la barra, las rayas y el rótulo.
+    pub accent: u32,
+    /// En vez de `accent`, el color más vivo de la carátula.
+    pub cover_accent: bool,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+    /// La carátula, borrosa, detrás de todo.
+    pub cover_background: bool,
+    pub radius: f32,
+    /// Encima del título; vacío, nada.
+    pub label: String,
+    pub cover: bool,
+    pub artist: bool,
+    /// La barra de por dónde va.
+    pub progress: bool,
+    /// Las rayas que se mueven.
+    pub bars: bool,
+    /// Lo que se queda a la vista al empezar cada canción; 0, siempre.
+    pub seconds: u32,
+    pub entrance: AlertEntrance,
+    /// Quita «(Video Oficial)» y parecidos.
+    pub clean: bool,
+}
+
+impl Default for SongStyle {
+    fn default() -> Self {
+        Self {
+            look: SongLook::Card,
+            app: String::new(),
+            size: 28.0,
+            font: CountdownFont::System,
+            rgb: 0xFFFFFF,
+            accent: 0x7C6CFF,
+            cover_accent: true,
+            bg_rgb: 0x14141C,
+            bg_opacity: 0.86,
+            cover_background: false,
+            radius: 18.0,
+            label: tr("Sonando ahora", "Now playing").into(),
+            cover: true,
+            artist: true,
+            progress: true,
+            bars: true,
+            seconds: 0,
+            entrance: AlertEntrance::Left,
+            clean: true,
+        }
+    }
+}
+
+impl SongStyle {
+    pub const MAX_SECONDS: u32 = 600;
+
+    /// Este aspecto, con lo elegido que no depende de él.
+    pub fn with_look(&self, look: SongLook) -> Self {
+        let base = Self {
+            app: self.app.clone(),
+            size: self.size,
+            label: self.label.clone(),
+            seconds: self.seconds,
+            entrance: self.entrance,
+            clean: self.clean,
+            look,
+            ..Self::default()
+        };
+        match look {
+            SongLook::Card => base,
+            SongLook::Tactical => Self {
+                font: CountdownFont::Technical,
+                bg_rgb: 0x12161C,
+                bg_opacity: 0.94,
+                radius: 4.0,
+                accent: 0xFF9A2E,
+                cover_accent: false,
+                ..base
+            },
+            SongLook::Slim => Self { radius: 200.0, ..base },
+            SongLook::Poster => Self { cover_background: true, bg_opacity: 0.95, radius: 24.0, ..base },
+        }
+    }
+
+    /// La caja en la que cabe.
+    pub fn box_size(&self) -> (f32, f32) {
+        let (w, h) = match self.look {
+            SongLook::Card | SongLook::Tactical => (20.0, 5.4),
+            SongLook::Slim => (22.0, 2.6),
+            SongLook::Poster => (11.0, 16.0),
+        };
+        ((w * self.size).round(), (h * self.size).round())
+    }
+
+    /// El título sin los añadidos de los vídeos, y el artista sin los del canal.
+    pub fn texts(&self, title: &str, artist: &str) -> (String, String) {
+        const EXTRA: [&str; 13] = [
+            "official", "oficial", "video", "vídeo", "audio", "lyric", "letra", "visualizer", "visualizador", "explicit", "hd", "hq", "4k",
+        ];
+        if !self.clean {
+            return (title.trim().into(), artist.trim().into());
+        }
+        let artist = artist.trim();
+        let artist = artist.strip_suffix(" - Topic").or(artist.strip_suffix("VEVO")).unwrap_or(artist).trim();
+        let mut rest = title.trim();
+        let mut out = String::new();
+        while let Some(open) = rest.find(['(', '[']) {
+            let close = if rest[open..].starts_with('(') { ')' } else { ']' };
+            let Some(end) = rest[open..].find(close).map(|i| open + i + 1) else { break };
+            let inside = rest[open..end].to_lowercase();
+            let extra = inside.split(|c: char| !c.is_alphanumeric()).any(|word| EXTRA.iter().any(|e| word.strip_suffix('s').unwrap_or(word) == *e));
+            out.push_str(&rest[..if extra { open } else { end }]);
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        let mut clean = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        // «Artista - Título», con el artista ya al lado.
+        if let Some((before, after)) = clean.split_once(" - ")
+            && !after.trim().is_empty()
+            && before.trim().to_lowercase() == artist.to_lowercase()
+        {
+            clean = after.trim().into();
+        }
+        (if clean.is_empty() { title.trim().into() } else { clean }, artist.into())
+    }
+
+    fn normalize(&mut self) {
+        let default = Self::default();
+        let clamp = |v: f32, default: f32, min: f32, max: f32| if v.is_finite() { v.clamp(min, max) } else { default };
+        self.size = clamp(self.size, default.size, 8.0, 200.0);
+        self.bg_opacity = clamp(self.bg_opacity, default.bg_opacity, 0.0, 1.0);
+        self.radius = clamp(self.radius, default.radius, 0.0, 400.0);
+        self.seconds = self.seconds.min(Self::MAX_SECONDS);
+    }
+}
+
 /// Fuente «Alertas»: lo que llega a «Actividad» de todas las plataformas, en
 /// todas las salidas ([`Self::everywhere`]); o «Alertas de Twitch»: sus
 /// suscripciones y regalos, sólo en la emisión de Twitch. Las medidas van en
@@ -1982,6 +2164,7 @@ impl SourceKind {
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
+                | SourceKind::NowPlaying(_)
         )
     }
 
@@ -2018,6 +2201,7 @@ impl SourceKind {
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(style) if style.everywhere => tr("Alertas", "Alerts"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
+            SourceKind::NowPlaying(_) => tr("Canción", "Song"),
         }
     }
 }
@@ -2079,6 +2263,19 @@ fn chat_feed_rect(cw: f32, ch: f32) -> Rect {
 fn twitch_alerts_rect(cw: f32, ch: f32) -> Rect {
     let (w, h) = if ch > cw { ((cw * 0.9).round(), (ch * 0.2).round()) } else { ((cw * 0.42).round(), (ch * 0.3).round()) };
     (((cw - w) / 2.0).round(), (ch * 0.06).round(), w, h)
+}
+
+/// Caja por defecto de la fuente «Canción»: abajo a la izquierda; en vertical,
+/// centrada arriba, donde no la tapan los botones de cada plataforma.
+fn song_rect(style: &SongStyle, cw: f32, ch: f32) -> Rect {
+    let (w, h) = style.box_size();
+    let fit = (cw * 0.94 / w).min(1.0);
+    let (w, h) = ((w * fit).round(), (h * fit).round());
+    if ch > cw {
+        (((cw - w) / 2.0).round(), (ch * 0.12).round(), w, h)
+    } else {
+        ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
+    }
 }
 
 /// La caja que se le daba antes en cualquier lienzo: un tercio del ancho, abajo
@@ -2165,6 +2362,21 @@ impl Crop {
 }
 
 impl Source {
+    /// Da a la fuente «Canción» la caja de su aspecto, sin moverla del borde del
+    /// lienzo en el que está.
+    pub fn fit_song(&mut self, canvas: (u32, u32)) {
+        let SourceKind::NowPlaying(style) = &self.kind else { return };
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let (w, h) = style.box_size();
+        let fit = (cw * 0.94 / w).min(ch * 0.94 / h).min(1.0);
+        let (w, h) = ((w * fit).round(), (h * fit).round());
+        let x = song_anchor(self.x + self.w / 2.0, cw);
+        let y = song_anchor(self.y + self.h / 2.0, ch);
+        self.x = (self.x + (self.w - w) * x).round();
+        self.y = (self.y + (self.h - h) * y).round();
+        (self.w, self.h) = (w, h);
+    }
+
     /// Disposición en `canvas`. Sin disposición vertical propia se usa la principal.
     pub fn layout(&self, canvas: Canvas) -> Layout {
         let main = Layout { x: self.x, y: self.y, w: self.w, h: self.h, crop: self.crop, visible: self.visible };
@@ -2293,6 +2505,7 @@ impl Source {
             SourceKind::Chat(_) => chat_rect(cw, ch),
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
+            SourceKind::NowPlaying(style) => song_rect(style, cw, ch),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -2646,7 +2859,7 @@ pub struct UiSettings {
     pub hide_window: bool,
     /// Paneles sacados a su propia ventana (ver `ui::floating`).
     pub floating: Vec<FloatingPanel>,
-    /// Dónde está la ventana de Ajustes y lo que mide.
+    /// Lo que mide la ventana de Ajustes: siempre se abre centrada en la principal.
     pub settings_window: Option<SavedBounds>,
     /// Orden de los paneles inferiores, de izquierda a derecha. Los que falten
     /// van detrás, en el de por defecto (ver [`UiSettings::ordered_panels`]).
@@ -2694,6 +2907,10 @@ pub enum DockPanel {
     Controls,
     /// Sólo en el modo simple (ver `ui::simple::setup_body`).
     Setup,
+    /// El chat y la información del stream no van abajo, sino en el panel
+    /// lateral (ver `ui::live_panel`). Aquí sólo para sacarlos a su ventana.
+    Chat,
+    StreamInfo,
 }
 
 /// Sitio de una ventana (px lógicos del escritorio).
@@ -2708,6 +2925,14 @@ pub struct SavedBounds {
 impl From<gpui_kit::Bounds<gpui_kit::Pixels>> for SavedBounds {
     fn from(b: gpui_kit::Bounds<gpui_kit::Pixels>) -> Self {
         Self { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into() }
+    }
+}
+
+impl SavedBounds {
+    /// Al ocultarse o cerrarse, una ventana puede decir que no mide nada: eso
+    /// no es un sitio donde volver a abrirla.
+    pub fn is_usable(self) -> bool {
+        self.width >= 120. && self.height >= 80.
     }
 }
 
@@ -2983,6 +3208,7 @@ impl Config {
                     SourceKind::TwitchAlerts(style) => {
                         style.normalize();
                     }
+                    SourceKind::NowPlaying(style) => style.normalize(),
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
                         c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
@@ -3213,6 +3439,35 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn song_titles_lose_what_videos_add() {
+        let style = SongStyle::default();
+        let texts = |title, artist| style.texts(title, artist);
+        assert_eq!(texts("Bad Bunny - Tití Me Preguntó (Video Oficial) | x", "Bad Bunny").0, "Tití Me Preguntó | x");
+        assert_eq!(texts("Tema [Official Music Video] (feat. Ana)", "AnaVEVO"), ("Tema (feat. Ana)".into(), "Ana".into()));
+        assert_eq!(texts("Tema (Lyrics)", "Ana - Topic"), ("Tema".into(), "Ana".into()));
+        // Lo demás se queda: «(Remix)», otro artista o un paréntesis sin cerrar.
+        assert_eq!(texts("Otro - Tema (Remix) (", "Ana").0, "Otro - Tema (Remix) (");
+        assert_eq!(texts("(Video)", "").0, "(Video)");
+        let raw = SongStyle { clean: false, ..style.clone() };
+        assert_eq!(raw.texts("Tema (Audio)", "Ana - Topic"), ("Tema (Audio)".into(), "Ana - Topic".into()));
+    }
+
+    #[test]
+    fn the_song_box_stays_at_its_edge() {
+        for canvas in [(1920, 1080), (1080, 1920)] {
+            let mut source = Source::new("Canción", SourceKind::NowPlaying(SongStyle::default()), canvas);
+            (source.x, source.y) = (canvas.0 as f32 - source.w, canvas.1 as f32 - source.h);
+            let SourceKind::NowPlaying(style) = &mut source.kind else { unreachable!() };
+            *style = style.with_look(SongLook::Poster);
+            source.fit_song(canvas);
+            assert!((source.y + source.h - canvas.1 as f32).abs() <= 1.0, "{canvas:?}");
+            assert!(source.x >= 0.0 && source.h > source.w);
+            let saved = serde_json::to_string(&source.kind).unwrap();
+            assert_eq!(serde_json::from_str::<SourceKind>(&saved).unwrap(), source.kind);
+        }
+    }
 
     #[test]
     fn separating_the_music_starts_with_youtube_only() {

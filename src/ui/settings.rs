@@ -113,17 +113,19 @@ fn show(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, cx: &mut App
         });
         return;
     }
-    let owner = main.read(cx).window.and_then(|home| home.update(cx, |_, window, _| native_window(window)).ok().flatten());
-    let saved = main.read(cx).config.ui.settings_window.map(Bounds::from);
-    // Si la pantalla donde estaba ya no está conectada, centrada.
-    let display = saved.and_then(|b| cx.displays().into_iter().find(|d| d.bounds().contains(&b.center())));
-    let bounds = saved
-        .filter(|_| display.is_some())
-        .unwrap_or_else(|| Bounds::centered(None, saved.map_or(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |b| b.size), cx));
+    let home = main.read(cx).window.and_then(|home| home.update(cx, |_, window, _| (native_window(window), window.bounds())).ok());
+    let (owner, over) = home.map_or((None, None), |(owner, over)| (owner, Some(over)));
+    let saved = main.read(cx).config.ui.settings_window.filter(|b| b.is_usable());
+    let wanted = saved.map_or(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |b| Bounds::from(b).size);
+    let display = over.and_then(|b| cx.displays().into_iter().find(|d| d.bounds().contains(&b.center())));
+    let bounds = match over {
+        Some(over) => centered_over(over, wanted, display.as_ref().map(|d| d.visible_bounds())),
+        None => Bounds::centered(None, wanted, cx),
+    };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display.map(|d| d.id()),
-        window_min_size: Some(size(px(660.), px(420.))),
+        window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         is_minimizable: false,
         titlebar: Some(TitlebarOptions { title: Some(tr("Ajustes", "Settings").into()), ..TitleBar::title_bar_options() }),
         ..TitleBar::window_options()
@@ -147,6 +149,16 @@ fn show(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, cx: &mut App
     }
 }
 
+/// `wanted` centrada en la ventana principal, sin salirse de su pantalla.
+fn centered_over(home: Bounds<Pixels>, wanted: Size<Pixels>, screen: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let wanted = wanted.max(&size(px(MIN_WIDTH), px(MIN_HEIGHT)));
+    let Some(screen) = screen else { return Bounds::centered_at(home.center(), wanted) };
+    let fits = wanted.min(&screen.size);
+    let centered = Bounds::centered_at(home.center(), fits).origin;
+    let last = screen.bottom_right() - point(fits.width, fits.height);
+    Bounds { origin: centered.min(&last).max(&screen.origin), size: fits }
+}
+
 fn build(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut App) -> Entity<SettingsView> {
     let m = main.read(cx);
     let config = m.config.clone();
@@ -167,7 +179,7 @@ fn build(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, window: &mu
     })
 }
 
-/// La ventana de Ajustes: se mueve y se agranda como cualquiera, y recuerda su sitio.
+/// La ventana de Ajustes: se mueve y se agranda como cualquiera, y recuerda lo que mide.
 struct SettingsWindow {
     view: Entity<SettingsView>,
     nav: Entity<SettingsNav>,
@@ -246,6 +258,8 @@ pub const TRANSITIONS_TAB: usize = 7;
 /// Tamaño de la ventana la primera vez.
 const WINDOW_WIDTH: f32 = 940.;
 const WINDOW_HEIGHT: f32 = 720.;
+const MIN_WIDTH: f32 = 660.;
+const MIN_HEIGHT: f32 = 420.;
 /// El cuerpo no se ensancha más: los controles quedarían lejos de su nombre.
 pub(super) const BODY_WIDTH: f32 = 980.;
 const NAV_WIDTH: f32 = 208.;
@@ -2702,5 +2716,26 @@ mod voice_tests {
         })
         .unwrap();
         main.update(cx, |m, _| m.engine.shutdown());
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::centered_over;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[core::prelude::v1::test]
+    fn settings_open_centred_over_the_app() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
+        let (screen, wanted) = (rect(1920., 0., 1920., 1040.), size(px(940.), px(720.)));
+        // Maximizada en la segunda pantalla, la ventana sobresale unos píxeles.
+        let over = centered_over(rect(1912., -8., 1936., 1056.), wanted, Some(screen));
+        assert_eq!(over, rect(2410., 160., 940., 720.));
+        // Arrimada a una esquina, no se sale de la pantalla.
+        assert_eq!(centered_over(rect(1800., -200., 400., 300.), wanted, Some(screen)).origin, point(px(1920.), px(0.)));
+        // Más grande que la pantalla: lo que quepa.
+        assert_eq!(centered_over(screen, size(px(3000.), px(3000.)), Some(screen)), screen);
+        // Nunca como una miniatura.
+        assert_eq!(centered_over(screen, size(px(10.), px(10.)), None).size, size(px(660.), px(420.)));
     }
 }

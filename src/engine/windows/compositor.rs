@@ -12,6 +12,8 @@ mod chat;
 mod chat_feed;
 #[path = "compose_gpu.rs"]
 mod compose_gpu;
+#[path = "now_playing.rs"]
+mod now_playing;
 #[path = "twitch_alerts.rs"]
 mod twitch_alerts;
 pub use twitch_alerts::alert_image;
@@ -226,6 +228,9 @@ pub struct Compositor {
     /// The Twitch alert on view and the cards drawn for it, by source id.
     alert: twitch_alerts::Shown,
     alerts: HashMap<u64, twitch_alerts::AlertCard>,
+    /// What this computer plays, and the "Song" sources by id.
+    songs: Arc<Vec<crate::engine::now_playing::Song>>,
+    players: HashMap<u64, now_playing::Player>,
     /// Layers of the "Twitch alerts" sources, kept out of the shared output.
     twitch_layers: Vec<Layer>,
     /// Only test alerts among them: they go to the preview, not the stream.
@@ -269,6 +274,8 @@ impl Compositor {
             feed_live: false,
             alert: Default::default(),
             alerts: HashMap::new(),
+            songs: Arc::default(),
+            players: HashMap::new(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
@@ -307,6 +314,7 @@ impl Compositor {
         }
         if !program && !preview {
             self.feeds.clear();
+            self.players.clear();
         }
     }
 
@@ -331,6 +339,7 @@ impl Compositor {
         self.texts.retain(|id, _| keep.get(id) == Some(&true));
         self.chats.retain(|id, _| keep.get(id) == Some(&true));
         self.feeds.retain(|id, _| keep.get(id) == Some(&true));
+        self.players.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
         // A new message comes in once the previous one has gone away; the same
         // message with new details (its picture arrived) just redraws.
@@ -376,6 +385,7 @@ impl Compositor {
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 self.feeds.remove(&source.id);
+                self.players.remove(&source.id);
                 continue;
             }
             let content = match &source.kind {
@@ -435,6 +445,10 @@ impl Compositor {
                 }
                 SourceKind::TwitchAlerts(style) => {
                     self.compose_twitch_alerts(source, style, &mut layers);
+                    continue;
+                }
+                SourceKind::NowPlaying(style) => {
+                    self.compose_song(source, style, &mut layers);
                     continue;
                 }
             };

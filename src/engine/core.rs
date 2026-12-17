@@ -445,6 +445,9 @@ struct Inner {
     twitch_alert: Mutex<Option<Arc<crate::config::TwitchAlert>>>,
     /// Últimos mensajes, para las fuentes «Chat».
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
+    /// Lo que suena en el equipo, para las fuentes «Canción».
+    #[cfg(windows)]
+    now_playing: Arc<super::now_playing::NowPlaying>,
     /// Última vez (ns) que la UI pintó el preview; si deja de pintarse (ventana
     /// oculta, pantalla bloqueada) el motor deja de renderizarlo.
     preview_seen_ns: AtomicU64,
@@ -490,6 +493,12 @@ pub struct Engine {
 /// ¿Se ve la fuente en algún lienzo activo?
 fn shown(source: &Source, vertical: bool) -> bool {
     source.visible || (vertical && source.layout(Canvas::Vertical).visible)
+}
+
+/// ¿Alguna escena tiene la fuente «Canción»?
+#[cfg(windows)]
+fn plays_songs(scenes: &[Scene]) -> bool {
+    scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(s.kind, SourceKind::NowPlaying(_)))
 }
 
 /// Capturas que conviene tener abiertas en directo aunque no se vean: las que
@@ -711,6 +720,8 @@ impl Engine {
             chat_highlight: Mutex::new(None),
             twitch_alert: Mutex::new(None),
             chat_messages: Mutex::default(),
+            #[cfg(windows)]
+            now_playing: Arc::default(),
             replay_secs: AtomicU32::new(config.output.replay_secs),
             preview_seen_ns: AtomicU64::new(super::sys::now_ns()),
             preview_tx,
@@ -733,6 +744,8 @@ impl Engine {
             renderer: Mutex::new(Renderer::Pending),
             enhanced: enhanced_session::Shared::default(),
         });
+        #[cfg(windows)]
+        inner.now_playing.want(plays_songs(&config.scenes));
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
         // avisa al hilo de control y nunca espera a que termine ese ajuste.
         let (adapt_tx, adapt_rx) = crossbeam_channel::bounded(1);
@@ -769,6 +782,12 @@ impl Engine {
     }
 
     // ----- escena y captura -----
+
+    /// Los programas que tienen música puesta, para elegir uno.
+    #[cfg(windows)]
+    pub fn playing_apps(&self) -> Vec<String> {
+        self.inner.now_playing.apps()
+    }
 
     /// Últimos mensajes del chat, en orden, para las fuentes «Chat».
     pub fn set_chat_messages(&self, messages: Vec<crate::config::ChatMessage>) {
@@ -952,6 +971,8 @@ impl Engine {
     pub fn set_scenes(&self, scenes: &[Scene]) {
         let vertical = self.inner.vertical.lock().is_some();
         *self.inner.standby.lock() = standby_captures(scenes, vertical);
+        #[cfg(windows)]
+        self.inner.now_playing.want(plays_songs(scenes));
     }
 
     /// Un arrastre sólo cambia la geometría. Los lectores conservan su escena
@@ -2358,7 +2379,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
-                    | SourceKind::TwitchAlerts(_));
+                    | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_));
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
@@ -2372,6 +2393,15 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         }
         let chat_messages = inner.chat_messages.lock().clone();
         let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
+        #[cfg(windows)]
+        let feeds_changed = {
+            let songs = inner.now_playing.songs();
+            let mut changed = feeds_changed;
+            for (comp, changed) in comps.iter_mut().zip(&mut changed) {
+                *changed |= comp.update_songs(&songs, any_live);
+            }
+            changed
+        };
         let stage_size = *inner.preview_size.lock();
         // Con una escena en preparación, lo que sale se ve en pequeño.
         let preview_size = if staged.is_some() { stage_size.map(|(w, h)| (w / 4, h / 4)) } else { stage_size };

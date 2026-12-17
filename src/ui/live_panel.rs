@@ -1,17 +1,18 @@
-//! Panel lateral: el chat combinado
-//! de Twitch y YouTube y la información del stream de Twitch.
+//! Panel lateral: el chat combinado de Twitch, YouTube y Kick y la información
+//! del stream. Cada uno se puede sacar a su propia ventana (ver `ui::floating`).
 
 use super::chat::{self, Chat};
 use super::kick::Kick;
 use super::kick_account::KickAccount;
 use super::main_view::MainView;
-use super::twitch::{Twitch, languages, lucide};
+use super::floating::PanelDrag;
+use super::go_live::GoLive;
+use super::twitch::{Twitch, lucide};
 use super::youtube::YouTube;
 use super::{AppIcon, palette};
-use crate::config::Platform;
+use crate::config::{DockPanel, Platform};
 use crate::i18n::tr;
 use crate::kick::Status as KickStatus;
-use crate::twitch::api;
 use crate::twitch::chat::ChatStatus;
 use crate::twitch::commands;
 use crate::youtube::chat::Status as YtStatus;
@@ -19,17 +20,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Position};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
 pub const PANEL_WIDTH: f32 = 340.;
 
@@ -63,14 +62,8 @@ impl SendTarget {
     }
 }
 
-/// Textos de ejemplo de los campos: mensaje, título, categoría y etiquetas.
-fn placeholders() -> [&'static str; 4] {
-    [
-        tr("Enviar un mensaje", "Send a message"),
-        tr("Título del directo", "Stream title"),
-        tr("Busca una categoría", "Search for a category"),
-        tr("Español, programacion", "English, programming"),
-    ]
+fn message_hint() -> &'static str {
+    tr("Enviar un mensaje", "Send a message")
 }
 
 /// Aviso de sesión caducada de cualquiera de los chats.
@@ -85,25 +78,20 @@ pub struct LivePanel {
     youtube: Entity<YouTube>,
     kick: Entity<Kick>,
     kick_account: Entity<KickAccount>,
-    tab: usize,
+    /// Lo que enseña esta ventana si no es el panel lateral.
+    part: Option<DockPanel>,
+    /// Pestaña elegida en el panel lateral.
+    tab: DockPanel,
+    /// Las pestañas que hay (ver `MainView::side_panels`).
+    tabs: Vec<DockPanel>,
     target: SendTarget,
     message: Entity<InputState>,
-    title: Entity<InputState>,
-    category: Entity<InputState>,
-    tags: Entity<InputState>,
-    language: String,
-    /// Categoría elegida de la lista de resultados (la del canal al cargar).
-    category_pick: Option<api::Category>,
-    results: Vec<api::Category>,
-    searching: bool,
-    search_seq: u64,
-    loaded_revision: u64,
-    form_error: Option<String>,
+    info: Entity<GoLive>,
     /// Sugerencia de comando seleccionada y si el usuario cerró la lista (Esc).
     suggestion_ix: usize,
     suggestions_dismissed: bool,
-    /// Idioma de los textos de ejemplo de los campos (`true`: inglés). Se
-    /// rehacen al pintar si ha cambiado.
+    /// Idioma del texto de ejemplo del mensaje (`true`: inglés). Se rehace al
+    /// pintar si ha cambiado.
     placeholders_english: bool,
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
@@ -112,29 +100,26 @@ pub struct LivePanel {
 }
 
 impl LivePanel {
-    pub fn new(
-        main: Entity<MainView>,
-        chat: Entity<Chat>,
-        twitch: Entity<Twitch>,
-        youtube: Entity<YouTube>,
-        kick: Entity<Kick>,
-        kick_account: Entity<KickAccount>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let [message_hint, title_hint, category_hint, tags_hint] = placeholders();
-        let message = cx.new(|cx| InputState::new(window, cx).placeholder(message_hint));
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder(title_hint));
-        let category = cx.new(|cx| InputState::new(window, cx).placeholder(category_hint));
-        let tags = cx.new(|cx| InputState::new(window, cx).placeholder(tags_hint));
+    /// `part`: `None`, el panel lateral con sus pestañas; si no, sólo eso, en su
+    /// propia ventana.
+    pub fn new(main: Entity<MainView>, part: Option<DockPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (chat, twitch, youtube, kick, kick_account) = {
+            let m = main.read(cx);
+            (m.chat.clone(), m.twitch.clone(), m.youtube.clone(), m.kick.clone(), m.kick_account.clone())
+        };
+        let message = cx.new(|cx| InputState::new(window, cx).placeholder(message_hint()));
+        let info = cx.new(|cx| GoLive::panel(&main, window, cx));
         let _subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
             cx.observe(&kick, |_, _, cx| cx.notify()),
             cx.observe(&kick_account, |_, _, cx| cx.notify()),
-            cx.observe_in(&twitch, window, |this: &mut Self, twitch, window, cx| {
-                this.sync_form(&twitch, window, cx);
-                cx.notify();
+            cx.observe(&twitch, |_, _, cx| cx.notify()),
+            // Al sacar o devolver el chat o la información cambian las pestañas.
+            cx.observe(&main, |this: &mut Self, main, cx| {
+                if main.read(cx).side_panels(cx) != this.tabs {
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&message, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.on_enter(window, cx),
@@ -145,78 +130,37 @@ impl LivePanel {
                 }
                 _ => {}
             }),
-            cx.subscribe_in(&category, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.category_changed(window, cx);
-                }
-            }),
-            cx.subscribe_in(&title, window, |_, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
         ];
-        let mut this = Self {
+        Self {
             main,
             chat,
-            twitch: twitch.clone(),
+            twitch,
             youtube,
             kick,
             kick_account,
-            tab: 0,
+            part,
+            tab: part.unwrap_or(DockPanel::Chat),
+            tabs: Vec::new(),
             target: SendTarget::All,
             message,
-            title,
-            category,
-            tags,
-            language: "es".into(),
-            category_pick: None,
-            results: Vec::new(),
-            searching: false,
-            search_seq: 0,
-            loaded_revision: 0,
-            form_error: None,
+            info,
             suggestion_ix: 0,
             suggestions_dismissed: false,
             placeholders_english: crate::i18n::is_english(),
             #[cfg(test)]
             renders: 0,
             _subs,
-        };
-        this.sync_form(&twitch, window, cx);
-        this
-    }
-
-    /// Rellena el formulario cuando llega información del canal nueva.
-    fn sync_form(&mut self, twitch: &Entity<Twitch>, window: &mut Window, cx: &mut Context<Self>) {
-        let t = twitch.read(cx);
-        if t.channel_revision == self.loaded_revision {
-            return;
         }
-        self.loaded_revision = t.channel_revision;
-        let Some(info) = t.channel.clone() else { return };
-        self.title.update(cx, |s, cx| s.set_value(info.title.clone(), window, cx));
-        self.category.update(cx, |s, cx| s.set_value(info.game_name.clone(), window, cx));
-        self.tags.update(cx, |s, cx| s.set_value(info.tags.join(", "), window, cx));
-        self.language = if info.broadcaster_language.is_empty() { "other".into() } else { info.broadcaster_language };
-        self.category_pick =
-            (!info.game_id.is_empty()).then(|| api::Category { id: info.game_id, name: info.game_name });
-        self.results.clear();
-        self.searching = false;
-        self.form_error = None;
     }
 
-    /// Pone los textos de ejemplo en el idioma actual si ha cambiado desde la última vez.
+    /// Pone el texto de ejemplo en el idioma actual si ha cambiado desde la última vez.
     fn sync_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let english = crate::i18n::is_english();
         if english == self.placeholders_english {
             return;
         }
         self.placeholders_english = english;
-        let inputs = [&self.message, &self.title, &self.category, &self.tags];
-        for (input, text) in inputs.into_iter().zip(placeholders()) {
-            input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
-        }
+        self.message.update(cx, |s, cx| s.set_placeholder(message_hint(), window, cx));
     }
 
     /// (Twitch, YouTube, Kick): chats conectados a los que se puede escribir.
@@ -263,91 +207,6 @@ impl LivePanel {
         if sent {
             self.message.update(cx, |s, cx| s.set_value("", window, cx));
         }
-    }
-
-    fn category_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.category.read(cx).value().trim().to_string();
-        if self.category_pick.as_ref().is_some_and(|c| c.name == query) {
-            return;
-        }
-        // Al escribir, la categoría anterior deja de estar elegida.
-        self.category_pick = None;
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        self.searching = !query.is_empty();
-        if query.is_empty() {
-            self.results.clear();
-            cx.notify();
-            return;
-        }
-        let twitch = self.twitch.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(300)).await;
-            let search = this
-                .update(cx, |this, cx| {
-                    if this.search_seq != seq {
-                        return None;
-                    }
-                    twitch.read(cx).search_categories(query)
-                })
-                .ok()
-                .flatten();
-            let Some(search) = search else { return };
-            let result = search.await;
-            this.update(cx, |this, cx| {
-                if this.search_seq != seq {
-                    return;
-                }
-                this.searching = false;
-                this.results = result.unwrap_or_else(|e| {
-                    log::warn!("Búsqueda de categorías: {e:#}");
-                    Vec::new()
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn pick(&mut self, category: api::Category, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_seq += 1;
-        self.searching = false;
-        self.results.clear();
-        let name = category.name.clone();
-        self.category_pick = Some(category);
-        self.category.update(cx, |s, cx| s.set_value(name, window, cx));
-        cx.notify();
-    }
-
-    fn save(&mut self, cx: &mut Context<Self>) {
-        match self.form_info(cx) {
-            Ok(info) => {
-                self.form_error = None;
-                self.twitch.update(cx, |t, cx| t.save_channel(info, cx));
-            }
-            Err(error) => self.form_error = Some(error),
-        }
-        cx.notify();
-    }
-
-    fn form_info(&self, cx: &App) -> Result<api::ChannelInfo, String> {
-        let title = self.title.read(cx).value().trim().to_string();
-        if title.is_empty() {
-            return Err(tr("El título no puede estar vacío", "The title can't be empty").into());
-        }
-        if title.chars().count() > 140 {
-            return Err(tr("El título admite como máximo 140 caracteres", "The title can be at most 140 characters").into());
-        }
-        let category_text = self.category.read(cx).value().trim().to_string();
-        let (game_id, game_name) = match &self.category_pick {
-            Some(c) => (c.id.clone(), c.name.clone()),
-            None if category_text.is_empty() => (String::new(), String::new()),
-            None => return Err(tr("Elige la categoría de la lista de resultados", "Choose the category from the results list").into()),
-        };
-        let tags = api::parse_tags(&self.tags.read(cx).value())?;
-        Ok(api::ChannelInfo { title, game_id, game_name, broadcaster_language: self.language.clone(), tags })
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -739,170 +598,54 @@ impl LivePanel {
         )
     }
 
-    fn info_tab(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.twitch.read(cx);
-        let busy = t.channel_busy;
-        let error = self.form_error.clone().or_else(|| t.channel_error.clone());
-        let loaded = t.channel.is_some();
-        let notification_url = t.user.as_ref().map(|u| u.edit_stream_info_url());
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let label = |text: &'static str| div().text_xs().font_semibold().text_color(muted).child(text);
-        let title_len = self.title.read(cx).value().chars().count();
-
-        let mut languages: Vec<(String, String)> =
-            languages().iter().map(|(code, name)| (code.to_string(), name.to_string())).collect();
-        if !languages.iter().any(|(code, _)| *code == self.language) {
-            languages.push((self.language.clone(), self.language.to_uppercase()));
+    /// Nombre del chat o de la información; en el panel lateral, además, se
+    /// arrastra para sacarlo a su ventana.
+    fn heading(&self) -> AnyElement {
+        if self.part.is_some() {
+            // En su ventana, el título ya está en la barra.
+            return div().flex_1().into_any_element();
         }
-        let current = languages.iter().find(|(code, _)| *code == self.language).map(|(_, n)| n.clone()).unwrap_or_default();
-        let weak = cx.entity().downgrade();
-        let selected = self.language.clone();
-        let language = Button::new("twitch-language").outline().small().label(current).dropdown_caret(true).dropdown_menu(
-            move |mut menu, _, _| {
-                for (code, name) in languages.iter().cloned() {
-                    let weak = weak.clone();
-                    let checked = code == selected;
-                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.language = code.clone();
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
-                }
-                menu
-            },
-        );
-
-        let results = self.results.iter().enumerate().map(|(ix, category)| {
-            let category = category.clone();
-            div()
-                .id(("twitch-category", ix))
-                .px_2()
-                .py_1p5()
-                .rounded(theme.radius)
-                .text_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(palette::row_hover()))
-                .child(category.name.clone())
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(category.clone(), window, cx)))
-        });
-        let no_results = !self.searching && self.results.is_empty() && self.category_pick.is_none() && {
-            !self.category.read(cx).value().trim().is_empty()
-        };
-        let body = v_flex()
-            .gap_4()
-            .p_3()
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(h_flex().justify_between().child(label(tr("TÍTULO", "TITLE"))).child(
-                        div().text_xs().text_color(if title_len > 140 { palette::live() } else { muted }).child(format!("{title_len}/140")),
-                    ))
-                    .child(Input::new(&self.title).small()),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(label(tr("CATEGORÍA", "CATEGORY")))
-                    .child(Input::new(&self.category).small().prefix(lucide("search").small().text_color(muted)))
-                    .when(self.searching, |el| el.child(div().text_xs().text_color(muted).child(tr("Buscando…", "Searching…"))))
-                    .when(no_results, |el| el.child(div().text_xs().text_color(muted).child(tr("Sin resultados", "No results"))))
-                    .when(!self.results.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .p_1()
-                                .rounded(theme.radius)
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.popover)
-                                .children(results),
-                        )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(label(tr("ETIQUETAS", "TAGS")))
-                    .child(Input::new(&self.tags).small())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(tr(
-                                "Separadas por comas. Hasta 10, sólo letras y números (máx. 25 caracteres).",
-                                "Comma-separated. Up to 10, letters and numbers only (max. 25 characters).",
-                            )),
-                    ),
-            )
-            .child(v_flex().gap_1p5().child(label(tr("IDIOMA", "LANGUAGE"))).child(h_flex().child(language)))
-            .when_some(notification_url, |el, url| {
-                el.child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(label(tr("NOTIFICACIÓN DE DIRECTO", "GO LIVE NOTIFICATION")))
-                        .child(div().text_xs().text_color(muted).child(tr(
-                            "Twitch no deja cambiarla desde aplicaciones externas: se edita en su panel, junto al resto de la información.",
-                            "Twitch doesn't let external apps change it: edit it in its dashboard, along with the rest of the info.",
-                        )))
-                        .child(
-                            h_flex().child(
-                                Button::new("twitch-notification")
-                                    .outline()
-                                    .small()
-                                    .icon(lucide("external-link"))
-                                    .label(tr("Editar en Twitch", "Edit on Twitch"))
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            ),
-                        ),
-                )
-            })
-            .when_some(error, |el, error| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(theme.radius)
-                        .bg(palette::live().opacity(0.12))
-                        .text_color(palette::live())
-                        .text_xs()
-                        .child(error),
-                )
-            });
-        v_flex()
+        let (kind, (es, en)) = (self.tab, self.tab.title());
+        div()
+            .id("side-title")
+            .debug_selector(|| "side-title".into())
             .flex_1()
-            .min_h_0()
-            .child(div().flex_1().min_h_0().child(v_flex().size_full().overflow_y_scrollbar().child(body)))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_2()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        Button::new("twitch-reload")
-                            .ghost()
-                            .small()
-                            .icon(lucide("refresh-cw"))
-                            .tooltip(tr("Volver a cargar desde Twitch", "Reload from Twitch"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.twitch.update(cx, |t, cx| t.load_channel(cx));
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("twitch-save")
-                            .primary()
-                            .small()
-                            .label(tr("Actualizar", "Update"))
-                            .loading(busy)
-                            .disabled(busy || !loaded)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
-                    ),
-            )
+            .min_w_0()
+            .truncate()
+            .cursor_grab()
+            .text_sm()
+            .font_semibold()
+            .child(tr(es, en))
+            .on_drag(PanelDrag(kind), |drag, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| *drag)
+            })
+            .into_any_element()
+    }
+
+    /// Saca a su ventana lo que se está viendo, o lo devuelve al panel lateral.
+    fn float_button(&self) -> impl IntoElement + use<> {
+        let (kind, out) = (self.tab, self.part.is_some());
+        let (icon, tip) = if out {
+            (lucide("panel-right"), tr("Volver a la ventana principal", "Back to the main window"))
+        } else {
+            (Icon::default().path("midulive/picture-in-picture-2.svg"), tr("Abrir en su propia ventana", "Open in its own window"))
+        };
+        let main = self.main.clone();
+        let button = Button::new("side-float").ghost().xsmall().icon(icon).tooltip(tip).on_click(move |_, window, cx| {
+            if out {
+                // En otra tarea: devolverlo cierra esta ventana.
+                let main = main.clone();
+                cx.defer(move |cx| main.update(cx, |m, cx| m.dock_side(kind, cx)));
+                return;
+            }
+            // Encima de donde estaba, un poco hacia dentro.
+            let bounds = window.bounds();
+            let step = point(kind.window_size().width + px(60.), px(-90.));
+            let origin = point(bounds.right() - step.x, bounds.top() - step.y);
+            main.update(cx, |m, cx| m.float_panel(kind, origin, cx));
+        });
+        div().debug_selector(|| "side-float".into()).child(button)
     }
 }
 
@@ -913,6 +656,10 @@ impl Render for LivePanel {
             self.renders += 1;
         }
         self.sync_placeholders(window, cx);
+        self.tabs = self.main.read(cx).side_panels(cx);
+        if self.part.is_none() && !self.tabs.contains(&self.tab) {
+            self.tab = self.tabs.first().copied().unwrap_or(DockPanel::Chat);
+        }
         let theme = cx.theme().clone();
         let (twitch_on, youtube_on) = (self.twitch.read(cx).user.is_some(), self.youtube.read(cx).channel.is_some());
         let dot = |ok: bool, expired: bool| if expired { palette::warn() } else if ok { palette::ok() } else { theme.muted_foreground };
@@ -936,51 +683,63 @@ impl Render for LivePanel {
             .gap_3()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().min_w_0().text_sm().font_semibold().child("Chat"))
+            .child(self.heading())
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
             .when(kick_on, |el| el.child(platform(Platform::Kick, kick_dot)))
             .child(
-                Button::new("chat-panel-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(tr("Ocultar el panel", "Hide the panel"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+                h_flex().flex_none().child(self.float_button()).when(self.part.is_none(), |el| {
+                    el.child(
+                        Button::new("chat-panel-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(tr("Ocultar el panel", "Hide the panel"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+                    )
+                }),
             );
-        // La información del stream es de Twitch: sin Twitch sólo queda el chat.
-        if !twitch_on {
-            self.tab = 0;
-        }
-        let labels = if twitch_on { vec!["Chat", tr("Información del stream", "Stream info")] } else { vec!["Chat"] };
-        let tabs = TabBar::new("chat-panel-tabs")
-            .underline()
-            .small()
-            .px_2()
-            .selected_index(self.tab)
-            .children(labels.iter().map(|label| Tab::new().label(*label)))
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.tab = *ix;
-                cx.notify();
-            }));
-        let body = if self.tab == 0 { self.chat_tab(cx) } else { self.info_tab(cx) };
+        let tabs = (self.part.is_none() && self.tabs.len() > 1).then(|| {
+            let selected = self.tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+            TabBar::new("chat-panel-tabs")
+                .underline()
+                .small()
+                .px_2()
+                .selected_index(selected)
+                .children(self.tabs.iter().map(|tab| {
+                    let (es, en) = tab.title();
+                    Tab::new().label(tr(es, en))
+                }))
+                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    if let Some(tab) = this.tabs.get(*ix) {
+                        this.tab = *tab;
+                    }
+                    cx.notify();
+                }))
+        });
+        let body = match self.tab {
+            DockPanel::StreamInfo => div().flex_1().min_h_0().child(self.info.clone()),
+            _ => self.chat_tab(cx),
+        };
         v_flex()
-            .w(px(PANEL_WIDTH))
-            .flex_none()
+            .map(|el| if self.part.is_some() { el.w_full() } else { el.w(px(PANEL_WIDTH)).flex_none().border_l_1() })
             .h_full()
             .min_h_0()
             .bg(palette::panel())
-            .border_l_1()
             .border_color(cx.theme().border)
             .child(header)
-            .child(div().flex_none().child(tabs))
+            .children(tabs.map(|tabs| div().flex_none().child(tabs)))
             .child(body)
     }
 }
 
 #[cfg(test)]
 impl LivePanel {
-    pub fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+    pub fn info(&self) -> &Entity<GoLive> {
+        &self.info
+    }
+
+    pub fn set_tab(&mut self, tab: DockPanel, cx: &mut Context<Self>) {
         self.tab = tab;
         cx.notify();
     }
@@ -995,6 +754,7 @@ mod tests {
     use crate::ui::main_view::Shell;
     use crate::ui::settings;
     use core::prelude::v1::test;
+    use std::time::Duration;
 
     fn frame(window: &mut Window, cx: &mut App) {
         window.refresh();
@@ -1509,14 +1269,12 @@ mod tests {
 
         // El formulario se rellena con la información del canal de Twitch.
         panel.read_with(cx, |p, cx| {
-            assert_eq!(p.title.read(cx).value().as_ref(), "Programando NEXARA LIVE");
-            assert_eq!(p.tags.read(cx).value().as_ref(), "Español, programacion");
-            assert_eq!(p.category_pick.as_ref().map(|c| c.id.as_str()), Some("1469308723"));
+            let (title, tags, category) = p.info.read(cx).shown(cx);
+            assert_eq!((title.as_str(), tags.as_str()), ("Programando NEXARA LIVE", "Español, programacion"));
+            assert_eq!(category.as_deref(), Some("1469308723"));
         });
-        panel.update(cx, |p, cx| p.set_tab(1, cx));
+        panel.update(cx, |p, cx| p.set_tab(DockPanel::StreamInfo, cx));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
-        let info = panel.read_with(cx, |p, cx| p.form_info(cx)).unwrap();
-        assert_eq!(info.tags, ["Español", "programacion"]);
 
         // Ajustes → Emisión con las dos cuentas vinculadas.
         cx.update_window(handle, |_, window, cx| {
@@ -1526,7 +1284,7 @@ mod tests {
         crate::ui::ui_tests::settings_window(cx, &main);
 
         // Autocompletado de comandos: «/ba» sugiere /ban; Tab/Intro lo completa.
-        panel.update(cx, |p, cx| p.set_tab(0, cx));
+        panel.update(cx, |p, cx| p.set_tab(DockPanel::Chat, cx));
         cx.update_window(handle, |_, window, cx| {
             panel.update(cx, |p, cx| {
                 p.message.update(cx, |s, cx| s.set_value("/ba", window, cx));

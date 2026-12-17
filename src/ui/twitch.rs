@@ -922,44 +922,13 @@ impl Twitch {
         .detach();
     }
 
-    pub fn save_channel(&mut self, info: api::ChannelInfo, cx: &mut Context<Self>) {
-        let (Some(client), Some(user)) = (self.client.clone(), self.user.clone()) else { return };
-        self.channel_busy = true;
-        self.channel_error = None;
-        cx.notify();
-        let session = self.session;
-        cx.spawn(async move |this, cx| {
-            let sent = info.clone();
-            let result = blocking(move || client.update_channel(&user.id, &sent)).await;
-            this.update(cx, |this, cx| {
-                if this.session != session {
-                    return;
-                }
-                this.channel_busy = false;
-                match result {
-                    Ok(()) => {
-                        this.channel = Some(info);
-                        this.channel_revision += 1;
-                        this.sync_tokens(cx);
-                        this.toast(Notification::success(tr("Información del stream actualizada", "Stream info updated")).title("Twitch"), cx);
-                    }
-                    Err(e) => {
-                        this.channel_error = Some(format!("{e:#}"));
-                        this.api_error(e, cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Pone título y categoría conservando etiquetas e idioma. `None` sin sesión.
+    /// Pone título y categoría y, con `extras`, el idioma y las etiquetas (si no,
+    /// se quedan los que hay). `None` sin sesión.
     pub fn apply_info(
         &mut self,
         title: String,
         category: Option<api::Category>,
+        extras: Option<(String, Vec<String>)>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<(), String>>> {
         let (client, user) = (self.client.clone()?, self.user.clone()?);
@@ -969,6 +938,9 @@ impl Twitch {
                 let mut info = client.channel(&user.id)?;
                 info.title = title;
                 (info.game_id, info.game_name) = category.map(|c| (c.id, c.name)).unwrap_or_default();
+                if let Some((language, tags)) = extras {
+                    (info.broadcaster_language, info.tags) = (language, tags);
+                }
                 client.update_channel(&user.id, &info)?;
                 Ok(info)
             })

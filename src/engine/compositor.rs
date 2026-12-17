@@ -829,6 +829,8 @@ impl Compositor {
                     self.compose_twitch_alerts(source, style, &mut layers);
                     continue;
                 }
+                // Sólo en Windows: macOS no dice qué suena.
+                SourceKind::NowPlaying(_) => continue,
                 SourceKind::ChatFeed(style) => {
                     self.note_size(source.id, (source.w, source.h));
                     let feed = self.feeds.entry(source.id).or_insert_with(|| chat_feed::Feed::new(style));

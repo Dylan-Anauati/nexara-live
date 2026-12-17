@@ -29,7 +29,7 @@ use super::{
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{AnimationSettings, AppVolume, 
     Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MouseAction, MouseBinding, Platform,
-    Rect, Scene, Source,
+    Rect, SavedBounds, Scene, Source,
     FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
 use crate::control::{self, Order};
@@ -451,17 +451,39 @@ impl MainView {
         self.settings_changed(cx);
     }
 
-    /// Se movió o cambió de tamaño la ventana de un panel.
-    /// Recuerda dónde queda la ventana de Ajustes.
+    /// Devuelve al panel lateral el chat o la información del stream, y lo enseña.
+    pub(super) fn dock_side(&mut self, panel: DockPanel, cx: &mut Context<Self>) {
+        self.config.ui.twitch_panel = true;
+        self.dock_panel(panel, cx);
+    }
+
+    /// Lo que queda en el panel lateral: el chat y, con alguna cuenta en la que
+    /// ponerla, la información del stream; sin los que están en su ventana.
+    pub(super) fn side_panels(&self, cx: &App) -> Vec<DockPanel> {
+        let info = self.twitch.read(cx).user.is_some()
+            || self.youtube.read(cx).channel.is_some()
+            || self.kick_account.read(cx).connected();
+        [(true, DockPanel::Chat), (info, DockPanel::StreamInfo)]
+            .into_iter()
+            .filter(|(there, panel)| *there && !self.config.ui.is_floating(*panel))
+            .map(|(_, panel)| panel)
+            .collect()
+    }
+
+    /// Recuerda lo que mide la ventana de Ajustes.
     pub(super) fn settings_moved(&mut self, bounds: Bounds<Pixels>) {
-        let moved = Some(bounds.into());
-        if self.config.ui.settings_window != moved {
-            self.config.ui.settings_window = moved;
+        let moved = SavedBounds::from(bounds);
+        if moved.is_usable() && self.config.ui.settings_window != Some(moved) {
+            self.config.ui.settings_window = Some(moved);
             self.dirty = true;
         }
     }
 
+    /// Se movió o cambió de tamaño la ventana de un panel.
     pub(super) fn panel_moved(&mut self, panel: DockPanel, bounds: Bounds<Pixels>) {
+        if !SavedBounds::from(bounds).is_usable() {
+            return;
+        }
         let moved = FloatingPanel::new(panel, bounds);
         if let Some(saved) = self.config.ui.floating.iter_mut().find(|f| f.panel == panel)
             && *saved != moved
@@ -860,7 +882,13 @@ impl MainView {
 
     pub fn toggle_chat_panel(&mut self, cx: &mut Context<Self>) {
         if self.has_chat_accounts() {
-            self.config.ui.twitch_panel = !self.config.ui.twitch_panel;
+            if self.side_panels(cx).is_empty() {
+                // Está todo en sus ventanas: el botón lo trae de vuelta.
+                self.config.ui.floating.retain(|f| !f.panel.is_side());
+                self.config.ui.twitch_panel = true;
+            } else {
+                self.config.ui.twitch_panel = !self.config.ui.twitch_panel;
+            }
             self.settings_changed(cx);
         }
     }
@@ -2139,7 +2167,7 @@ pub struct Shell {
 
 fn chat_panel_visible(main: &Entity<MainView>, cx: &App) -> bool {
     let m = main.read(cx);
-    m.config.ui.twitch_panel && m.has_chat_accounts()
+    m.config.ui.twitch_panel && m.has_chat_accounts() && !m.side_panels(cx).is_empty()
 }
 
 /// Sólo la ventana principal: las páginas del navegador también son ventanas
@@ -2188,9 +2216,9 @@ impl Shell {
         focus.focus(window, cx);
 
         // Twitch y YouTube: retoman las sesiones guardadas y se prepara el panel de chat.
-        let (chat, twitch, youtube) = {
+        let (twitch, youtube) = {
             let m = main.read(cx);
-            (m.chat.clone(), m.twitch.clone(), m.youtube.clone())
+            (m.twitch.clone(), m.youtube.clone())
         };
         let (twitch_account, youtube_account) = {
             let config = &main.read(cx).config;
@@ -2211,7 +2239,7 @@ impl Shell {
         updater.update(cx, |u, cx| u.start(handle, cx));
         // Desde el menú, también con el foco en un diálogo.
         App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
-        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, kick, kick_account, window, cx));
+        let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), None, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         main.update(cx, |m, _| m.window = Some(handle));
         // Los paneles que quedaron fuera la última vez, cuando ya exista esta ventana.
@@ -2296,10 +2324,11 @@ impl Shell {
     fn sync_floats(&mut self, cx: &mut Context<Self>) {
         let ui = &self.main.read(cx).config.ui;
         let simple = ui.simple;
+        let chats = self.main.read(cx).has_chat_accounts();
         let wanted: Vec<FloatingPanel> = if self.close_state == CloseState::Stopping {
             Vec::new()
         } else {
-            ui.floating.iter().filter(|f| f.panel.in_mode(simple)).copied().collect()
+            ui.floating.iter().filter(|f| f.panel.in_mode(simple) && (chats || !f.panel.is_side())).copied().collect()
         };
         if self.close_state == CloseState::Stopping
             && let Some((settings, _)) = self.main.update(cx, |m, _| m.settings_window.take())
@@ -2324,7 +2353,7 @@ impl Shell {
             if self.floats.iter().any(|(open, _)| *open == panel) {
                 continue;
             }
-            let column = self.dock.read(cx).column_of(panel);
+            let column = (!panel.is_side()).then(|| self.dock.read(cx).column_of(panel));
             let (main, meters, slots) = (self.main.clone(), self.meters.clone(), self.meter_slots.clone());
             let owner = self.native;
             let shell = cx.weak_entity();
@@ -2337,7 +2366,11 @@ impl Shell {
                 }
                 #[cfg(not(windows))]
                 let _ = owner;
-                cx.new(|cx| floating::FloatingWindow::new(panel, main, column, meters, slots, shell, window, cx))
+                let content = match column {
+                    Some(column) => AnyView::from(column),
+                    None => cx.new(|cx| LivePanel::new(main.clone(), Some(panel), window, cx)).into(),
+                };
+                cx.new(|cx| floating::FloatingWindow::new(panel, main, content, meters, slots, shell, window, cx))
             });
             match opened {
                 Ok((handle, _)) => self.floats.push((panel, handle)),
@@ -3774,6 +3807,8 @@ impl Render for DockColumn {
             DockPanel::Destinations => d.destinations_panel(m, cx),
             DockPanel::Activity => d.activity_panel(m, cx),
             DockPanel::Setup => d.setup_panel(m, cx),
+            // Son de `LivePanel`: nunca se les pide una columna.
+            DockPanel::Chat | DockPanel::StreamInfo => div(),
             DockPanel::Controls => {
                 // Relleno del botón de emisión: mientras se anima, un frame tras otro.
                 let hold = d.hold.progress(cx.background_executor().now());
@@ -4353,6 +4388,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Browser(_) => lucide("globe"),
         SourceKind::TwitchAlerts(style) if style.everywhere => AppIcon::Sparkles.icon(),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
+        SourceKind::NowPlaying(_) => Icon::default().path("midulive/music.svg"),
     }
 }
 
@@ -4433,6 +4469,7 @@ impl Dock {
                         }
                     })
                 };
+                let song = item(tr("Canción que suena", "Song playing"), Icon::default().path("midulive/music.svg"), dialogs::NewSource::Song);
                 menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
@@ -4445,6 +4482,7 @@ impl Dock {
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
+                    .when(cfg!(windows), |menu| menu.item(song))
                     .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );
