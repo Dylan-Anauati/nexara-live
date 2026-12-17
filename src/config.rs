@@ -532,9 +532,12 @@ pub enum TransitionKind {
     Move,
     /// Un vídeo pasa por delante y tapa el cambio (ver [`Stinger`]).
     Video,
+    /// Una animación propia (ver [`AnimationSettings`]).
+    Animation,
 }
 
 impl TransitionKind {
+    /// Las de serie; las animaciones se listan por su nombre.
     pub const ALL: [TransitionKind; 5] =
         [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Move, TransitionKind::FadeToBlack, TransitionKind::Video];
 
@@ -545,6 +548,7 @@ impl TransitionKind {
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
             TransitionKind::Move => tr("Movimiento", "Move"),
             TransitionKind::Video => tr("Vídeo", "Video"),
+            TransitionKind::Animation => tr("Animación", "Animation"),
         }
     }
 }
@@ -584,6 +588,21 @@ impl Default for Stinger {
 impl Stinger {
     pub fn is_set(&self) -> bool {
         !self.path.is_empty() && self.duration_ms > 0
+    }
+}
+
+/// Transición con una de las animaciones de la carpeta `transiciones`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationSettings {
+    /// El nombre de su carpeta. Vacío: una al azar cada vez.
+    pub name: String,
+    pub sound: bool,
+}
+
+impl Default for AnimationSettings {
+    fn default() -> Self {
+        Self { name: String::new(), sound: true }
     }
 }
 
@@ -2341,6 +2360,7 @@ pub struct Config {
     pub vertical: VerticalSettings,
     pub transition: TransitionSettings,
     pub stinger: Stinger,
+    pub animation: AnimationSettings,
     pub output: OutputSettings,
     pub audio: AudioSettings,
     pub destinations: Vec<Destination>,
@@ -2710,6 +2730,7 @@ impl Default for Config {
             vertical: VerticalSettings::default(),
             transition: TransitionSettings::default(),
             stinger: Stinger::default(),
+            animation: AnimationSettings::default(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
             destinations: Platform::ALL

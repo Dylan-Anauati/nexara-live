@@ -198,6 +198,14 @@ fn samples(sound: AlertSound, file: &str, volume: f32) -> Vec<f32> {
     out
 }
 
+/// Un archivo, listo para `start`.
+#[cfg(windows)]
+pub fn load(path: &str, volume: f32) -> Option<Vec<f32>> {
+    let mut out = from_file(path)?;
+    out.iter_mut().for_each(|s| *s *= volume);
+    Some(out)
+}
+
 /// Lo que se oye con una alerta: su sonido y, después, lo que se lee.
 pub struct Cue {
     pub sound: AlertSound,
@@ -230,10 +238,16 @@ impl Cue {
         if cfg!(test) || self.volume <= 0.0 {
             return Duration::ZERO;
         }
-        let samples = Arc::new(self.samples());
-        if samples.is_empty() {
-            return Duration::ZERO;
-        }
+        start(Arc::new(self.samples()), mixer)
+    }
+}
+
+/// Como `Cue::play`, con el sonido ya preparado.
+pub fn start(samples: Arc<Vec<f32>>, mixer: Option<Arc<Mixer>>) -> Duration {
+    if cfg!(test) || samples.is_empty() {
+        return Duration::ZERO;
+    }
+    {
         let run = |name: &str, work: Box<dyn FnOnce() + Send>| {
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
                 log::warn!("No se pudo reproducir el sonido de la alerta: {e}");

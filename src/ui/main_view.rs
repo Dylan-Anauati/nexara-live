@@ -27,7 +27,7 @@ use super::{
     ToggleStream, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
-use crate::config::{AppVolume, 
+use crate::config::{AnimationSettings, AppVolume, 
     Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
     FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
@@ -745,8 +745,15 @@ impl MainView {
             self.config.transition.duration_ms = ms;
         }
         self.engine.set_transition(self.config.transition);
+        self.engine.set_animation(&self.config.animation, self.config.transition.kind == TransitionKind::Animation);
         self.dirty = true;
         cx.notify();
+    }
+
+    /// Elige una animación (vacía: una al azar cada vez) como transición.
+    pub fn set_animation(&mut self, change: impl FnOnce(&mut AnimationSettings), cx: &mut Context<Self>) {
+        change(&mut self.config.animation);
+        self.set_transition(Some(TransitionKind::Animation), None, cx);
     }
 
     pub fn set_stinger(&mut self, change: impl FnOnce(&mut Stinger), cx: &mut Context<Self>) {
@@ -4979,9 +4986,12 @@ impl Dock {
                 let name = std::path::Path::new(&m.config.stinger.path).file_stem().map(|s| s.to_string_lossy().to_string());
                 format!("{} · {}", transition.kind.label(), name.unwrap_or_else(|| tr("sin elegir", "not chosen").into()))
             }
+            TransitionKind::Animation if m.config.animation.name.is_empty() => tr("Animación al azar", "Random animation").to_string(),
+            TransitionKind::Animation => m.config.animation.name.clone(),
             kind => format!("{} · {} ms", kind.label(), transition.duration_ms),
         };
         let stinger = m.config.stinger.clone();
+        let animation = m.config.animation.clone();
         let menu_main = main.clone();
         let weak = main.downgrade();
         let transition_menu = Button::new("transition")
@@ -5008,6 +5018,29 @@ impl Dock {
                             weak.update(cx, |m, cx| m.set_transition(Some(kind), None, cx)).ok();
                         }
                     }));
+                }
+                #[cfg(windows)]
+                {
+                    let names = crate::engine::animation::list();
+                    let playing = transition.kind == TransitionKind::Animation;
+                    if !names.is_empty() {
+                        menu = menu.separator().label(tr("Animaciones", "Animations"));
+                        let random = (names.len() > 1).then(|| (tr("Una al azar", "A random one").to_string(), String::new()));
+                        for (label, name) in names.into_iter().map(|n| (n.clone(), n)).chain(random) {
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(label).checked(playing && name == animation.name).on_click(move |_, _, cx| {
+                                weak.update(cx, |m, cx| m.set_animation(|a| a.name.clone_from(&name), cx)).ok();
+                            }));
+                        }
+                    }
+                    if playing {
+                        let weak = weak.clone();
+                        return menu.separator().item(PopupMenuItem::new(tr("Con sonido", "With sound")).checked(animation.sound).on_click(
+                            move |_, _, cx| {
+                                weak.update(cx, |m, cx| m.set_animation(|a| a.sound = !a.sound, cx)).ok();
+                            },
+                        ));
+                    }
                 }
                 if transition.kind == TransitionKind::Video && stinger.is_set() {
                     let main = menu_main.clone();
