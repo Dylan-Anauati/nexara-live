@@ -38,6 +38,11 @@ impl Segmenter {
     }
 }
 
+impl Segmenter {
+    /// Desenfocar el fondo sólo está hecho en Windows.
+    pub fn set_blur(&self, _amount: f32) {}
+}
+
 impl Drop for Segmenter {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -69,7 +74,7 @@ fn run(input: Arc<FrameSlot>, output: Arc<MaskedSlot>, stop: Arc<AtomicBool>, fa
                 }
             };
             if let Some(mask) = mask.and_then(|mask| matte.update(&mask, &frame)) {
-                output.publish(frame, mask);
+                output.publish(frame, mask, None);
             }
         });
     }

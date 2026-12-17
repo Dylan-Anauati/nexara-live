@@ -7,7 +7,7 @@ use crate::i18n::tr;
 use crate::kick::Status as KickStatus;
 use crate::tips::Status as TipsStatus;
 use crate::config::{
-    AUDIO_BITRATES, REPLAY_SECS, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
+    AUDIO_BITRATES, MicEffects, REPLAY_SECS, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl, StreamQuality,
     RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient, KickClient,
 };
@@ -16,6 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -40,6 +41,9 @@ pub struct SettingsView {
     youtube_bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    /// Efectos del micrófono, en el orden de `MIC_SLIDERS`.
+    mic_sliders: [Entity<SliderState>; 7],
+    trying_voice: bool,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Client ID de Twitch.
@@ -60,6 +64,21 @@ pub struct SettingsView {
     _subs: Vec<Subscription>,
 }
 
+/// Deslizador de un efecto del micrófono: mínimo, máximo, paso y lo que mueve.
+type MicSlider = (f32, f32, f32, fn(&mut MicEffects) -> &mut f32);
+const MIC_SLIDERS: [MicSlider; 7] = [
+    (-70., -15., 1., |fx| &mut fx.gate_db),
+    (-12., 12., 0.5, |fx| &mut fx.bass),
+    (-12., 12., 0.5, |fx| &mut fx.mid),
+    (-12., 12., 0.5, |fx| &mut fx.treble),
+    (0., 1., 0.05, |fx| &mut fx.de_esser),
+    (-12., 12., 1., |fx| &mut fx.pitch),
+    (0., 1., 0.05, |fx| &mut fx.room),
+];
+
+/// Lo que se graba en «Probar mi voz».
+const VOICE_TEST: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn open(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
     open_tab(m, 0, window, cx);
 }
@@ -77,6 +96,11 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     if window.has_active_dialog(cx) {
         return;
     }
+    let view = build(m, tab, expanded, window, cx);
+    show(view, window, cx);
+}
+
+fn build(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<MainView>) -> Entity<SettingsView> {
     let main = cx.entity();
     let config = m.config.clone();
     let twitch = m.twitch.clone();
@@ -87,12 +111,15 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let donations = m.donations.clone();
     let bot = m.bot.clone();
     let live = m.live_signal.clone();
-    let view = cx.new(|cx| {
+    cx.new(|cx| {
         let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, &donations, &bot, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
         view.expanded = expanded;
         view
-    });
+    })
+}
+
+fn show(view: Entity<SettingsView>, window: &mut Window, cx: &mut Context<MainView>) {
     // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
     // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
     let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
@@ -137,6 +164,7 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
+        3 if cfg!(windows) => tr("Micrófono y sonido del equipo.", "Microphone and PC sound."),
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         ALERTS_TAB => tr("Avisos de seguidores, suscripciones y donaciones en el directo.", "On-stream alerts for followers, subscriptions and donations."),
@@ -324,6 +352,20 @@ impl SettingsView {
                 }
             }
         }));
+        let mut mic = config.audio.mic_effects;
+        let mic_sliders = MIC_SLIDERS.map(|(min, max, step, value)| {
+            let start = *value(&mut mic);
+            let slider = cx.new(|_| SliderState::new().min(min).max(max).step(step).default_value(start));
+            subs.push(cx.subscribe(&slider, move |this: &mut Self, slider, _: &SliderEvent, cx| {
+                let v = slider.read(cx).value().start();
+                this.main.update(cx, |m, cx| {
+                    *value(&mut m.config.audio.mic_effects) = v;
+                    m.audio_changed(cx);
+                });
+                cx.notify();
+            }));
+            slider
+        });
         let saved = &config.youtube_client;
         let set_id: fn(&mut YouTubeClient, String) = |c, v| c.id = v;
         let set_secret: fn(&mut YouTubeClient, String) = |c, v| c.secret = v;
@@ -425,6 +467,8 @@ impl SettingsView {
             youtube_bitrate,
             vertical_bitrate,
             record_dir,
+            mic_sliders,
+            trying_voice: false,
             youtube_client,
             twitch_client,
             kick_client,
@@ -1545,7 +1589,148 @@ impl SettingsView {
             ))
     }
 
+    fn set_mic_effects(&mut self, mut fx: MicEffects, window: &mut Window, cx: &mut Context<Self>) {
+        for (slider, (_, _, _, value)) in self.mic_sliders.iter().zip(MIC_SLIDERS) {
+            let v = *value(&mut fx);
+            slider.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        self.main.update(cx, |m, cx| {
+            m.config.audio.mic_effects = fx;
+            m.audio_changed(cx);
+        });
+        cx.notify();
+    }
+
+    /// Graba unos segundos y los reproduce, para oírse con los efectos puestos.
+    fn try_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.trying_voice, true) {
+            return;
+        }
+        cx.notify();
+        let mixer = self.main.read(cx).engine.mixer().clone();
+        let work = cx.background_executor().spawn(async move { crate::engine::Engine::try_voice(&mixer, VOICE_TEST) });
+        cx.spawn_in(window, async move |this, cx| {
+            let heard = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.trying_voice = false;
+                if !heard {
+                    window.push_notification(
+                        tr(
+                            "No llegó sonido del micrófono. Mira que no esté silenciado.",
+                            "No sound came from the microphone. Check that it isn't muted.",
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn mic_effects_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let audio = &self.main.read(cx).config.audio;
+        let (mut fx, off) = (audio.mic_effects, !audio.mic_enabled);
+        let presets = MicEffects::presets();
+        let current = presets.iter().find(|(_, p)| p.with_gate_of(&fx) == fx).map_or(tr("A mi gusto", "Custom"), |(name, _)| *name);
+        let view = cx.entity().downgrade();
+        let preset = Button::new("mic-preset").outline().small().label(current).dropdown_caret(true).disabled(off).dropdown_menu(
+            move |mut menu, _, _| {
+                for (name, preset) in presets {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(name).checked(name == current).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            let now = this.main.read(cx).config.audio.mic_effects;
+                            this.set_mic_effects(preset.with_gate_of(&now), window, cx);
+                        })
+                        .ok();
+                    }));
+                }
+                menu
+            },
+        );
+        let test = Button::new("mic-test")
+            .outline()
+            .small()
+            .label(if self.trying_voice { tr("Habla 5 segundos…", "Talk for 5 seconds…") } else { tr("Probar mi voz", "Try my voice") })
+            .disabled(off || self.trying_voice)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_voice(window, cx)));
+        let gate = fx.gate;
+        let toggle = |id: &'static str, on: bool, set: fn(&mut MicEffects) -> &mut bool, cx: &mut Context<Self>| {
+            Switch::new(id).checked(on).disabled(off).on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.main.update(cx, |m, cx| {
+                    *set(&mut m.config.audio.mic_effects) = on;
+                    m.audio_changed(cx);
+                });
+                cx.notify();
+            }))
+        };
+        let gate_switch = toggle("mic-gate", gate, |fx| &mut fx.gate, cx);
+        let radio_switch = toggle("mic-radio", fx.radio, |fx| &mut fx.radio, cx);
+        let cx: &App = cx;
+        let mut slider = |ix: usize, label: &'static str, hint: Option<&'static str>, unit: &str| {
+            let value = *MIC_SLIDERS[ix].3(&mut fx);
+            let text = match unit {
+                "%" => format!("{:.0} %", value * 100.),
+                _ if value == 0. => format!("0 {unit}"),
+                "dB" if ix > 0 => format!("{value:+.1} dB"),
+                "dB" => format!("{value:.0} dB"),
+                _ => format!("{value:+.0} {unit}"),
+            };
+            row(
+                label,
+                hint,
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(180.)).child(Slider::new(&self.mic_sliders[ix]).disabled(off)))
+                    .child(div().w(px(64.)).text_xs().child(text)),
+                cx,
+            )
+        };
+        let mut rows = vec![
+            row(
+                tr("Tipo de voz", "Voice type"),
+                Some(tr(
+                    "«Probar mi voz» te graba 5 segundos y te los reproduce con los efectos. No sale en el directo.",
+                    "“Try my voice” records you for 5 seconds and plays it back with the effects. It doesn't go on stream.",
+                )),
+                h_flex().gap_2().child(preset).child(test),
+                cx,
+            ),
+            row(
+                tr("Puerta de ruido", "Noise gate"),
+                Some(tr("Calla el micrófono mientras no hablas.", "Mutes the mic while you aren't talking.")),
+                gate_switch,
+                cx,
+            ),
+        ];
+        if gate {
+            rows.push(slider(
+                0,
+                tr("Se abre a partir de", "Opens above"),
+                Some(tr(
+                    "Más a la derecha calla más. Si se come el principio de las palabras, bájalo.",
+                    "Further right mutes more. If it cuts the start of words, lower it.",
+                )),
+                "dB",
+            ));
+        }
+        rows.extend([
+            slider(1, tr("Graves", "Bass"), None, "dB"),
+            slider(2, tr("Medios", "Mids"), None, "dB"),
+            slider(3, tr("Agudos", "Treble"), None, "dB"),
+            slider(4, tr("Suavizar las eses", "Soften esses"), None, "%"),
+            slider(5, tr("Tono", "Pitch"), None, tr("semitonos", "semitones")),
+            slider(6, tr("Eco de sala", "Room echo"), None, "%"),
+            row(tr("Voz de radio", "Radio voice"), None, radio_switch, cx),
+        ]);
+        rows
+    }
+
     fn audio_tab(&self, cx: &mut Context<Self>) -> Div {
+        let effects = self.mic_effects_rows(cx);
         let main = &self.main;
         let audio = main.read(cx).config.audio.clone();
         let m = main.read(cx);
@@ -1609,6 +1794,7 @@ impl SettingsView {
                 ],
                 cx,
             ))
+            .child(group(tr("Efectos de voz", "Voice effects"), effects, cx))
             .child(group(
                 if cfg!(windows) { tr("Sonido del equipo", "PC sound") } else { tr("Sonido del Mac", "Mac sound") },
                 [row(
@@ -2352,5 +2538,41 @@ impl Render for SettingsView {
                         .id(("settings-body", tab)),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::{MIC_SLIDERS, build, show};
+    use crate::config::MicEffects;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn voice_types_move_the_sliders_and_keep_the_gate(cx: &mut TestAppContext) {
+        let (handle, main) = crate::ui::ui_tests::open(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let view = main.update(cx, |m, cx| {
+                m.config.audio.mic_effects.gate = true;
+                m.config.audio.mic_effects.gate_db = -30.;
+                let view = build(m, 3, None, window, cx);
+                show(view.clone(), window, cx);
+                view
+            });
+            for (name, preset) in MicEffects::presets() {
+                view.update(cx, |v, cx| {
+                    let now = v.main.read(cx).config.audio.mic_effects;
+                    v.set_mic_effects(preset.with_gate_of(&now), window, cx);
+                });
+                window.refresh();
+                let _ = window.draw(cx);
+                let mut saved = main.read(cx).config.audio.mic_effects;
+                assert_eq!(saved, MicEffects { gate: true, gate_db: -30., ..preset }, "{name}");
+                for (slider, (_, _, _, value)) in view.read(cx).mic_sliders.clone().iter().zip(MIC_SLIDERS) {
+                    assert_eq!(slider.read(cx).value().start(), *value(&mut saved), "{name}");
+                }
+            }
+        })
+        .unwrap();
+        main.update(cx, |m, _| m.engine.shutdown());
     }
 }

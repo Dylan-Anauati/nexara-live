@@ -17,6 +17,8 @@ pub mod gpu;
 pub mod media;
 pub mod output;
 pub mod recorder;
+pub mod mic_effects;
+pub mod motion;
 pub mod replay;
 pub mod rtmp;
 #[cfg_attr(windows, path = "windows/segment.rs")]

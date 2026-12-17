@@ -393,19 +393,23 @@ struct EffectsFields {
     border_color: Entity<InputState>,
     chroma_color: Entity<InputState>,
     /// En el orden de `FILTERS`.
-    filters: [Entity<SliderState>; 5],
+    filters: [Entity<SliderState>; 6],
 }
 
 /// Deslizadores de los filtros: mínimo, máximo y el valor que mueven. Los dos
 /// primeros son del croma.
 type Filter = (f32, f32, fn(&mut Effects) -> &mut f32);
-const FILTERS: [Filter; 5] = [
+const FILTERS: [Filter; 6] = [
     (0.01, 1., |fx| &mut fx.chroma_similarity),
     (0.01, 1., |fx| &mut fx.chroma_smoothness),
     (-1., 1., |fx| &mut fx.brightness),
     (-1., 1., |fx| &mut fx.contrast),
     (-1., 1., |fx| &mut fx.saturation),
+    (0.05, 1., |fx| &mut fx.background_blur),
 ];
+
+/// Desenfoque del fondo al elegirlo.
+const BACKGROUND_BLUR: f32 = 0.5;
 
 fn filter_name(ix: usize) -> &'static str {
     [
@@ -414,6 +418,7 @@ fn filter_name(ix: usize) -> &'static str {
         tr("Brillo", "Brightness"),
         tr("Contraste", "Contrast"),
         tr("Saturación", "Saturation"),
+        tr("Desenfoque", "Blur"),
     ][ix]
 }
 
@@ -547,7 +552,7 @@ fn parse_duration(fields: [String; 3]) -> Option<u64> {
     (1..=COUNTDOWN_MAX_SECS).contains(&total).then_some(total)
 }
 
-fn filters_of(fx: &Effects, cx: &mut Context<SourceEditor>) -> [Entity<SliderState>; 5] {
+fn filters_of(fx: &Effects, cx: &mut Context<SourceEditor>) -> [Entity<SliderState>; 6] {
     let mut fx = fx.clone();
     FILTERS.map(|(min, max, value)| {
         let value = *value(&mut fx);
@@ -1347,7 +1352,7 @@ impl SourceEditor {
                 Button::new("fx-reset-color").outline().small().label(tr("Restablecer el color", "Reset color")).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
                         if let Some(fields) = &this.effects {
-                            for slider in &fields.filters[2..] {
+                            for slider in &fields.filters[2..5] {
                                 slider.update(cx, |s, cx| s.set_value(0., window, cx));
                             }
                         }
@@ -1358,6 +1363,38 @@ impl SourceEditor {
             ));
         }
         if kind.supports_background_removal() {
+            let blurred = cfg!(windows) && fx.background_blur > 0.;
+            let mut modes = vec![
+                (tr("Dejarlo como está", "Leave it as it is"), false, 0.),
+                (tr("Quitarlo (sin pantalla verde)", "Remove it (no green screen)"), true, 0.),
+            ];
+            if cfg!(windows) {
+                modes.insert(1, (tr("Desenfocarlo", "Blur it"), true, BACKGROUND_BLUR));
+            }
+            let current = match (fx.remove_background, blurred) {
+                (false, _) => modes[0].0,
+                (true, true) => modes[1].0,
+                (true, false) => modes[modes.len() - 1].0,
+            };
+            let editor = cx.entity().downgrade();
+            let mode = Button::new("fx-background").outline().small().label(current).dropdown_caret(true).dropdown_menu(
+                move |mut menu, _, _| {
+                    for (label, remove, blur) in modes.clone() {
+                        let editor = editor.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(label == current).on_click(move |_, window, cx| {
+                            editor
+                                .update(cx, |this, cx| {
+                                    if let Some(fields) = &this.effects {
+                                        fields.filters[5].update(cx, |s, cx| s.set_value(blur, window, cx));
+                                    }
+                                    this.update_effects(|fx| (fx.remove_background, fx.background_blur) = (remove, blur), cx);
+                                })
+                                .ok();
+                        }));
+                    }
+                    menu
+                },
+            );
             rows.push(row(
                 tr("Fondo", "Background"),
                 v_flex()
@@ -1365,17 +1402,9 @@ impl SourceEditor {
                     .child(
                         h_flex()
                             .gap_4()
-                            .child(
-                                Switch::new("fx-remove-bg")
-                                    .small()
-                                    .label(tr("Quitar el fondo (sin croma)", "Remove background (no chroma key)"))
-                                    .checked(fx.remove_background)
-                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        this.update_effects(|fx| fx.remove_background = on, cx);
-                                    })),
-                            )
-                            .child(
+                            .child(mode)
+                            // En Windows sólo hay un modelo.
+                            .when(!cfg!(windows), |el| el.child(
                                 Switch::new("fx-fast-cutout")
                                     .small()
                                     .label(tr("Recorte rápido", "Fast cutout"))
@@ -1385,16 +1414,22 @@ impl SourceEditor {
                                         let on = *on;
                                         this.update_effects(|fx| fx.fast_cutout = on, cx);
                                     })),
-                            ),
+                            )),
                     )
                     .child(div().text_xs().text_color(muted).child(
-                        tr(
+                        if cfg!(windows) { tr(
+                            "NEXARA recorta a la persona con la tarjeta gráfica, sin otros programas. Con NVIDIA Broadcast, quita allí su efecto de fondo.",
+                            "NEXARA cuts out the person on the graphics card, with no other programs. With NVIDIA Broadcast, turn off its background effect.",
+                        ) } else { tr(
                             "Vision recorta a la persona en el Neural Engine. El recorte rápido gasta la mitad de CPU con bordes algo peores.",
                             "Vision cuts out the person on the Neural Engine. Fast cutout uses half the CPU, with slightly rougher edges.",
-                        ),
+                        ) },
                     )),
                 app,
             ));
+            if fx.remove_background && blurred {
+                rows.push(slider(5));
+            }
         }
         rows
     }

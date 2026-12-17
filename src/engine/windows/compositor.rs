@@ -36,10 +36,12 @@ use std::time::{Duration, Instant};
 
 use chat::{CHAT_EXIT, CHAT_RADIUS, ChatPose};
 
-/// Frame of a source and, when its background is removed, the person mask.
+/// Frame of a source and, when its background is removed, the person mask
+/// and, if it is blurred instead, what goes behind the person.
 pub struct SourceFrame {
     pub frame: PixelBuffer,
     pub person: Option<PixelBuffer>,
+    pub background: Option<PixelBuffer>,
 }
 
 /// Pixels with alpha: premultiplied BGRA, top-down, `width * 4` bytes per row.
@@ -365,16 +367,16 @@ impl Compositor {
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_) => {
-                    frame_for(index).map(|s| (Content::Frame(s.frame), s.person))
+                    frame_for(index).map(|s| (Content::Frame(s.frame), s.person, s.background))
                 }
                 SourceKind::Image { path } => {
                     let image = self.file_image(source.id, &source.kind, path);
                     self.seen_loaded_seq = self.cache.borrow().loaded_seq;
-                    image.map(|i| (Content::Raster(i), None))
+                    image.map(|i| (Content::Raster(i), None, None))
                 }
                 SourceKind::Text { text, size, rgb } => self
                     .text_card(source.id, text, text_font(*size), *rgb, None)
-                    .map(|i| (Content::Raster(i), None)),
+                    .map(|i| (Content::Raster(i), None, None)),
                 SourceKind::Countdown(countdown) => {
                     let style = &countdown.style;
                     let text = countdown.display_text(now_ms);
@@ -385,7 +387,7 @@ impl Compositor {
                         style.rgb,
                         backdrop(style),
                     )
-                    .map(|i| (Content::Raster(i), None))
+                    .map(|i| (Content::Raster(i), None, None))
                 }
                 SourceKind::Chat(style) => {
                     self.push_chat(&mut layers, source, style);
@@ -405,7 +407,7 @@ impl Compositor {
                     continue;
                 }
             };
-            let Some((content, person)) = content else {
+            let Some((content, person, background)) = content else {
                 continue;
             };
             let (iw, ih) = match &content {
@@ -423,6 +425,8 @@ impl Compositor {
             // Same mask, border and shadow as the macOS shader.
             let effects = &source.effects;
             let person = person.filter(|_| effects.remove_background);
+            // Nothing goes behind the person when a color is keyed out too.
+            let background = background.filter(|_| person.is_some() && effects.background_blur > 0.0 && !effects.chroma_key);
             let radius = match effects.mask {
                 Mask::None => 0.0,
                 Mask::Rounded => effects.radius.max(0.0),
@@ -448,7 +452,8 @@ impl Compositor {
                 let dy = blur * 0.45;
                 // The person's silhouette casts its shadow in the same
                 // rectangle; the shape, in one enlarged so the blur fits.
-                let (sx, sy, sw, sh) = if person.is_some() {
+                let silhouette = person.clone().filter(|_| background.is_none());
+                let (sx, sy, sw, sh) = if silhouette.is_some() {
                     (x, y + dy, w, h)
                 } else {
                     (
@@ -469,12 +474,29 @@ impl Compositor {
                     fx: Fx {
                         shape: Some(shape),
                         shadow: Some((blur, 0.5)),
-                        person: person.clone(),
+                        person: silhouette,
                         grade: None,
                     },
                 });
             }
             let shaped = effects.mask != Mask::None || border > 0.0;
+            if let Some(background) = background {
+                layers.push(Layer {
+                    content: Content::Frame(background),
+                    x,
+                    y,
+                    w,
+                    h,
+                    opacity: source.opacity,
+                    region,
+                    fx: Fx {
+                        shape: shaped.then_some(shape),
+                        shadow: None,
+                        person: None,
+                        grade: grade_of(effects),
+                    },
+                });
+            }
             layers.push(Layer {
                 content,
                 x,
@@ -1469,20 +1491,20 @@ impl<'a> Matte<'a> {
         (plane.width > 0 && plane.height > 0).then_some(Self { plane })
     }
 
-    /// The mask with contrast at the normalized position `(u, v)`, nearest
-    /// pixel: what the model sees half-way (background showing through,
-    /// doubtful objects) goes away, and the edge gets sharper.
+    /// The mask with contrast at the normalized position `(u, v)`, between its
+    /// four nearest pixels: what the model sees half-way (background showing
+    /// through, doubtful objects) goes away, and the edge gets sharper.
     fn at(&self, (u, v): (f32, f32)) -> f32 {
         let (w, h) = (self.plane.width, self.plane.height);
-        let x = ((u.clamp(0.0, 1.0) * w as f32) as usize).min(w - 1);
-        let y = ((v.clamp(0.0, 1.0) * h as f32) as usize).min(h - 1);
-        let value = self
-            .plane
-            .data
-            .get(y * self.plane.stride + x)
-            .copied()
-            .unwrap_or(0);
-        smoothstep(0.3, 0.7, value as f32 / 255.0)
+        let x = (u.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let y = (v.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (x as usize, y as usize);
+        let at = |x: usize, y: usize| {
+            let value = self.plane.data.get(y.min(h - 1) * self.plane.stride + x.min(w - 1));
+            value.copied().unwrap_or(0) as f32 / 255.0
+        };
+        let row = |y: usize| at(x0, y) + (at(x0 + 1, y) - at(x0, y)) * x.fract();
+        smoothstep(0.3, 0.7, row(y0) + (row(y0 + 1) - row(y0)) * y.fract())
     }
 }
 
@@ -2091,6 +2113,7 @@ mod tests {
             Some(SourceFrame {
                 frame: bgra(size, size, 255, 255, 255),
                 person: None,
+                background: None,
             })
         }
     }
@@ -2121,7 +2144,7 @@ mod tests {
         scene.sources.insert(0, white);
         let mut shown = |b, g, r| {
             let layers = comp.compose_at(&scene, 0, |i| {
-                (i == 1).then(|| SourceFrame { frame: bgra(64, 64, b, g, r), person: None })
+                (i == 1).then(|| SourceFrame { frame: bgra(64, 64, b, g, r), person: None, background: None })
             });
             let out = comp.render(&layers, Target::Program).unwrap();
             luma_at(&out, 32, 32)
@@ -2138,7 +2161,7 @@ mod tests {
         let shown = |effects| {
             let (mut comp, scene) = screen_with(effects);
             let layers = comp.compose_at(&scene, 0, |_| {
-                Some(SourceFrame { frame: bgra(64, 64, 100, 100, 100), person: None })
+                Some(SourceFrame { frame: bgra(64, 64, 100, 100, 100), person: None, background: None })
             });
             luma_at(&comp.render(&layers, Target::Program).unwrap(), 32, 32)
         };
@@ -2206,6 +2229,7 @@ mod tests {
             Some(SourceFrame {
                 frame: bgra(8, 8, 255, 255, 255),
                 person: None,
+                background: None,
             })
         });
         assert_eq!(comp.native_sizes.get(&id), Some(&(8.0, 8.0)));
@@ -2238,6 +2262,7 @@ mod tests {
                 Some(SourceFrame {
                     frame: bgra(64, 32, 255, 255, 255),
                     person: Some(person_mask(16, 9, (0, 8, 0, 9))),
+                    background: None,
                 })
             });
             let masked: Vec<_> = layers.iter().filter(|l| l.fx.person.is_some()).collect();
@@ -2251,6 +2276,34 @@ mod tests {
             // The silhouette's shadow sits in the frame's rectangle, lower.
             assert_eq!((shadow.x, shadow.w, shadow.h), (frame.x, frame.w, frame.h));
             assert!(shadow.y > frame.y);
+        }
+    }
+
+    #[test]
+    fn a_blurred_background_goes_behind_the_person() {
+        let wall = || bgra(64, 32, 0, 0, 200);
+        for (blur, chroma, expected) in [(0.5, false, 2), (0.0, false, 1), (0.5, true, 1)] {
+            let mut comp = compositor(64, 32);
+            let mut scene = Scene::new("s");
+            let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (64, 32));
+            source.set_rect((0.0, 0.0, 64.0, 32.0));
+            source.effects.remove_background = true;
+            source.effects.background_blur = blur;
+            source.effects.chroma_key = chroma;
+            scene.sources.push(source);
+            let layers = comp.compose_at(&scene, 0, |_| {
+                Some(SourceFrame {
+                    frame: bgra(64, 32, 255, 255, 255),
+                    person: Some(person_mask(16, 8, (0, 8, 0, 8))),
+                    background: Some(wall()),
+                })
+            });
+            assert_eq!(layers.len(), expected);
+            let out = comp.render(&layers, Target::Program).unwrap();
+            assert!(luma_at(&out, 8, 16) > 225, "the person, as it is");
+            // BT.709 limited: that red is 49; without background, black.
+            let behind = luma_at(&out, 56, 16);
+            assert!(if expected == 2 { (45..=54).contains(&behind) } else { behind <= 17 }, "{behind}");
         }
     }
 

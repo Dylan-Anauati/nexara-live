@@ -17,6 +17,7 @@ use super::recorder::{self, Recorder};
 use super::replay::Replay;
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
+use super::motion::Origin;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
     AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, Feed, H264Profile, RateControl, Scene, Source,
@@ -246,10 +247,10 @@ impl CaptureSlot {
     }
 
     fn frame(&self) -> Option<SourceFrame> {
-        if let Some((frame, person)) = self.mask.as_ref().and_then(|m| m.get()) {
-            return Some(SourceFrame { frame, person: Some(person) });
+        if let Some((frame, person, background)) = self.mask.as_ref().and_then(|m| m.get()) {
+            return Some(SourceFrame { frame, person: Some(person), background });
         }
-        self.raw.get().map(|frame| SourceFrame { frame, person: None })
+        self.raw.get().map(|frame| SourceFrame { frame, person: None, background: None })
     }
 }
 
@@ -536,12 +537,14 @@ impl Inner {
                 }
             }
         }
-        // Captura → calidad del recorte (rápida sólo si todas sus fuentes la piden).
-        let mut segmented: HashMap<CaptureKey, bool> = HashMap::new();
+        // Captura → calidad del recorte (rápida sólo si todas sus fuentes la piden)
+        // y cuánto desenfocar el fondo (lo que pida la que más).
+        let mut segmented: HashMap<CaptureKey, (bool, f32)> = HashMap::new();
         for source in sources.iter().filter(|s| s.effects.remove_background && s.kind.supports_background_removal()) {
             if let Some(key) = CaptureKey::for_source(&source.kind) {
-                let fast = segmented.entry(key).or_insert(true);
+                let (fast, blur) = segmented.entry(key).or_insert((true, 0.0));
                 *fast &= source.effects.fast_cutout;
+                *blur = blur.max(source.effects.background_blur);
             }
         }
         let mut captures = self.captures.lock();
@@ -567,8 +570,11 @@ impl Inner {
         }
         for (key, entry) in captures.iter_mut() {
             let wanted = segmented.get(key).copied();
-            if entry.segmenter.as_ref().map(|s| s.fast) != wanted {
-                entry.segmenter = wanted.map(|fast| Segmenter::start(entry.slot.clone(), fast, self.consuming.clone()));
+            if entry.segmenter.as_ref().map(|s| s.fast) != wanted.map(|(fast, _)| fast) {
+                entry.segmenter = wanted.map(|(fast, _)| Segmenter::start(entry.slot.clone(), fast, self.consuming.clone()));
+            }
+            if let (Some(segmenter), Some((_, blur))) = (&entry.segmenter, wanted) {
+                segmenter.set_blur(blur);
             }
         }
         // Varias fuentes pueden compartir un vídeo: suena si alguna no está
@@ -925,12 +931,26 @@ impl Engine {
         }
     }
 
+    /// Graba `length` del micrófono con sus efectos y lo reproduce en este
+    /// equipo; no sale en el directo. Bloqueante. `false`: no llegó sonido.
+    pub fn try_voice(mixer: &Arc<Mixer>, length: Duration) -> bool {
+        mixer.mic.start_sample(length);
+        std::thread::sleep(length + Duration::from_millis(100));
+        let samples = mixer.mic.take_sample();
+        let heard = samples.iter().any(|x| x.abs() > 0.001);
+        if heard {
+            super::chime::play_here(&samples);
+        }
+        heard
+    }
+
     pub fn apply_audio(&self, audio: &AudioSettings) {
         let mixer = &self.inner.mixer;
         mixer.mic.set_volume(audio.mic_volume);
         mixer.mic.set_muted(audio.mic_muted);
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.mic.set_noise_reduction(audio.noise_reduction);
+        mixer.mic.set_effects(audio.mic_effects);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
         let mut sessions = self.inner.audio_sessions.lock();
@@ -1950,6 +1970,17 @@ fn submit_scene(
             layers.extend(overlay.map(|(frame, key)| comp.stinger_layer(frame.clone(), *key)));
             (layers, None, 1.0)
         }
+        TransitionKind::Move => {
+            let (mixed, origins) = super::motion::blend(&from.layout, &scene.layout, t);
+            let layers = comp.compose_at(&mixed, now_ms, |i| {
+                let (scene, i) = match origins[i] {
+                    Origin::From(i) => (from, i),
+                    Origin::To(i) => (scene, i),
+                };
+                scene.frames.get(&i)?.slot.frame()
+            });
+            (layers, None, 1.0)
+        }
         TransitionKind::Fade | TransitionKind::Cut => {
             (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
         }
@@ -2693,11 +2724,11 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
     assert!(!main.changed(0) && !vertical.changed(0));
-    mask.publish(frame.clone(), frame.clone());
+    mask.publish(frame.clone(), frame.clone(), None);
     assert!(!main.changed(0) && vertical.changed(0));
     raw.publish(frame.clone());
     assert!(main.changed(0) && !vertical.changed(0));
-    mask.publish(frame.clone(), frame);
+    mask.publish(frame.clone(), frame, None);
     assert!(!main.changed(0) && vertical.changed(0));
 }
 
@@ -3006,6 +3037,26 @@ fn a_staged_scene_stays_off_air() {
 
 /// Transición con vídeo: pasa por delante, su verde es transparente y la escena
 /// cambia detrás a la mitad. Sin el archivo, se cambia sin él.
+#[cfg(all(test, windows))]
+#[test]
+fn sources_in_both_scenes_travel_between_their_places() {
+    let mut cfg = color_scenes([0x000000, 0x000000]);
+    for (scene, x) in cfg.scenes.iter_mut().zip([0.0, 1440.0]) {
+        let mut square = Source::new("Cuadro", SourceKind::Color { rgb: 0xFF0000 }, (1920, 1080));
+        square.set_rect((x, 0.0, 480.0, 1080.0));
+        scene.sources.push(square);
+    }
+    cfg.transition = TransitionSettings { kind: TransitionKind::Move, duration_ms: 1500 };
+    let (engine, _preview) = Engine::new(&cfg);
+    engine.set_preview_size(Canvas::Main, 640, 360);
+    let red = |x: f32| engine.preview_frame(Canvas::Main).is_some_and(|f| color_at(&f, x, 0.5)[0] > 200);
+    wait_preview(&engine, "a la izquierda", || red(0.1) && !red(0.5) && !red(0.9));
+    engine.set_scene(&cfg.scenes[1]);
+    wait_preview(&engine, "por el medio, y sólo ahí", || red(0.5) && !red(0.02) && !red(0.98));
+    wait_preview(&engine, "a la derecha", || red(0.9) && !red(0.5) && !red(0.1) && !engine.in_transition());
+    engine.shutdown();
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn a_video_covers_the_scene_change() {

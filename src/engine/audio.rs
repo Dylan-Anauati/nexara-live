@@ -1,7 +1,8 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
-use crate::config::{AppVolume, AudioSettings};
+use crate::config::{AppVolume, AudioSettings, MicEffects};
+use super::mic_effects::MicChain;
 use super::voice::{ClipDetector, Denoiser, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -58,6 +59,9 @@ pub struct AudioInput {
     voice_processing: AtomicBool,
     /// Reducción de ruido, antes que lo demás.
     noise_reduction: AtomicBool,
+    effects: Mutex<MicEffects>,
+    /// «Probar mi voz»: lo que se lleva grabado y hasta dónde.
+    sample: Mutex<Option<(Vec<f32>, usize)>>,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
     detect_clips: bool,
     /// Marca de tiempo (ns) del último recorte en la entrada.
@@ -86,6 +90,10 @@ struct InputBuffer {
     voice_active: bool,
     /// Sólo mientras está activada.
     denoiser: Option<Denoiser>,
+    /// Sólo con algún efecto activado.
+    effects: Option<Box<MicChain>>,
+    /// Los ajustes con los que se hizo `effects`.
+    effects_for: MicEffects,
     clips: ClipDetector,
 }
 
@@ -200,6 +208,8 @@ impl Default for AudioInput {
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
             noise_reduction: AtomicBool::new(false),
+            effects: Mutex::default(),
+            sample: Mutex::default(),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
@@ -225,6 +235,21 @@ impl AudioInput {
 
     pub fn set_noise_reduction(&self, on: bool) {
         self.noise_reduction.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_effects(&self, effects: MicEffects) {
+        *self.effects.lock() = effects;
+    }
+
+    /// Empieza a guardar lo que sale del micrófono, ya con sus efectos.
+    pub fn start_sample(&self, length: Duration) {
+        let samples = (length.as_secs_f32() * SAMPLE_RATE as f32) as usize * CHANNELS;
+        *self.sample.lock() = Some((Vec::with_capacity(samples), samples));
+    }
+
+    /// Lo guardado desde `start_sample`.
+    pub fn take_sample(&self) -> Vec<f32> {
+        self.sample.lock().take().map(|(samples, _)| samples).unwrap_or_default()
     }
 
     /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
@@ -260,10 +285,16 @@ impl AudioInput {
         if denoise != buf.denoiser.is_some() {
             buf.denoiser = denoise.then(Denoiser::default);
         }
-        if !voice && !denoise && !self.detect_clips {
+        let effects = *self.effects.lock();
+        if effects != buf.effects_for {
+            buf.effects_for = effects;
+            buf.effects = MicChain::new(effects).map(Box::new);
+        }
+        if !voice && !denoise && !self.detect_clips && buf.effects.is_none() {
             return;
         }
-        let InputBuffer { samples, voice: chain, clips: detector, denoiser, .. } = buf;
+        let InputBuffer { samples, voice: chain, clips: detector, denoiser, effects, .. } = buf;
+        let mut sample = self.sample.lock();
         let (front, back) = samples.as_mut_slices();
         let in_front = n.min(front.len());
         let mut clips = 0;
@@ -274,8 +305,18 @@ impl AudioInput {
             if let Some(denoiser) = denoiser {
                 denoiser.process(part);
             }
+            if let Some(effects) = effects {
+                effects.before(part);
+            }
             if voice {
                 chain.process(part);
+            }
+            if let Some(effects) = effects {
+                effects.after(part);
+            }
+            if let Some((sample, length)) = sample.as_mut() {
+                let left = (*length - sample.len()) / CHANNELS;
+                sample.extend(part.iter().take(left).flatten());
             }
         }
         if clips > 0 {
@@ -1439,6 +1480,28 @@ mod tests {
         mixer.take_master_peak();
         mixer.process(&mut mix, Instant::now(), false);
         assert_eq!(mixer.take_master_peak(), (0., 0.));
+    }
+
+    #[test]
+    fn mic_effects_apply_and_the_voice_test_hears_them() {
+        let mixer = Mixer::idle(AudioInput::microphone());
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        let mut play = |level: f32| {
+            mixer.mic.start_sample(Duration::from_secs(1));
+            for _ in 0..20 {
+                mixer.mic.push_interleaved(&vec![level; BLOCK_FRAMES], 1, None);
+                mixer.process(&mut mix, Instant::now(), false);
+            }
+            mixer.mic.take_sample()
+        };
+        let clean = play(0.01);
+        assert!(!clean.is_empty() && clean.len() <= SAMPLE_RATE as usize * CHANNELS);
+        assert!(clean.iter().any(|x| *x > 0.009));
+        mixer.mic.set_effects(MicEffects { gate: true, gate_db: -30.0, ..Default::default() });
+        assert!(play(0.01).iter().all(|x| *x == 0.0), "por debajo de la puerta no pasa nada");
+        mixer.mic.set_effects(MicEffects::default());
+        assert!(play(0.01).iter().any(|x| *x > 0.009), "al quitarla vuelve");
+        assert!(mixer.mic.take_sample().is_empty(), "sin pedirlo no se guarda nada");
     }
 
     #[test]
