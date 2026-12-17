@@ -1,6 +1,6 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
-use super::main_view::{MainView, on};
+use super::main_view::{MainView, exclude_from_capture, native_window, on};
 use super::twitch::lucide;
 use super::{AppIcon, palette};
 use crate::i18n::tr;
@@ -19,7 +19,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -59,6 +59,8 @@ pub struct SettingsView {
     alerts: Entity<super::alerts::AlertsView>,
     /// Sección «Bot».
     bot: Entity<super::bot::BotForm>,
+    #[cfg(windows)]
+    transitions: Entity<super::transitions::TransitionsView>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -92,16 +94,61 @@ pub fn open_destination(m: &mut MainView, id: u64, window: &mut Window, cx: &mut
     open_with(m, 0, Some(id), window, cx);
 }
 
-fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<MainView>) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
-    let view = build(m, tab, expanded, window, cx);
-    show(view, window, cx);
+fn open_with(_: &mut MainView, tab: usize, expanded: Option<u64>, _: &mut Window, cx: &mut Context<MainView>) {
+    // Al abrirse se pinta, y para eso `MainView` tiene que haber quedado libre.
+    let main = cx.entity();
+    cx.defer(move |cx| show(&main, tab, expanded, cx));
 }
 
-fn build(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<MainView>) -> Entity<SettingsView> {
-    let main = cx.entity();
+/// Abre la ventana de Ajustes o, si ya lo está, la trae al frente.
+fn show(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, cx: &mut App) {
+    if let Some((handle, view)) = main.read(cx).settings_window.clone()
+        && let Some(view) = view.upgrade()
+        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        view.update(cx, |view, cx| {
+            view.tab = tab.min(SECTIONS - 1);
+            view.expanded = expanded.or(view.expanded);
+            cx.notify();
+        });
+        return;
+    }
+    let owner = main.read(cx).window.and_then(|home| home.update(cx, |_, window, _| native_window(window)).ok().flatten());
+    let saved = main.read(cx).config.ui.settings_window.map(Bounds::from);
+    // Si la pantalla donde estaba ya no está conectada, centrada.
+    let display = saved.and_then(|b| cx.displays().into_iter().find(|d| d.bounds().contains(&b.center())));
+    let bounds = saved
+        .filter(|_| display.is_some())
+        .unwrap_or_else(|| Bounds::centered(None, saved.map_or(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |b| b.size), cx));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: display.map(|d| d.id()),
+        window_min_size: Some(size(px(660.), px(420.))),
+        is_minimizable: false,
+        titlebar: Some(TitlebarOptions { title: Some(tr("Ajustes", "Settings").into()), ..TitleBar::title_bar_options() }),
+        ..TitleBar::window_options()
+    };
+    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        // Por encima de la principal, y se oculta con ella al minimizarla.
+        #[cfg(windows)]
+        if let (Some(owner), Some(hwnd)) = (owner, native_window(window)) {
+            crate::platform::process::set_window_owner(hwnd, owner);
+        }
+        #[cfg(not(windows))]
+        let _ = owner;
+        cx.new(|cx| SettingsWindow::new(main.clone(), tab, expanded, window, cx))
+    });
+    match opened {
+        Ok((handle, root)) => {
+            let view = root.read(cx).view.downgrade();
+            main.update(cx, |m, _| m.settings_window = Some((handle, view)));
+        }
+        Err(e) => log::error!("No se pudo abrir la ventana de Ajustes: {e:#}"),
+    }
+}
+
+fn build(main: &Entity<MainView>, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut App) -> Entity<SettingsView> {
+    let m = main.read(cx);
     let config = m.config.clone();
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
@@ -111,6 +158,7 @@ fn build(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Windo
     let donations = m.donations.clone();
     let bot = m.bot.clone();
     let live = m.live_signal.clone();
+    let main = main.clone();
     cx.new(|cx| {
         let mut view = SettingsView::new(main, twitch, youtube, kick, kick_account, tips, &donations, &bot, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
@@ -119,28 +167,87 @@ fn build(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Windo
     })
 }
 
-fn show(view: Entity<SettingsView>, window: &mut Window, cx: &mut Context<MainView>) {
-    // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
-    // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
-    let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
-    window.open_dialog(cx, move |dialog, window, _| {
-        // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
-        let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
-        dialog.w(px(DIALOG_WIDTH)).p_0().child(
-            h_flex()
-                .h(height)
-                .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
-                .child(AnyView::from(view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
-        )
-    });
+/// La ventana de Ajustes: se mueve y se agranda como cualquiera, y recuerda su sitio.
+struct SettingsWindow {
+    view: Entity<SettingsView>,
+    nav: Entity<SettingsNav>,
+    focus: FocusHandle,
+    /// Fuera de las capturas de pantalla, como la ventana principal.
+    hidden: bool,
+    _subs: Vec<Subscription>,
 }
 
-const SECTIONS: usize = 8;
+impl SettingsWindow {
+    fn new(main: Entity<MainView>, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let view = build(&main, tab, expanded, window, cx);
+        let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let hidden = main.read(cx).config.ui.hide_window;
+        if hidden {
+            exclude_from_capture(window, true);
+        }
+        let closing = view.clone();
+        window.on_window_should_close(cx, move |_, cx| closing.update(cx, |view, cx| view.can_close(cx)));
+        let _subs = vec![
+            cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
+                let hidden = main.read(cx).config.ui.hide_window;
+                if hidden != this.hidden {
+                    this.hidden = hidden;
+                    exclude_from_capture(window, hidden);
+                }
+            }),
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                let bounds = window.window_bounds().get_bounds();
+                main.update(cx, |m, _| m.settings_moved(bounds));
+            }),
+        ];
+        Self { view, nav, focus, hidden, _subs }
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.view.update(cx, |view, cx| view.can_close(cx)) {
+                    window.remove_window();
+                }
+            }))
+            .child(
+                TitleBar::new()
+                    .h(px(32.))
+                    .bg(theme.title_bar)
+                    .border_color(theme.border)
+                    .child(div().text_xs().font_semibold().child(tr("Ajustes", "Settings"))),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    // Cacheados: cada uno sólo se rehace cuando cambia.
+                    .child(AnyView::from(self.nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
+                    .child(AnyView::from(self.view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
+            )
+    }
+}
+
+pub const SECTIONS: usize = 9;
 /// Índice de la sección «Alertas».
 pub const ALERTS_TAB: usize = 5;
 const BOT_TAB: usize = 6;
-const DIALOG_WIDTH: f32 = 880.;
-const DIALOG_HEIGHT: f32 = 640.;
+pub const TRANSITIONS_TAB: usize = 7;
+/// Tamaño de la ventana la primera vez.
+const WINDOW_WIDTH: f32 = 940.;
+const WINDOW_HEIGHT: f32 = 720.;
+/// El cuerpo no se ensancha más: los controles quedarían lejos de su nombre.
+pub(super) const BODY_WIDTH: f32 = 980.;
 const NAV_WIDTH: f32 = 208.;
 
 /// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral
@@ -154,6 +261,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Grabación", "Recording"),
         tr("Alertas", "Alerts"),
         "Bot",
+        tr("Transiciones", "Transitions"),
         tr("General", "General"),
     ]
 }
@@ -169,6 +277,7 @@ fn section_lead(ix: usize) -> &'static str {
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         ALERTS_TAB => tr("Avisos de seguidores, suscripciones y donaciones en el directo.", "On-stream alerts for followers, subscriptions and donations."),
         BOT_TAB => tr("Comandos, mensajes automáticos, filtro de spam, puntos y sorteos.", "Commands, timed messages, spam filter, points and giveaways."),
+        TRANSITIONS_TAB => tr("Crea y retoca las animaciones que salen al cambiar de escena.", "Create and tweak the animations shown between scenes."),
         _ if cfg!(windows) => tr("Idioma, privacidad y atajos.", "Language, privacy and shortcuts."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
@@ -183,6 +292,7 @@ fn section_icon(ix: usize) -> Icon {
         4 => AppIcon::Record.icon(),
         ALERTS_TAB => AppIcon::Sparkles.icon(),
         BOT_TAB => AppIcon::MessageSquare.icon(),
+        TRANSITIONS_TAB => AppIcon::Blend.icon(),
         _ => lucide("settings"),
     }
 }
@@ -199,8 +309,6 @@ impl Render for SettingsNav {
         let selected = view.tab;
         let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
         let theme = cx.theme();
-        // El diálogo tiene las esquinas redondeadas y un borde de 1 px: el fondo las sigue.
-        let radius = theme.radius_lg - px(1.);
         v_flex()
             .size_full()
             .px_3()
@@ -210,9 +318,6 @@ impl Render for SettingsNav {
             .bg(theme.title_bar)
             .border_r_1()
             .border_color(theme.border)
-            .rounded_tl(radius)
-            .rounded_bl(radius)
-            .child(div().px_2().pb_4().text_lg().font_semibold().child(tr("Ajustes", "Settings")))
             .children((0..SECTIONS).map(|ix| {
                 let on = ix == selected;
                 let view = self.view.clone();
@@ -429,6 +534,8 @@ impl SettingsView {
         }));
         let alerts = cx.new(|cx| super::alerts::AlertsView::new(main.clone(), config.alerts.clone(), window, cx));
         let bot = cx.new(|cx| super::bot::BotForm::new(main.clone(), bot, config.bot.clone(), window, cx));
+        #[cfg(windows)]
+        let transitions = cx.new(|cx| super::transitions::TransitionsView::new(main.clone(), cx));
         let donations =
             cx.new(|cx| super::donations::DonationsForm::new(main.clone(), donations, config.donations.clone(), window, cx));
         let streamelements = cx.new(|cx| {
@@ -477,6 +584,8 @@ impl SettingsView {
             donations,
             alerts,
             bot,
+            #[cfg(windows)]
+            transitions,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -484,6 +593,18 @@ impl SettingsView {
             this.add_dest_inputs(dest, window, cx);
         }
         this
+    }
+
+    /// Con una transición a medias, la enseña y pregunta antes de cerrar.
+    fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        if self.transitions.update(cx, |t, cx| t.keep_open(cx)) {
+            self.tab = TRANSITIONS_TAB;
+            cx.notify();
+            return false;
+        }
+        let _ = cx;
+        true
     }
 
     fn add_dest_inputs(&mut self, dest: &Destination, window: &mut Window, cx: &mut Context<Self>) {
@@ -2508,6 +2629,10 @@ impl Render for SettingsView {
             4 => self.record_tab(cx),
             ALERTS_TAB => div().child(self.alerts.clone()),
             BOT_TAB => div().child(self.bot.clone()),
+            #[cfg(windows)]
+            TRANSITIONS_TAB => div().h_full().child(self.transitions.clone()),
+            #[cfg(not(windows))]
+            TRANSITIONS_TAB => div().child(footnote(tr("Sólo están en Windows.", "Only available on Windows."), cx)),
             _ => self.mouse_tab(cx),
         };
         let theme = cx.theme();
@@ -2519,8 +2644,7 @@ impl Render for SettingsView {
                     .flex_none()
                     .gap_1()
                     .pl_8()
-                    // Hueco para el botón de cerrar del diálogo.
-                    .pr_12()
+                    .pr_8()
                     .pt_6()
                     .pb_4()
                     .border_b_1()
@@ -2530,12 +2654,18 @@ impl Render for SettingsView {
             )
             .child(
                 div().flex_1().min_h_0().child(
-                    v_flex()
-                        .size_full()
-                        .child(body.px_8().pt_6().pb_8())
-                        .overflow_y_scrollbar()
-                        // Cada sección con su desplazamiento: al cambiar de una a otra se empieza arriba.
-                        .id(("settings-body", tab)),
+                    if cfg!(windows) && tab == TRANSITIONS_TAB {
+                        // Se desplaza por su cuenta: la vista previa se queda a la vista.
+                        body.into_any_element()
+                    } else {
+                        v_flex()
+                            .size_full()
+                            .child(body.w_full().max_w(px(BODY_WIDTH)).px_8().pt_6().pb_8())
+                            .overflow_y_scrollbar()
+                            // Cada sección con su desplazamiento: al cambiar de una a otra se empieza arriba.
+                            .id(("settings-body", tab))
+                            .into_any_element()
+                    },
                 ),
             )
     }
@@ -2543,7 +2673,7 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod voice_tests {
-    use super::{MIC_SLIDERS, build, show};
+    use super::{MIC_SLIDERS, build};
     use crate::config::MicEffects;
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -2551,13 +2681,11 @@ mod voice_tests {
     fn voice_types_move_the_sliders_and_keep_the_gate(cx: &mut TestAppContext) {
         let (handle, main) = crate::ui::ui_tests::open(cx);
         cx.update_window(handle, |_, window, cx| {
-            let view = main.update(cx, |m, cx| {
+            main.update(cx, |m, _| {
                 m.config.audio.mic_effects.gate = true;
                 m.config.audio.mic_effects.gate_db = -30.;
-                let view = build(m, 3, None, window, cx);
-                show(view.clone(), window, cx);
-                view
             });
+            let view = build(&main, 3, None, window, cx);
             for (name, preset) in MicEffects::presets() {
                 view.update(cx, |v, cx| {
                     let now = v.main.read(cx).config.audio.mic_effects;

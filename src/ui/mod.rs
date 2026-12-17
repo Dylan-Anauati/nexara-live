@@ -29,6 +29,8 @@ mod simple;
 mod chat;
 mod live_panel;
 mod tips;
+#[cfg(windows)]
+mod transitions;
 mod twitch;
 mod update;
 mod youtube;

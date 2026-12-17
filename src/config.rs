@@ -2646,6 +2646,8 @@ pub struct UiSettings {
     pub hide_window: bool,
     /// Paneles sacados a su propia ventana (ver `ui::floating`).
     pub floating: Vec<FloatingPanel>,
+    /// Dónde está la ventana de Ajustes y lo que mide.
+    pub settings_window: Option<SavedBounds>,
     /// Orden de los paneles inferiores, de izquierda a derecha. Los que falten
     /// van detrás, en el de por defecto (ver [`UiSettings::ordered_panels`]).
     pub panel_order: Vec<DockPanel>,
@@ -2692,6 +2694,28 @@ pub enum DockPanel {
     Controls,
     /// Sólo en el modo simple (ver `ui::simple::setup_body`).
     Setup,
+}
+
+/// Sitio de una ventana (px lógicos del escritorio).
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<gpui_kit::Bounds<gpui_kit::Pixels>> for SavedBounds {
+    fn from(b: gpui_kit::Bounds<gpui_kit::Pixels>) -> Self {
+        Self { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into() }
+    }
+}
+
+impl From<SavedBounds> for gpui_kit::Bounds<gpui_kit::Pixels> {
+    fn from(b: SavedBounds) -> Self {
+        use gpui_kit::{point, px, size};
+        Self { origin: point(px(b.x), px(b.y)), size: size(px(b.width), px(b.height)) }
+    }
 }
 
 /// Un panel en su propia ventana, y dónde está (px lógicos del escritorio).

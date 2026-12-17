@@ -901,6 +901,12 @@ impl Engine {
         });
     }
 
+    /// Su carpeta ha cambiado: la próxima vez se lee otra vez.
+    #[cfg(windows)]
+    pub fn forget_animation(&self, name: &str) {
+        self.inner.animations.lock().ready.retain(|a| a.name != name);
+    }
+
     #[cfg(not(windows))]
     pub fn set_animation(&self, _: &AnimationSettings, _: bool) {}
 

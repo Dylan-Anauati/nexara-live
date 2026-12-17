@@ -49,6 +49,17 @@ pub struct SourceFrame {
 pub struct Picture(Arc<Raster>);
 
 impl Picture {
+    /// `data`: premultiplied BGRA, top-down.
+    pub fn new(width: usize, height: usize, data: Vec<u8>) -> Self {
+        assert_eq!(data.len(), width * height * 4);
+        Self(Arc::new(Raster { width, height, data }))
+    }
+
+    /// Premultiplied BGRA, top-down.
+    pub fn pixels(&self) -> (usize, usize, &[u8]) {
+        (self.0.width, self.0.height, &self.0.data)
+    }
+
     pub fn size(&self) -> (f32, f32) {
         (self.0.width as f32, self.0.height as f32)
     }

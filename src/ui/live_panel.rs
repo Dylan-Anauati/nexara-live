@@ -995,7 +995,6 @@ mod tests {
     use crate::ui::main_view::Shell;
     use crate::ui::settings;
     use core::prelude::v1::test;
-    use gpui_kit::component::WindowExt as _;
 
     fn frame(window: &mut Window, cx: &mut App) {
         window.refresh();
@@ -1408,8 +1407,8 @@ mod tests {
         chat.update(&mut cx, |c, cx| c.toggle_on_stream(key, cx));
         let dest = main.read_with(&cx, |m, _| m.config.primary_destination(Platform::Kick).unwrap().id);
         cx.update(|window, cx| main.update(cx, |m, cx| crate::ui::settings::open_destination(m, dest, window, cx)));
-        draw(&mut cx);
-        draw(&mut cx);
+        let ajustes = crate::ui::ui_tests::settings_window(&mut cx, &main);
+        let mut cx = gpui_kit::VisualTestContext::from_window(ajustes, &cx);
         let field = cx.debug_bounds("kick-channel").expect("campo del canal").center();
         cx.simulate_click(field, gpui_kit::Modifiers::none());
         cx.simulate_input("x");
@@ -1522,11 +1521,9 @@ mod tests {
         // Ajustes → Emisión con las dos cuentas vinculadas.
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
-            frame(window, cx);
-            assert!(window.has_active_dialog(cx));
-            window.close_dialog(cx);
         })
         .unwrap();
+        crate::ui::ui_tests::settings_window(cx, &main);
 
         // Autocompletado de comandos: «/ba» sugiere /ban; Tab/Intro lo completa.
         panel.update(cx, |p, cx| p.set_tab(0, cx));
