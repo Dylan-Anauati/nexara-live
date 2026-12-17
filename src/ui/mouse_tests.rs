@@ -528,7 +528,6 @@ fn a_reused_top_bar_still_drags_the_window(cx: &mut TestAppContext) {
 #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
 fn panels_float_in_their_own_window_and_come_back(cx: &mut TestAppContext) {
     use crate::config::DockPanel;
-    use gpui_kit::component::WindowExt as _;
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -598,7 +597,7 @@ fn panels_float_in_their_own_window_and_come_back(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1);
     assert_eq!(cx.debug_bounds("panel-Fuentes").expect("fuentes").size.width, sources);
 
-    // Ajustes desde los controles flotantes: el diálogo, en la principal.
+    // Ajustes desde los controles flotantes: en su ventana.
     let out = cx.debug_bounds("panel-float-Controles").expect("botón").center();
     cx.simulate_click(out, Modifiers::none());
     draw(&mut cx);
@@ -607,9 +606,9 @@ fn panels_float_in_their_own_window_and_come_back(cx: &mut TestAppContext) {
     draw(&mut float);
     let settings = float.debug_bounds("open-controls-settings").expect("ajustes").center();
     float.simulate_click(settings, Modifiers::none());
-    assert!(!float.update(|window, cx| window.has_active_dialog(cx)));
-    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-    cx.update(|window, cx| window.close_all_dialogs(cx));
+    let ajustes = crate::ui::ui_tests::settings_window(&mut cx, &main);
+    assert_eq!(cx.windows().len(), 3);
+    cx.update_window(ajustes, |_, window, _| window.remove_window()).unwrap();
 
     // Cerrar la ventana también lo devuelve.
     float.simulate_close();

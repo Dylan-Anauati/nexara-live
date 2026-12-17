@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_CONDENSED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteTextLayout,
 };
@@ -59,13 +59,18 @@ fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
 /// Layout of `text` on one line, and its size.
 fn layout(text: &str, font: &Font) -> windows::core::Result<(IDWriteTextLayout, f32, f32)> {
     let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+    // "Bahnschrift Condensed" is the narrow face of "Bahnschrift".
+    let (family, stretch) = match font.family.strip_suffix(" Condensed") {
+        Some(family) => (family, DWRITE_FONT_STRETCH_CONDENSED),
+        None => (font.family.as_str(), DWRITE_FONT_STRETCH_NORMAL),
+    };
     let format = unsafe {
         factory.CreateTextFormat(
-            &HSTRING::from(font.family.as_str()),
+            &HSTRING::from(family),
             None,
             DWRITE_FONT_WEIGHT(font.weight.clamp(1, 999)),
             DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
+            stretch,
             font.size,
             w!(""),
         )

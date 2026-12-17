@@ -89,8 +89,8 @@ fn ui_frame_costs(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx)))
         .unwrap();
+    super::settings_window(cx, &main);
     measure("preview + ajustes (emisión) abiertos", cx, &preview);
-    cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
 
     // En directo (a un servidor que no responde: el destino reintenta).
     main.update(cx, |m, _| {

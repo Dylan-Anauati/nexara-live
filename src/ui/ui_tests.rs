@@ -33,6 +33,19 @@ pub(super) fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView
     (handle, main)
 }
 
+/// La ventana de Ajustes que se acaba de pedir, ya pintada.
+pub(super) fn settings_window(cx: &mut TestAppContext, main: &Entity<MainView>) -> AnyWindowHandle {
+    cx.run_until_parked();
+    let window = main.read_with(cx, |m, _| m.settings_window.as_ref().expect("ventana de Ajustes").0);
+    cx.update_window(window, |_, window, cx| frame(window, cx)).expect("sigue abierta");
+    window
+}
+
+fn close(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
 fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Entity<Shell>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -261,7 +274,11 @@ fn settings_body_is_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
     };
     cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx)))
         .unwrap();
-    draw(cx);
+    let ajustes = settings_window(cx, &main);
+    let draw = |cx: &mut TestAppContext| {
+        draw(cx);
+        cx.update_window(ajustes, |_, window, cx| drop(window.draw(cx))).unwrap();
+    };
     draw(cx);
     let start = settings::renders();
     assert!(start > 0, "se pinta al abrir");
@@ -378,25 +395,20 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..8 {
-        cx.update_window(handle, |_, window, cx| {
-            main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
-            frame(window, cx);
-            assert!(window.has_active_dialog(cx), "ajustes, pestaña {tab}");
-            window.close_dialog(cx);
-        })
-        .unwrap();
+    for tab in 0..settings::SECTIONS {
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx))).unwrap();
+        let ajustes = settings_window(cx, &main);
+        // Con la ventana abierta, pedir otra sección no abre una segunda.
+        assert_eq!(cx.windows().len(), 2, "ajustes, pestaña {tab}");
+        if tab % 2 == 1 {
+            close(cx, ajustes);
+        }
     }
     // Cada destino desplegado (cuenta, campos y opciones de su plataforma).
     let ids: Vec<u64> = main.read_with(cx, |m, _| m.config.destinations.iter().map(|d| d.id).collect());
     for id in ids {
-        cx.update_window(handle, |_, window, cx| {
-            main.update(cx, |m, cx| settings::open_destination(m, id, window, cx));
-            frame(window, cx);
-            assert!(window.has_active_dialog(cx), "ajustes, destino {id}");
-            window.close_dialog(cx);
-        })
-        .unwrap();
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_destination(m, id, window, cx))).unwrap();
+        settings_window(cx, &main);
     }
     main.update(cx, |m, _| m.engine.shutdown());
 }
@@ -740,10 +752,10 @@ fn gpu_panel_explains_and_fixes(cx: &mut TestAppContext) {
         frame(window, cx);
         gpu::apply(Fix::OpenVideoSettings, &main, window, cx);
         frame(window, cx);
-        assert!(window.has_active_dialog(cx), "cierra el panel y abre Ajustes → Vídeo");
-        window.close_all_dialogs(cx);
+        assert!(!window.has_active_dialog(cx), "cierra el panel");
     })
     .unwrap();
+    settings_window(cx, &main);
     main.update(cx, |m, _| {
         assert_eq!(m.config.output.encoder, EncoderKind::H264Hardware);
         m.engine.shutdown();
@@ -900,14 +912,9 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
             m.stats.streaming = true;
             m.stats.enhanced = Some(state);
         });
-        cx.update_window(handle, |_, window, cx| {
-            main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
-            frame(window, cx);
-            assert!(window.has_active_dialog(cx));
-            window.close_dialog(cx);
-            frame(window, cx);
-        })
-        .unwrap();
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx))).unwrap();
+        let ajustes = settings_window(cx, &main);
+        close(cx, ajustes);
     }
     main.update(cx, |m, _| m.engine.shutdown());
 }
@@ -920,6 +927,7 @@ fn twitch_client_is_set_from_settings(cx: &mut TestAppContext) {
         frame(window, cx);
     })
     .unwrap();
+    let handle = settings_window(cx, &main);
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     // Los destinos empiezan plegados: el Client ID está dentro del de Twitch.
     assert!(cx.debug_bounds("twitch-client-id").is_none());
@@ -950,6 +958,7 @@ fn alerts_are_customized_from_settings(cx: &mut TestAppContext) {
         frame(window, cx);
     })
     .unwrap();
+    let handle = settings_window(cx, &main);
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     let click = |cx: &mut gpui_kit::VisualTestContext, name: &'static str| {
         let target = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}")).center();
@@ -1001,6 +1010,7 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
         frame(window, cx);
     })
     .unwrap();
+    let handle = settings_window(cx, &main);
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     // Los destinos empiezan plegados: el cliente OAuth está dentro del de YouTube.
     assert!(cx.debug_bounds("youtube-client-id").is_none());
@@ -1032,6 +1042,7 @@ fn settings_destination_rows_expand(cx: &mut TestAppContext) {
         frame(window, cx);
     })
     .unwrap();
+    let handle = settings_window(cx, &main);
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     // Ajustes va cacheado: un frame sin cambios no vuelve a anotar sus límites.
     let redraw = |cx: &mut gpui_kit::VisualTestContext| {

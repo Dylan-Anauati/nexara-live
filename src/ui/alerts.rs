@@ -632,12 +632,12 @@ fn voices() -> Vec<(String, String)> {
     Vec::new()
 }
 
-fn file_name(path: &str) -> String {
+pub(super) fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().to_string())
 }
 
 /// Campo de color con su muestra.
-fn color_field(state: &Entity<InputState>, cx: &App) -> Div {
+pub(super) fn color_field(state: &Entity<InputState>, cx: &App) -> Div {
     let swatch: Option<Hsla> = parse_hex_color(&state.read(cx).value()).map(|v| rgb(v).into());
     let theme = cx.theme();
     h_flex()

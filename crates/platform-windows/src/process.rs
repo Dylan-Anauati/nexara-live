@@ -122,6 +122,28 @@ pub fn exclude_from_capture(hwnd: isize, on: bool) -> bool {
     result.is_ok()
 }
 
+/// Sends a file or folder to the Recycle Bin, without asking anything.
+pub fn recycle(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NO_UI, SHFILEOPSTRUCTW, SHFileOperationW};
+    if !path.is_absolute() {
+        return Err("the path is not absolute".into());
+    }
+    // A list of paths: each ends in a zero, and the list in another.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: windows::core::PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` outlives the call and is doubly terminated.
+    match unsafe { SHFileOperationW(&mut operation) } {
+        0 if !operation.fAnyOperationsAborted.as_bool() => Ok(()),
+        code => Err(format!("Windows could not move it to the Recycle Bin ({code})")),
+    }
+}
+
 /// Whether the main mouse button is down now, also while Windows itself moves
 /// a window and the app gets no mouse events.
 pub fn mouse_button_down() -> bool {

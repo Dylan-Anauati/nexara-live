@@ -161,6 +161,8 @@ pub struct MainView {
     /// La ventana principal: los diálogos se abren en ella también cuando se
     /// piden desde un panel flotante (ver `in_main_window`).
     pub window: Option<AnyWindowHandle>,
+    /// La ventana de Ajustes, si está abierta.
+    pub settings_window: Option<(AnyWindowHandle, WeakEntity<settings::SettingsView>)>,
     drag: Option<Drag>,
     dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
@@ -347,6 +349,7 @@ impl MainView {
             cameras: Vec::new(),
             camera_silent: false,
             window: None,
+            settings_window: None,
             drag: None,
             dirty: false,
             saving: Default::default(),
@@ -449,6 +452,15 @@ impl MainView {
     }
 
     /// Se movió o cambió de tamaño la ventana de un panel.
+    /// Recuerda dónde queda la ventana de Ajustes.
+    pub(super) fn settings_moved(&mut self, bounds: Bounds<Pixels>) {
+        let moved = Some(bounds.into());
+        if self.config.ui.settings_window != moved {
+            self.config.ui.settings_window = moved;
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn panel_moved(&mut self, panel: DockPanel, bounds: Bounds<Pixels>) {
         let moved = FloatingPanel::new(panel, bounds);
         if let Some(saved) = self.config.ui.floating.iter_mut().find(|f| f.panel == panel)
@@ -754,6 +766,32 @@ impl MainView {
     pub fn set_animation(&mut self, change: impl FnOnce(&mut AnimationSettings), cx: &mut Context<Self>) {
         change(&mut self.config.animation);
         self.set_transition(Some(TransitionKind::Animation), None, cx);
+    }
+
+    /// Con sonido o sin él, sin cambiar de transición.
+    #[cfg(windows)]
+    pub fn set_animation_sound(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.animation.sound = on;
+        self.set_transition(None, None, cx);
+    }
+
+    /// Se han guardado, cambiado de nombre o borrado animaciones. `stale`: las
+    /// que el motor tiene que volver a leer.
+    #[cfg(windows)]
+    pub fn animations_changed(&mut self, stale: &[&str], renamed: Option<(&str, &str)>, cx: &mut Context<Self>) {
+        for name in stale {
+            self.engine.forget_animation(name);
+        }
+        let current = &mut self.config.animation.name;
+        if let Some((_, new)) = renamed.filter(|(old, _)| old == current) {
+            *current = new.to_string();
+        }
+        let names = crate::engine::animation::list();
+        if !current.is_empty() && !names.contains(current) {
+            current.clear();
+        }
+        let none_left = names.is_empty() && self.config.transition.kind == TransitionKind::Animation;
+        self.set_transition(none_left.then_some(TransitionKind::Fade), None, cx);
     }
 
     pub fn set_stinger(&mut self, change: impl FnOnce(&mut Stinger), cx: &mut Context<Self>) {
@@ -2033,14 +2071,18 @@ pub fn on<E: 'static>(
 }
 
 /// Ejecuta `f` con la ventana principal, aunque el clic sea en un panel
-/// flotante: ahí no cabría un diálogo. Si abre uno, la trae al frente.
+/// flotante: ahí no cabría un diálogo. Si abre uno, la trae al frente. En la de
+/// Ajustes sí cabe.
 fn in_main_window(
     main: &Entity<MainView>,
     window: &mut Window,
     cx: &mut App,
     f: impl FnOnce(&mut MainView, &mut Window, &mut Context<MainView>),
 ) {
-    match main.read(cx).window.filter(|home| *home != window.window_handle()) {
+    let here = window.window_handle();
+    let m = main.read(cx);
+    let in_settings = m.settings_window.as_ref().is_some_and(|(settings, _)| *settings == here);
+    match m.window.filter(|home| *home != here && !in_settings) {
         None => main.update(cx, |m, cx| f(m, window, cx)),
         Some(home) => {
             home.update(cx, |_, window, cx| {
@@ -2113,7 +2155,7 @@ pub(super) fn exclude_from_capture(window: &Window, on: bool) {
 
 /// La ventana de Windows (`HWND`). En los tests no la hay.
 #[cfg(windows)]
-fn native_window(window: &Window) -> Option<isize> {
+pub(super) fn native_window(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if cfg!(test) {
         return None;
@@ -2125,7 +2167,7 @@ fn native_window(window: &Window) -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-fn native_window(_window: &Window) -> Option<isize> {
+pub(super) fn native_window(_window: &Window) -> Option<isize> {
     None
 }
 
@@ -2259,6 +2301,11 @@ impl Shell {
         } else {
             ui.floating.iter().filter(|f| f.panel.in_mode(simple)).copied().collect()
         };
+        if self.close_state == CloseState::Stopping
+            && let Some((settings, _)) = self.main.update(cx, |m, _| m.settings_window.take())
+        {
+            settings.update(cx, |_, window, _| window.remove_window()).ok();
+        }
         let away = wanted.iter().any(|f| f.panel.has_meters());
         if away != self.meters_away {
             // Las posiciones anotadas son de la otra ventana.
@@ -5033,9 +5080,15 @@ impl Dock {
                             }));
                         }
                     }
+                    let main = menu_main.clone();
+                    menu = menu.separator().item(PopupMenuItem::new(tr("Crear o personalizar…", "Create or customize…")).on_click(
+                        move |_, window, cx| {
+                            main.update(cx, |m, cx| settings::open_tab(m, settings::TRANSITIONS_TAB, window, cx));
+                        },
+                    ));
                     if playing {
                         let weak = weak.clone();
-                        return menu.separator().item(PopupMenuItem::new(tr("Con sonido", "With sound")).checked(animation.sound).on_click(
+                        return menu.item(PopupMenuItem::new(tr("Con sonido", "With sound")).checked(animation.sound).on_click(
                             move |_, _, cx| {
                                 weak.update(cx, |m, cx| m.set_animation(|a| a.sound = !a.sound, cx)).ok();
                             },

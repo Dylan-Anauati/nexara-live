@@ -356,7 +356,7 @@ pub fn play_here(samples: &[f32]) {
 
 /// Archivo WAV PCM de 16 bits en memoria.
 #[cfg(windows)]
-fn wav(samples: &[f32]) -> Vec<u8> {
+pub(super) fn wav(samples: &[f32]) -> Vec<u8> {
     let data = (samples.len() * 2) as u32;
     let channels = CHANNELS as u16;
     let mut out = Vec::with_capacity(44 + data as usize);

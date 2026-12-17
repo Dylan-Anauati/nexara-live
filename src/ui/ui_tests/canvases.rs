@@ -191,8 +191,7 @@ fn youtube_vertical_signal_toggles_with_one_switch(cx: &mut TestAppContext) {
                 let enabled = |m: &crate::ui::main_view::MainView| m.config.destinations.iter().find(|d| d.id == id).unwrap().enabled;
                 // Sin clave no se activa: se abren los ajustes.
                 m.set_destination_enabled(id, true, window, cx);
-                assert!(!enabled(m) && window.has_active_dialog(cx));
-                window.close_dialog(cx);
+                assert!(!enabled(m));
 
                 m.config.destinations.iter_mut().find(|d| d.id == id).unwrap().key = "clave-vertical".into();
                 m.set_destination_enabled(id, true, window, cx);
@@ -216,6 +215,7 @@ fn youtube_vertical_signal_toggles_with_one_switch(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert!(main.read_with(cx, |m, _| m.config.destinations.iter().any(|d| d.id == id && d.name == "YouTube vertical")));
+    super::settings_window(cx, &main);
     main.update(cx, |m, _| m.engine.shutdown());
 }
 

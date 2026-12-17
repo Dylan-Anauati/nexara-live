@@ -7,45 +7,45 @@
 
 use super::compositor::{Picture, load_picture};
 use anyhow::{Context as _, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const FILE: &str = "transicion.json";
-const MAX_MS: u32 = 5000;
+pub const FILE: &str = "transicion.json";
+pub const MAX_MS: u32 = 5000;
 
-#[derive(Deserialize)]
-struct Spec {
-    duration_ms: u32,
+#[derive(Serialize, Deserialize)]
+pub(super) struct Spec {
+    pub duration_ms: u32,
     /// En qué momento (0-1) cambia la escena de detrás.
-    cut: f32,
+    pub cut: f32,
     #[serde(default)]
-    sound: String,
+    pub sound: String,
     #[serde(default = "one")]
-    volume: f32,
-    layers: Vec<LayerSpec>,
+    pub volume: f32,
+    pub layers: Vec<LayerSpec>,
 }
 
-#[derive(Deserialize)]
-struct LayerSpec {
+#[derive(Serialize, Deserialize)]
+pub(super) struct LayerSpec {
     /// Varias: se suceden a `fps`.
-    images: Vec<String>,
+    pub images: Vec<String>,
     #[serde(default)]
-    fps: f32,
+    pub fps: f32,
     /// Al acabar las imágenes, vuelve a empezar (si no, se queda la última).
     #[serde(default)]
-    repeat: bool,
+    pub repeat: bool,
     #[serde(default)]
-    fit: Fit,
-    keys: Vec<Key>,
+    pub fit: Fit,
+    pub keys: Vec<Key>,
 }
 
 /// A qué se refieren las medidas de una capa.
-#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Fit {
+pub(super) enum Fit {
     /// `h`, al lado menor del lienzo; el ancho sale de la imagen, sin deformarla.
     #[default]
     Height,
@@ -55,28 +55,28 @@ enum Fit {
     Cover,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-struct Key {
-    t: f32,
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Key {
+    pub t: f32,
     /// El centro.
     #[serde(default = "half")]
-    x: f32,
+    pub x: f32,
     #[serde(default = "half")]
-    y: f32,
+    pub y: f32,
     #[serde(default = "one")]
-    w: f32,
+    pub w: f32,
     #[serde(default = "one")]
-    h: f32,
+    pub h: f32,
     #[serde(default = "one")]
-    opacity: f32,
+    pub opacity: f32,
     /// Cómo llega a este punto desde el anterior.
     #[serde(default)]
-    ease: Ease,
+    pub ease: Ease,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Ease {
+pub(super) enum Ease {
     #[default]
     Linear,
     /// Arranca despacio.
@@ -168,6 +168,19 @@ impl Animation {
     fn open(dir: &Path, name: &str) -> Result<Self> {
         let data = std::fs::read(dir.join(FILE)).context("no se puede leer transicion.json")?;
         let spec: Spec = serde_json::from_slice(&data).context("transicion.json no es válido")?;
+        let sound = (!spec.sound.is_empty() && Path::new(&spec.sound).file_name().is_some_and(|f| f == spec.sound.as_str()))
+            .then(|| super::chime::load(&dir.join(&spec.sound).to_string_lossy(), spec.volume.clamp(0.0, 1.0)))
+            .flatten();
+        Self::assemble(name, spec, sound, |file| load_picture(&dir.join(file).to_string_lossy()))
+    }
+
+    /// `read`: de dónde sale cada imagen. `sound` ya lleva su volumen.
+    pub(super) fn assemble(
+        name: &str,
+        spec: Spec,
+        sound: Option<Vec<f32>>,
+        read: impl Fn(&str) -> Result<Picture>,
+    ) -> Result<Self> {
         ensure!((1..=MAX_MS).contains(&spec.duration_ms), "duración de 1 a {MAX_MS} ms");
         let mut loaded: HashMap<String, Picture> = HashMap::new();
         let mut layers = Vec::new();
@@ -181,7 +194,7 @@ impl Animation {
                 let image = match loaded.get(file) {
                     Some(image) => image.clone(),
                     None => {
-                        let image = load_picture(&dir.join(file).to_string_lossy()).with_context(|| format!("no se puede leer «{file}»"))?;
+                        let image = read(file).with_context(|| format!("no se puede leer «{file}»"))?;
                         loaded.insert(file.clone(), image.clone());
                         image
                     }
@@ -190,15 +203,11 @@ impl Animation {
             }
             layers.push(Moving { images, fps: layer.fps.max(0.0), repeat: layer.repeat, fit: layer.fit, keys: layer.keys });
         }
-        let sound = (!spec.sound.is_empty() && Path::new(&spec.sound).file_name().is_some_and(|f| f == spec.sound.as_str()))
-            .then(|| super::chime::load(&dir.join(&spec.sound).to_string_lossy(), spec.volume.clamp(0.0, 1.0)))
-            .flatten()
-            .map(Arc::new);
         Ok(Self {
             name: name.to_string(),
             duration: Duration::from_millis(spec.duration_ms.into()),
             cut: spec.cut.clamp(0.0, 1.0),
-            sound,
+            sound: sound.map(Arc::new),
             layers,
         })
     }
@@ -246,6 +255,8 @@ pub fn list() -> Vec<String> {
         .flatten()
         .filter(|entry| entry.path().join(FILE).is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
+        // Las que se están guardando (ver `design::save`).
+        .filter(|name| !name.starts_with('.'))
         .collect();
     names.sort_by_key(|name| name.to_lowercase());
     names
