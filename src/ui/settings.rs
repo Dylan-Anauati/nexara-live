@@ -251,6 +251,7 @@ impl Render for SettingsWindow {
 }
 
 pub const SECTIONS: usize = 9;
+pub const AUDIO_TAB: usize = 3;
 /// Índice de la sección «Alertas».
 pub const ALERTS_TAB: usize = 5;
 const BOT_TAB: usize = 6;
@@ -392,6 +393,7 @@ impl SettingsView {
             // Al conectar Twitch la clave cambia fuera de este formulario: se refleja aquí.
             cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
                 this.sync_dest_inputs(&main, window, cx);
+                this.sync_voice(window, cx);
                 this.sync_placeholders(window, cx);
                 cx.notify();
             }),
@@ -1724,16 +1726,22 @@ impl SettingsView {
             ))
     }
 
-    fn set_mic_effects(&mut self, mut fx: MicEffects, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_voice(&mut self, voice: MicEffects, window: &mut Window, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| m.set_voice(voice, cx));
+        self.sync_voice(window, cx);
+        cx.notify();
+    }
+
+    /// Los deslizadores, donde diga la configuración: la voz también se cambia
+    /// desde la barra superior.
+    fn sync_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = self.main.read(cx).config.audio.mic_effects;
         for (slider, (_, _, _, value)) in self.mic_sliders.iter().zip(MIC_SLIDERS) {
             let v = *value(&mut fx);
-            slider.update(cx, |s, cx| s.set_value(v, window, cx));
+            if slider.read(cx).value().start() != v {
+                slider.update(cx, |s, cx| s.set_value(v, window, cx));
+            }
         }
-        self.main.update(cx, |m, cx| {
-            m.config.audio.mic_effects = fx;
-            m.audio_changed(cx);
-        });
-        cx.notify();
     }
 
     /// Graba unos segundos y los reproduce, para oírse con los efectos puestos.
@@ -1767,19 +1775,14 @@ impl SettingsView {
     fn mic_effects_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let audio = &self.main.read(cx).config.audio;
         let (mut fx, off) = (audio.mic_effects, !audio.mic_enabled);
-        let presets = MicEffects::presets();
-        let current = presets.iter().find(|(_, p)| p.with_gate_of(&fx) == fx).map_or(tr("A mi gusto", "Custom"), |(name, _)| *name);
+        let (voices, current) = (audio.voices(), audio.voice());
         let view = cx.entity().downgrade();
-        let preset = Button::new("mic-preset").outline().small().label(current).dropdown_caret(true).disabled(off).dropdown_menu(
+        let preset = Button::new("mic-preset").outline().small().label(voices[current].0).dropdown_caret(true).disabled(off).dropdown_menu(
             move |mut menu, _, _| {
-                for (name, preset) in presets {
+                for (ix, (name, voice)) in voices.iter().copied().enumerate() {
                     let view = view.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(name == current).on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            let now = this.main.read(cx).config.audio.mic_effects;
-                            this.set_mic_effects(preset.with_gate_of(&now), window, cx);
-                        })
-                        .ok();
+                    menu = menu.item(PopupMenuItem::new(name).checked(ix == current).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.set_voice(voice, window, cx)).ok();
                     }));
                 }
                 menu
@@ -2701,10 +2704,7 @@ mod voice_tests {
             });
             let view = build(&main, 3, None, window, cx);
             for (name, preset) in MicEffects::presets() {
-                view.update(cx, |v, cx| {
-                    let now = v.main.read(cx).config.audio.mic_effects;
-                    v.set_mic_effects(preset.with_gate_of(&now), window, cx);
-                });
+                view.update(cx, |v, cx| v.set_voice(preset, window, cx));
                 window.refresh();
                 let _ = window.draw(cx);
                 let mut saved = main.read(cx).config.audio.mic_effects;
@@ -2715,6 +2715,23 @@ mod voice_tests {
             }
         })
         .unwrap();
+        main.update(cx, |m, _| m.engine.shutdown());
+    }
+
+    /// Cambiar la voz desde la barra superior mueve los deslizadores de Ajustes.
+    #[gpui_kit::test]
+    fn settings_follow_the_voice_of_the_top_bar(cx: &mut TestAppContext) {
+        let (handle, main) = crate::ui::ui_tests::open(cx);
+        let view = cx.update_window(handle, |_, window, cx| build(&main, super::AUDIO_TAB, None, window, cx)).unwrap();
+        let (_, mut deep) = MicEffects::presets()[5];
+        main.update(cx, |m, cx| m.set_voice(deep, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            for (slider, (_, _, _, value)) in v.mic_sliders.iter().zip(MIC_SLIDERS) {
+                assert_eq!(slider.read(cx).value().start(), *value(&mut deep));
+            }
+        });
+        main.read_with(cx, |m, _| assert_eq!(m.config.audio.mic_effects, deep, "los deslizadores no la pisan"));
         main.update(cx, |m, _| m.engine.shutdown());
     }
 }

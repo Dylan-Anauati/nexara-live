@@ -700,6 +700,8 @@ pub struct AudioSettings {
     pub noise_reduction: bool,
     /// Efectos del micrófono (ver `crate::engine::mic_effects`).
     pub mic_effects: MicEffects,
+    /// Los últimos puestos a mano, para volver a ellos tras probar una voz ya hecha.
+    pub own_voice: Option<MicEffects>,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -752,9 +754,38 @@ impl MicEffects {
         ]
     }
 
+    /// ¿Es una de las ya hechas?
+    fn is_preset(&self) -> bool {
+        Self::presets().iter().any(|(_, p)| p.with_gate_of(self) == *self)
+    }
+
     /// Lo mismo con la puerta de `other`.
     pub fn with_gate_of(self, other: &MicEffects) -> Self {
         Self { gate: other.gate, gate_db: other.gate_db, ..self }
+    }
+}
+
+impl AudioSettings {
+    /// Las voces que se pueden elegir, con la propia al final si la hay.
+    pub fn voices(&self) -> Vec<(&'static str, MicEffects)> {
+        let mut voices = MicEffects::presets().to_vec();
+        let own = if self.mic_effects.is_preset() { self.own_voice } else { Some(self.mic_effects) };
+        voices.extend(own.map(|fx| (tr("A mi gusto", "Custom"), fx)));
+        voices
+    }
+
+    /// El puesto en [`Self::voices`] de la que está puesta.
+    pub fn voice(&self) -> usize {
+        let fx = self.mic_effects;
+        self.voices().iter().position(|(_, v)| v.with_gate_of(&fx) == fx).unwrap_or(0)
+    }
+
+    /// Pone una voz sin tocar la puerta de ruido y guarda la que hubiera a mano.
+    pub fn set_voice(&mut self, voice: MicEffects) {
+        if !self.mic_effects.is_preset() {
+            self.own_voice = Some(self.mic_effects);
+        }
+        self.mic_effects = voice.with_gate_of(&self.mic_effects);
     }
 }
 
@@ -788,6 +819,7 @@ impl Default for AudioSettings {
             voice_processing: true,
             noise_reduction: false,
             mic_effects: MicEffects::default(),
+            own_voice: None,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
@@ -3467,6 +3499,22 @@ mod tests {
             let saved = serde_json::to_string(&source.kind).unwrap();
             assert_eq!(serde_json::from_str::<SourceKind>(&saved).unwrap(), source.kind);
         }
+    }
+
+    #[test]
+    fn a_handmade_voice_survives_trying_the_others() {
+        let mut audio = AudioSettings::default();
+        let natural = audio.voice();
+        assert_eq!((natural, audio.voices().len()), (0, 8), "sin nada a mano, sólo las ya hechas");
+        let own = MicEffects { gate: true, pitch: -2.0, ..MicEffects::default() };
+        audio.mic_effects = own;
+        assert_eq!(audio.voice(), 8);
+        let (_, radio) = audio.voices()[4];
+        audio.set_voice(radio);
+        assert!(audio.mic_effects.radio && audio.mic_effects.gate, "la puerta no cambia");
+        assert_eq!((audio.voice(), audio.voices().len()), (4, 9));
+        audio.set_voice(audio.voices()[8].1);
+        assert_eq!(audio.mic_effects, own);
     }
 
     #[test]
