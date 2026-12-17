@@ -184,6 +184,10 @@ fn the_bot_listens_to_the_chat_and_texts_follow_the_stream(cx: &mut TestAppConte
             c.lines().iter().filter(|l| l.deleted).filter_map(|l| if let Line::Message(m) = &l.line { Some(&*m.id) } else { None }).collect();
         assert_eq!(deleted, ["b"]);
     });
+    bot.update(cx, |b, cx| b.close_raffle(cx));
+    bot.read_with(cx, |b, _| assert_eq!((b.brain.raffle.open, b.brain.raffle.len()), (false, 1)));
+    bot.update(cx, |b, cx| b.cancel_raffle(cx));
+    bot.read_with(cx, |b, _| assert_eq!(b.brain.raffle.len(), 0));
     main.update(cx, |m, _| m.engine.shutdown());
 }
 

@@ -453,6 +453,26 @@ impl Brain {
         open.iter().map(|p| self.say(*p, &text, now)).collect()
     }
 
+    /// Deja de admitir gente y lo avisa; los que entraron siguen en la lista.
+    pub fn close_raffle(&mut self, open: &[Platform], now: u64) -> Vec<Action> {
+        if !std::mem::take(&mut self.raffle.open) {
+            return Vec::new();
+        }
+        let count = self.raffle.entries.len();
+        let text = trf!("Sorteo cerrado. Participantes: {count}", "Giveaway closed. Entries: {count}");
+        open.iter().map(|p| self.say(*p, &text, now)).collect()
+    }
+
+    /// Se olvida del sorteo y de quién participó, sin ganador. Si aún estaba
+    /// abierto, lo avisa.
+    pub fn cancel_raffle(&mut self, open: &[Platform], now: u64) -> Vec<Action> {
+        if !std::mem::take(&mut self.raffle).open {
+            return Vec::new();
+        }
+        let text = tr("El sorteo se ha cancelado", "The giveaway was cancelled");
+        open.iter().map(|p| self.say(*p, text, now)).collect()
+    }
+
     /// Cierra el sorteo y saca a alguien; `random` es un número cualquiera. Se
     /// puede repetir: quien ya ha salido no vuelve a salir.
     pub fn draw(&mut self, random: u64, open: &[Platform], now: u64) -> Option<Vec<Action>> {
@@ -633,6 +653,25 @@ mod tests {
         send(&mut brain, &s, "tarde", &word, 6_000);
         assert_eq!(brain.raffle.len(), 1, "cerrado y sin quien ya ha ganado");
         assert!(brain.draw(0, &[], 7_000).is_some() && brain.draw(0, &[], 8_000).is_none());
+    }
+
+    #[test]
+    fn a_raffle_can_be_closed_before_drawing_and_then_finished() {
+        let (mut brain, s) = (Brain::default(), settings());
+        let word = s.raffle_word.clone();
+        assert!(brain.close_raffle(&[Platform::Twitch], 0).is_empty(), "no hay ninguno abierto");
+        brain.open_raffle(&s, &[Platform::Twitch], 0);
+        send(&mut brain, &s, "ana", &word, 1_000);
+        assert_eq!(brain.close_raffle(&[Platform::Twitch, Platform::Kick], 2_000).len(), 2, "se avisa en los dos chats");
+        assert!(brain.close_raffle(&[Platform::Twitch], 2_500).is_empty(), "sólo una vez");
+        send(&mut brain, &s, "tarde", &word, 3_000);
+        assert_eq!(brain.raffle.len(), 1, "ya no entra nadie, y quien entró sigue");
+        assert!(brain.draw(0, &[], 4_000).is_some());
+        brain.open_raffle(&s, &[], 5_000);
+        send(&mut brain, &s, "ana", &word, 6_000);
+        assert_eq!(brain.cancel_raffle(&[Platform::Twitch], 7_000).len(), 1);
+        assert!(!brain.raffle.open && brain.draw(0, &[], 8_000).is_none());
+        assert!(brain.cancel_raffle(&[Platform::Twitch], 9_000).is_empty());
     }
 
     #[test]
