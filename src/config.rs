@@ -2307,6 +2307,8 @@ pub struct Config {
     pub kick: Option<KickAccount>,
     /// Token de StreamElements con el que llegan las donaciones (ver `crate::tips`).
     pub streamelements_token: String,
+    /// Página de donaciones propia (ver `crate::donations`).
+    pub donations: DonationSettings,
     /// Las alertas del directo; las fuentes «Alertas» llevan una copia.
     pub alerts: TwitchAlertStyle,
     /// Bot de los chats (ver `crate::bot`).
@@ -2332,6 +2334,28 @@ pub struct Config {
 /// lo anotaba: la 0.4.0 o una anterior.
 fn version_before_whats_new() -> String {
     "0.4.0".into()
+}
+
+/// La página de donaciones: cómo entrar en ella y lo que enseña.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DonationSettings {
+    /// Dirección y clave: «https://…#clave».
+    pub code: String,
+    /// Última donación ya anunciada; `None` hasta conectarse por primera vez.
+    pub seen: Option<u64>,
+    pub title: String,
+    pub text: String,
+    /// Montos que se ofrecen, separados por comas.
+    pub ars: String,
+    pub usd: String,
+}
+
+impl DonationSettings {
+    /// La dirección para el público, sin la clave.
+    pub fn url(&self) -> Option<String> {
+        crate::donations::parse_code(&self.code).map(|(url, _)| url.to_string())
+    }
 }
 
 /// Órdenes desde un Stream Deck u otro programa de este equipo.
@@ -2645,6 +2669,7 @@ impl Default for Config {
             kick_client: KickClient::default(),
             kick: None,
             streamelements_token: String::new(),
+            donations: DonationSettings::default(),
             alerts: TwitchAlertStyle::everywhere(),
             bot: BotSettings::default(),
             control: ControlSettings::default(),

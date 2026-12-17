@@ -14,6 +14,7 @@ mod alerts;
 mod bot;
 mod clipboard;
 mod dialogs;
+mod donations;
 mod floating;
 mod go_live;
 mod gpu;

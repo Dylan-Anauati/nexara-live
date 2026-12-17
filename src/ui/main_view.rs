@@ -195,6 +195,7 @@ pub struct MainView {
     pub kick_account: Entity<KickAccount>,
     /// Donaciones de StreamElements.
     pub tips: Entity<Tips>,
+    pub donations: Entity<super::donations::Donations>,
     /// Bot de los chats.
     pub bot: Entity<super::bot::Bot>,
     /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
@@ -314,6 +315,7 @@ impl MainView {
         let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
         let kick_account = cx.new(|_| KickAccount::new(weak.clone()));
         let tips = cx.new(|_| Tips::new(activity.clone()));
+        let donations = cx.new(|_| super::donations::Donations::new(weak.clone(), activity.clone()));
         let (control_tx, orders) = async_channel::bounded::<control::Request>(16);
         cx.spawn(async move |this, cx| {
             while let Ok((order, reply)) = orders.recv().await {
@@ -366,6 +368,7 @@ impl MainView {
             kick,
             kick_account,
             tips,
+            donations,
             bot,
             values: Default::default(),
             on_air: None,
@@ -2153,6 +2156,8 @@ impl Shell {
         kick_account.update(cx, |k, cx| k.start(saved, cx));
         let (tips, token) = main.read_with(cx, |m, _| (m.tips.clone(), m.config.streamelements_token.clone()));
         tips.update(cx, |t, cx| t.follow(&token, false, cx));
+        let (donations, page) = main.read_with(cx, |m, _| (m.donations.clone(), m.config.donations.clone()));
+        donations.update(cx, |d, cx| d.follow(&page, cx));
         let updater = main.read(cx).updater.clone();
         updater.update(cx, |u, cx| u.start(handle, cx));
         // Desde el menú, también con el foco en un diálogo.
@@ -4930,7 +4935,7 @@ impl Dock {
         let actions = tool("activity-clear", IconName::Delete, tr("Vaciar la actividad", "Clear activity"))
             .disabled(activity.is_empty())
             .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| m.activity.update(cx, |a, cx| a.clear(cx))));
-        panel(DockPanel::Activity, &self.main, actions, activity::body(activity, m.has_chat_accounts() || m.tips.read(cx).is_set(), cx), cx)
+        panel(DockPanel::Activity, &self.main, actions, activity::body(activity, m.has_chat_accounts() || m.tips.read(cx).is_set() || m.donations.read(cx).is_set(), cx), cx)
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.

@@ -17,6 +17,7 @@ mod bot;
 mod control;
 mod config;
 mod engine;
+mod donations;
 mod followers;
 mod kick;
 mod logging;

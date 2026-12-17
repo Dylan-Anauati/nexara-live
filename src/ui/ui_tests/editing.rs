@@ -355,3 +355,37 @@ fn sources_reorder_by_dragging_them_in_the_list(cx: &mut TestAppContext) {
         m.engine.shutdown();
     });
 }
+
+/// Una donación de la página propia llega a Actividad, pasa por las palabras
+/// prohibidas y no se vuelve a anunciar al reabrir.
+#[gpui_kit::test]
+fn donations_reach_the_activity_once(cx: &mut TestAppContext) {
+    use crate::donations::Event;
+    use crate::tips::Tip;
+    let (_, main) = open(cx);
+    let code = format!("https://don.example#{}", "a".repeat(48));
+    let donations = main.update(cx, |m, cx| {
+        m.config.bot.blocked_words = "feo".into();
+        m.config.donations.code = code.clone();
+        let (page, donations) = (m.config.donations.clone(), m.donations.clone());
+        donations.update(cx, |d, cx| d.follow(&page, cx));
+        donations
+    });
+    assert!(donations.read_with(cx, |d, _| d.is_set()));
+    for (n, message) in [(4, "¡Vamos!"), (5, "qué feo")] {
+        let tip = Tip { id: n.to_string(), name: "Ana".into(), amount: "1500 ARS".into(), message: message.into() };
+        donations.update(cx, |d, cx| d.on_event(Event::Tip(tip, n), cx));
+    }
+    main.update(cx, |m, cx| {
+        assert_eq!((m.config.donations.seen, m.config.donations.url()), (Some(5), Some("https://don.example".into())));
+        assert_eq!(m.values.get("ultima_donacion"), Some("Ana".into()));
+        // A medio escribir, se desconecta.
+        m.config.donations.code.truncate(30);
+        let page = m.config.donations.clone();
+        m.donations.update(cx, |d, cx| {
+            d.follow(&page, cx);
+            assert!(!d.is_set());
+        });
+        m.engine.shutdown();
+    });
+}
