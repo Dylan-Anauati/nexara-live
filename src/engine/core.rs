@@ -17,10 +17,12 @@ use super::recorder::{self, Recorder};
 use super::replay::Replay;
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
+#[cfg(windows)]
+use super::animation::{self, Animation};
 use super::motion::Origin;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, Feed, H264Profile, RateControl, Scene, Source,
+    AnimationSettings, AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, Feed, H264Profile, RateControl, Scene, Source,
     SourceKind, Stinger, TransitionKind, TransitionSettings, VideoSettings,
 };
 use crate::i18n::tr;
@@ -275,6 +277,8 @@ struct Transition {
     duration: Duration,
     kind: TransitionKind,
     stinger: Option<StingerPlay>,
+    #[cfg(windows)]
+    animation: Option<Arc<Animation>>,
 }
 
 /// Vídeo de una transición, en marcha.
@@ -295,12 +299,39 @@ const STINGER_WAIT: Duration = Duration::from_secs(2);
 /// el color que no se ve.
 type Overlay = (PixelBuffer, Option<u32>);
 
+/// Las animaciones que pueden salir, ya en memoria.
+#[cfg(windows)]
+#[derive(Default)]
+struct Animations {
+    ready: Vec<Arc<Animation>>,
+    sound: bool,
+    /// Cuenta los cambios de elección: una carga que acaba tarde no vale.
+    wanted: u64,
+    last: String,
+}
+
+#[cfg(windows)]
+impl Animations {
+    /// Una cualquiera, sin repetir la anterior si hay más.
+    fn pick(&mut self) -> Option<Arc<Animation>> {
+        let mut random = [0; 8];
+        let _ = getrandom::fill(&mut random);
+        let others: Vec<_> = self.ready.iter().filter(|a| self.ready.len() == 1 || a.name != self.last).collect();
+        let picked = others.get(u64::from_le_bytes(random).checked_rem(others.len() as u64)? as usize)?;
+        let picked = Arc::clone(picked);
+        self.last.clone_from(&picked.name);
+        Some(picked)
+    }
+}
+
 /// Cómo va la transición en curso.
 struct Crossing {
     from: Arc<Scene>,
     t: f32,
     kind: TransitionKind,
     overlay: Option<Overlay>,
+    #[cfg(windows)]
+    animation: Option<Arc<Animation>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -391,6 +422,8 @@ struct Inner {
     vertical: Mutex<Option<(u32, u32)>>,
     transition: Mutex<TransitionSettings>,
     stinger: Mutex<Stinger>,
+    #[cfg(windows)]
+    animations: Mutex<Animations>,
     active_transition: Mutex<Option<Transition>>,
     /// Lienzos que muestra el preview (por índice de lienzo).
     preview_canvases: Mutex<[bool; 2]>,
@@ -626,14 +659,23 @@ impl Inner {
             }
             let key = stinger.settings.green.then_some(0x00FF00);
             let overlay = overlay.map(|frame| (frame, key));
-            return (Some(Crossing { from: transition.from.clone(), t, kind: transition.kind, overlay }), false);
+            let from = transition.from.clone();
+            return (Some(Crossing { from, t, kind: transition.kind, overlay, #[cfg(windows)] animation: None }), false);
         }
         let t = transition.start.elapsed().as_secs_f32() / transition.duration.as_secs_f32().max(0.001);
         if t >= 1.0 {
             *active = None;
             return (None, true);
         }
-        (Some(Crossing { from: transition.from.clone(), t, kind: transition.kind, overlay: None }), false)
+        let crossing = Crossing {
+            from: transition.from.clone(),
+            t,
+            kind: transition.kind,
+            overlay: None,
+            #[cfg(windows)]
+            animation: transition.animation.clone(),
+        };
+        (Some(crossing), false)
     }
 }
 
@@ -655,6 +697,8 @@ impl Engine {
             virtual_camera: Mutex::new(None),
             transition: Mutex::new(config.transition),
             stinger: Mutex::new(config.stinger.clone()),
+            #[cfg(windows)]
+            animations: Mutex::default(),
             active_transition: Mutex::new(None),
             preview_canvases: Mutex::new([true, false]),
             consuming: Arc::new(AtomicBool::new(true)),
@@ -716,6 +760,7 @@ impl Engine {
         let engine = Self { inner };
         engine.inner.sync_captures();
         engine.apply_audio(&config.audio);
+        engine.set_animation(&config.animation, config.transition.kind == TransitionKind::Animation);
         (engine, preview_rx)
     }
 
@@ -757,7 +802,14 @@ impl Engine {
             if current.id != next.id {
                 let settings = *self.inner.transition.lock();
                 let stinger = (settings.kind == TransitionKind::Video).then(|| self.play_stinger());
+                #[cfg(windows)]
+                let animation = (settings.kind == TransitionKind::Animation).then(|| self.play_animation()).flatten();
+                #[cfg(windows)]
+                let length = animation.as_ref().map(|a| a.duration);
+                #[cfg(not(windows))]
+                let length: Option<Duration> = None;
                 let duration = match &stinger {
+                    _ if length.is_some() => length.unwrap_or_default(),
                     Some(Some(play)) => Duration::from_millis(play.settings.duration_ms.into()),
                     Some(None) => Duration::ZERO,
                     None => settings.duration(),
@@ -768,6 +820,8 @@ impl Engine {
                     duration,
                     kind: settings.kind,
                     stinger: stinger.flatten(),
+                    #[cfg(windows)]
+                    animation,
                 });
             }
             *current = next;
@@ -796,6 +850,59 @@ impl Engine {
         let session = super::start_capture(&key, slot.clone(), &video, Some(control.clone()), &self.inner.consuming);
         Some(StingerPlay { slot, settings, started: None, _control: control, _session: session })
     }
+
+    /// La animación que toca, ya sonando. `None` si no hay ninguna cargada: se
+    /// cambia con un fundido.
+    #[cfg(windows)]
+    fn play_animation(&self) -> Option<Arc<Animation>> {
+        let mut animations = self.inner.animations.lock();
+        let animation = animations.pick()?;
+        if animations.sound && let Some(sound) = &animation.sound {
+            super::chime::start(sound.clone(), Some(self.inner.mixer.clone()));
+        }
+        Some(animation)
+    }
+
+    /// Elige las animaciones; `on`: son la transición en uso, así que se dejan
+    /// preparadas. Se leen en otro hilo.
+    #[cfg(windows)]
+    pub fn set_animation(&self, settings: &AnimationSettings, on: bool) {
+        let mut animations = self.inner.animations.lock();
+        animations.sound = settings.sound;
+        animations.wanted += 1;
+        let wanted = animations.wanted;
+        if !on {
+            animations.ready.clear();
+            return;
+        }
+        let names = if settings.name.is_empty() { animation::list() } else { vec![settings.name.clone()] };
+        if animations.ready.iter().map(|a| &a.name).eq(&names) {
+            return;
+        }
+        animations.ready.retain(|a| names.contains(&a.name));
+        drop(animations);
+        let inner = self.inner.clone();
+        let folder = animation::folder();
+        platform::process::spawn_detached("midulive-animations", move || {
+            let ready: Vec<_> = names
+                .iter()
+                .filter_map(|name| match Animation::load(&folder, name) {
+                    Ok(animation) => Some(Arc::new(animation)),
+                    Err(e) => {
+                        log::warn!("Transición «{name}»: {e:#}");
+                        None
+                    }
+                })
+                .collect();
+            let mut animations = inner.animations.lock();
+            if animations.wanted == wanted {
+                animations.ready = ready;
+            }
+        });
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_animation(&self, _: &AnimationSettings, _: bool) {}
 
     pub fn set_stinger(&self, stinger: &Stinger) {
         *self.inner.stinger.lock() = stinger.clone();
@@ -1950,14 +2057,14 @@ impl RenderScene {
 fn submit_scene(
     comp: &mut Compositor,
     scene: &RenderScene,
-    from: Option<(&RenderScene, f32, TransitionKind, Option<&Overlay>)>,
+    from: Option<(&RenderScene, &Crossing)>,
     now_ms: u64,
     target: Target,
     preview_size: Option<(u32, u32)>,
 ) -> Option<(super::compositor::PendingRender, Option<Vec<super::compositor::Layer>>)> {
     // Las de un `compose` anterior ya no valen.
     comp.take_twitch_layers();
-    let Some((from, t, kind, overlay)) = from else {
+    let Some((from, crossing)) = from else {
         let mut layers = scene.layers(comp, now_ms);
         on_top_in_preview(comp, target, &mut layers);
         let pending = comp
@@ -1965,14 +2072,21 @@ fn submit_scene(
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
         return Some((pending, Some(layers)));
     };
-    let (mut first, mut second, opacity) = match kind {
+    let (t, overlay) = (crossing.t, &crossing.overlay);
+    let (mut first, mut second, opacity) = match crossing.kind {
+        #[cfg(windows)]
+        TransitionKind::Animation if let Some(animation) = &crossing.animation => {
+            let mut layers = if t < animation.cut { from } else { scene }.layers(comp, now_ms);
+            layers.extend(comp.animation_layers(animation, t));
+            (layers, None, 1.0)
+        }
         TransitionKind::FadeToBlack => {
             let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
             (shown.layers(comp, now_ms), None, opacity)
         }
         TransitionKind::Video => {
             let mut layers = if t < 0.5 { from } else { scene }.layers(comp, now_ms);
-            layers.extend(overlay.map(|(frame, key)| comp.stinger_layer(frame.clone(), *key)));
+            layers.extend(overlay.as_ref().map(|(frame, key)| comp.stinger_layer(frame.clone(), *key)));
             (layers, None, 1.0)
         }
         TransitionKind::Move => {
@@ -1986,7 +2100,7 @@ fn submit_scene(
             });
             (layers, None, 1.0)
         }
-        TransitionKind::Fade | TransitionKind::Cut => {
+        TransitionKind::Fade | TransitionKind::Cut | TransitionKind::Animation => {
             (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
         }
     };
@@ -2316,11 +2430,12 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 }
                 let shown = scenes[i].as_mut().unwrap();
                 let inputs_changed = shown.changed(wall_ms);
-                let from = transition.as_ref().map(|Crossing { from, t, kind, overlay }| {
+                let from = transition.as_ref().map(|crossing| {
+                    let from = &crossing.from;
                     if slots_changed || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from)) {
                         outgoing[i] = Some(RenderScene::resolve(from, canvas, size, &last_slots));
                     }
-                    (outgoing[i].as_ref().unwrap(), *t, *kind, overlay.as_ref())
+                    (outgoing[i].as_ref().unwrap(), crossing)
                 });
                 let rerender = inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
                     || was_live[i] != is_live[i] || (is_live[i] && outputs[i].is_none())
@@ -3059,6 +3174,36 @@ fn sources_in_both_scenes_travel_between_their_places() {
     engine.set_scene(&cfg.scenes[1]);
     wait_preview(&engine, "por el medio, y sólo ahí", || red(0.5) && !red(0.02) && !red(0.98));
     wait_preview(&engine, "a la derecha", || red(0.9) && !red(0.5) && !red(0.1) && !engine.in_transition());
+    engine.shutdown();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_animation_covers_the_scene_change_and_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = color_scenes([0xFF0000, 0x0000FF]);
+    crate::config::use_test_dir(dir.path().to_path_buf());
+    let own = animation::folder().join("Verde");
+    std::fs::create_dir_all(&own).unwrap();
+    let green: Vec<u8> = [0u8, 255, 0, 255].repeat(16);
+    platform::wic::write_png(&own.join("v.png").to_string_lossy(), 4, 4, &green).unwrap();
+    // La mitad izquierda, verde; la derecha enseña la escena de detrás.
+    let json = r#"{"duration_ms": 1600, "cut": 0.5, "layers": [
+        {"images": ["v.png"], "fit": "stretch", "keys": [{"t": 0, "x": 0.25, "w": 0.5}, {"t": 1, "x": 0.25, "w": 0.5}]}]}"#;
+    std::fs::write(own.join("transicion.json"), json).unwrap();
+    assert_eq!(animation::list(), ["Verde"]);
+    cfg.transition.kind = TransitionKind::Animation;
+    let (engine, _preview) = Engine::new(&cfg);
+    engine.set_preview_size(Canvas::Main, 640, 360);
+    let now = || engine.preview_frame(Canvas::Main).map(|f| (color_at(&f, 0.25, 0.5), color_at(&f, 0.75, 0.5)));
+    wait_preview(&engine, "cargada, y la primera escena", || {
+        !engine.inner.animations.lock().ready.is_empty() && now().is_some_and(|(l, r)| l[0] > 200 && r[0] > 200)
+    });
+    engine.set_scene(&cfg.scenes[1]);
+    let green = |c: [u8; 3]| c[1] > 200 && c[0] < 60 && c[2] < 60;
+    wait_preview(&engine, "la animación sobre la primera", || now().is_some_and(|(l, r)| green(l) && r[0] > 200));
+    wait_preview(&engine, "la animación sobre la segunda", || now().is_some_and(|(l, r)| green(l) && r[2] > 200));
+    wait_preview(&engine, "sin animación", || now().is_some_and(|(l, r)| l[2] > 200 && r[2] > 200 && !green(l)));
     engine.shutdown();
 }
 

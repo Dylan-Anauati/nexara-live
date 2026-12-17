@@ -44,6 +44,26 @@ pub struct SourceFrame {
     pub background: Option<PixelBuffer>,
 }
 
+/// An image ready to be drawn anywhere on the canvas.
+#[derive(Clone)]
+pub struct Picture(Arc<Raster>);
+
+impl Picture {
+    pub fn size(&self) -> (f32, f32) {
+        (self.0.width as f32, self.0.height as f32)
+    }
+}
+
+/// Reads an image file; slow, never on the render thread.
+pub fn load_picture(path: &str) -> anyhow::Result<Picture> {
+    let image = platform::wic::load(path).map_err(anyhow::Error::msg)?;
+    Ok(Picture(Arc::new(Raster {
+        width: image.width as usize,
+        height: image.height as usize,
+        data: image.data,
+    })))
+}
+
 /// Pixels with alpha: premultiplied BGRA, top-down, `width * 4` bytes per row.
 struct Raster {
     width: usize,
@@ -973,6 +993,23 @@ impl Compositor {
             region: FULL_REGION,
             fx: Fx::default(),
         }
+    }
+
+    pub fn animation_layers(&self, animation: &crate::engine::animation::Animation, t: f32) -> Vec<Layer> {
+        let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
+        animation
+            .at(t, canvas)
+            .map(|shown| Layer {
+                content: Content::Raster(shown.image.0.clone()),
+                x: shown.rect.0,
+                y: shown.rect.1,
+                w: shown.rect.2,
+                h: shown.rect.3,
+                opacity: shown.opacity,
+                region: FULL_REGION,
+                fx: Fx::default(),
+            })
+            .collect()
     }
 
     /// A transition video covering the whole canvas; `key` is its transparent color.

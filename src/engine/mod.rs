@@ -17,6 +17,8 @@ pub mod gpu;
 pub mod media;
 pub mod output;
 pub mod recorder;
+#[cfg(windows)]
+pub mod animation;
 pub mod mic_effects;
 pub mod motion;
 pub mod replay;
