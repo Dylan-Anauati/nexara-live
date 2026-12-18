@@ -65,7 +65,9 @@ try {
 
 $zip = Join-Path $root "dist\$name"
 Remove-Item $zip, "$zip.sha256" -ErrorAction SilentlyContinue
-Compress-Archive -Path $app -DestinationPath $zip
+# The files go loose at the root: scripts\install.ps1 and the updater (src\update.rs)
+# look for nexara-live.exe there.
+Compress-Archive -Path (Join-Path $app '*') -DestinationPath $zip
 Remove-Item $stage -Recurse -Force
 
 # Same format as `shasum -a 256`: checksum, two spaces, file name.

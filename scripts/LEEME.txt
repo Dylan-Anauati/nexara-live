@@ -9,7 +9,9 @@ REQUISITOS
   ejemplo, 3 destinos a 6 Mbps necesitan unos 18 Mbps de subida.
 
 CÓMO EMPEZAR
-1. Extrae toda la carpeta del .zip; no abras el programa desde dentro del .zip.
+1. Extrae todo el .zip en una carpeta; no abras el programa desde dentro del .zip.
+   (O instálalo con el comando de https://nexara.lat/live: queda en el menú
+   Inicio, y para actualizarlo basta con volver a correr el comando.)
 2. Abre nexara-live.exe. No hace falta instalar nada.
 3. Elige pantalla, cámara y micrófono.
 4. Agrega tus destinos con la clave de transmisión de cada plataforma.

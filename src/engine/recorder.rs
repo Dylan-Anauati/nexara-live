@@ -47,8 +47,10 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// `what` va en el nombre del archivo, tras «NEXARA LIVE» (p. ej. «vertical »).
     pub fn start(
         dir: &str,
+        what: &str,
         info: StreamInfo,
         headers: Headers,
         request_keyframe: super::video_encoder::KeyframeRequester,
@@ -57,7 +59,7 @@ impl Recorder {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "");
+        let path = unique_path(dir_path, what);
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
@@ -204,11 +206,11 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
 
 /// Escribe una repetición ya codificada (ver `super::replay`). Bloquea: llamar
 /// fuera del hilo de la interfaz.
-pub fn save_clip(dir: &str, info: &StreamInfo, headers: &Headers, packets: &[MediaPacket]) -> Result<PathBuf> {
+pub fn save_clip(dir: &str, what: &str, info: &StreamInfo, headers: &Headers, packets: &[MediaPacket]) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
     let dir = Path::new(dir);
     check_free_space(dir)?;
-    let path = unique_path(dir, tr("repetición ", "replay "));
+    let path = unique_path(dir, what);
     let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
     let write = || -> std::io::Result<()> {
         let mut container = Mp4Writer::new(BufWriter::with_capacity(1 << 20, file), info)?;

@@ -9,7 +9,7 @@ use crate::tips::Status as TipsStatus;
 use crate::config::{
     AUDIO_BITRATES, MicEffects, REPLAY_SECS, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl, StreamQuality,
-    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient, KickClient,
+    Formats, RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient, KickClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -2146,6 +2146,10 @@ impl SettingsView {
         let quality = m.config.output.record_quality;
         let codec = m.config.output.record_codec;
         let replay = m.config.output.replay_secs;
+        let vertical_on = m.config.vertical.enabled;
+        // Sin lienzo vertical se ve lo que de verdad pasa: sólo horizontal.
+        let shown = |f: Formats| if vertical_on { f } else { Formats::Horizontal };
+        let (record_formats, replay_formats) = (shown(m.config.output.record_formats), shown(m.config.output.replay_formats));
         let tracks = m.config.output.record_tracks;
         let recording = m.stats.recording;
         let dir_state = self.record_dir.clone();
@@ -2262,6 +2266,32 @@ impl SettingsView {
                             app,
                         ),
                         row(
+                            tr("Lienzos", "Canvases"),
+                            Some(if vertical_on {
+                                tr(
+                                    "Con los dos, cada grabación deja un archivo horizontal y otro vertical (para TikTok, Reels o Shorts).",
+                                    "With both, each recording leaves a horizontal file and a vertical one (for TikTok, Reels or Shorts).",
+                                )
+                            } else {
+                                tr(
+                                    "Para grabar también en vertical, activa el lienzo vertical en Ajustes → Vídeo.",
+                                    "To also record in vertical, turn on the vertical canvas in Settings → Video.",
+                                )
+                            }),
+                            choice(
+                                "record-formats",
+                                &main,
+                                Formats::ALL.iter().map(|f| (f.label().to_string(), *f)).collect(),
+                                record_formats,
+                                recording || !vertical_on,
+                                |m, v, cx| {
+                                    m.config.output.record_formats = v;
+                                    m.settings_changed(cx);
+                                },
+                            ),
+                            app,
+                        ),
+                        row(
                             tr("Pistas de audio separadas", "Separate audio tracks"),
                             Some(tr(
                                 "Además de la mezcla, graba el micrófono y el sonido del equipo en pistas aparte, para ajustarlos al editar. La música va en la suya si la separas en Ajustes → Audio. No afecta al directo.",
@@ -2291,6 +2321,29 @@ impl SettingsView {
                                 replay,
                                 false,
                                 |m, v, cx| m.set_replay_secs(v, cx),
+                            ),
+                            app,
+                        ),
+                        row(
+                            tr("Lienzos de la repetición", "Replay canvases"),
+                            Some(if vertical_on {
+                                tr(
+                                    "Con los dos, el botón de repetición guarda un clip horizontal y otro vertical a la vez. El vertical suma un codificador mientras estás en directo o grabando.",
+                                    "With both, the replay button saves a horizontal clip and a vertical one at once. The vertical one adds an encoder while you're live or recording.",
+                                )
+                            } else {
+                                tr(
+                                    "Para guardar también clips verticales, activa el lienzo vertical en Ajustes → Vídeo.",
+                                    "To also save vertical clips, turn on the vertical canvas in Settings → Video.",
+                                )
+                            }),
+                            choice(
+                                "replay-formats",
+                                &main,
+                                Formats::ALL.iter().map(|f| (f.label().to_string(), *f)).collect(),
+                                replay_formats,
+                                replay == 0 || !vertical_on,
+                                |m, v, cx| m.set_replay_formats(v, cx),
                             ),
                             app,
                         ),
