@@ -22,8 +22,13 @@ $env:PATH = "$(Split-Path $cargo);$env:PATH"
 # Unlike a development build: the C runtime goes inside the .exe (other PCs may not
 # have the Visual C++ one) and the paths of this PC, with the user name, stay out.
 # It has its own target folder, so it doesn't invalidate the development build.
+# C code (aws-lc) keeps the paths of its sources in the .exe and no flag reaches it:
+# with the crates downloaded under the user profile they would carry the user name.
+# The package gets a crate cache of its own outside the profile instead.
+$env:CARGO_HOME = if ($env:NEXARA_CARGO_HOME) { $env:NEXARA_CARGO_HOME } else { Join-Path $env:SystemDrive 'nexara-cargo' }
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     '-Ctarget-feature=+crt-static'
+    "--remap-path-prefix=$env:CARGO_HOME=cargo"
     "--remap-path-prefix=$env:USERPROFILE=~"
     "--remap-path-prefix=$root=nexara-live"
 ) -join [char]0x1f

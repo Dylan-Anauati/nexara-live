@@ -111,7 +111,7 @@ try {
   assert.equal(estados.at(-1), 429);
   console.log("Todo bien");
   if (process.argv.includes("--abierta")) await nexara("/api/pagina", { method: "POST", body: JSON.stringify({ texto: "Gracias por ayudar a que el directo siga.", alerta: "Te levantó del suelo · {detalle}", color: "#6fb1dc",
-    canales: [{ red: "twitch", nombre: "jr_dylan17", id: "jr_dylan17" }, { red: "youtube", nombre: "jrdylan17", id: "UCY8rXH0E7GqDyNbFzbC_2iw" }, { red: "kick", nombre: "jrdylan17", id: "jrdylan17" }] }) });
+    canales: [{ red: "twitch", nombre: "canal_demo", id: "canal_demo" }, { red: "youtube", nombre: "canaldemo", id: "UC0000000000000000000000" }, { red: "kick", nombre: "canaldemo", id: "canaldemo" }] }) });
   if (process.argv.includes("--abierta")) await new Promise(() => {});
 } catch (e) {
   console.error(registro.slice(-3000));
