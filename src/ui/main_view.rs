@@ -699,10 +699,21 @@ impl MainView {
     /// Activa o desactiva un destino, también en pleno directo: se suma al
     /// momento y, para quitarlo, se pide confirmación. Un destino del lienzo
     /// vertical enciende ese lienzo.
+    /// Lo que pide la plataforma para emitir, al intentar activarla.
+    pub fn warn_requirement(platform: Platform, window: &mut Window, cx: &mut App) {
+        if let Some(needs) = platform.requirement() {
+            window.push_notification(
+                Notification::warning(needs).title(trf!("{} necesita", "{} needs", platform.label())),
+                cx,
+            );
+        }
+    }
+
     pub fn set_destination_enabled(&mut self, id: u64, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dest) = self.config.destinations.iter().find(|d| d.id == id).cloned() else { return };
         let streaming = self.engine.is_streaming();
         if on {
+            Self::warn_requirement(dest.platform, window, cx);
             if !dest.is_configured() {
                 // Sin clave no se puede activar: se abre su configuración, desplegada.
                 settings::open_destination(self, id, window, cx);

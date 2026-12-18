@@ -1193,12 +1193,16 @@ impl SettingsView {
         let id = dest.id;
         let expanded = self.expanded == Some(id);
         let configured = dest.is_configured();
+        let platform = dest.platform;
         let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_dest(id, cx));
         let switch_changed = cx.listener(move |this, on: &bool, window, cx| {
             if configured {
                 this.main.update(cx, |m, cx| m.set_destination_enabled(id, *on, window, cx));
             } else {
                 // Sin clave no se puede activar: se despliega para ponérsela.
+                if *on {
+                    MainView::warn_requirement(platform, window, cx);
+                }
                 this.expanded = Some(id);
                 cx.notify();
             }

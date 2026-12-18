@@ -107,6 +107,30 @@ impl Platform {
         }
     }
 
+    /// Lo que pide la plataforma para emitir desde un programa, si pide algo
+    /// que no todas las cuentas tienen. Se avisa al activarla.
+    pub fn requirement(self) -> Option<&'static str> {
+        Some(match self {
+            Platform::TikTok => tr(
+                "1000 seguidores y permiso para emitir desde un programa (la clave sale en LIVE Center). Sin eso, TikTok rechaza la emisión.",
+                "1,000 followers and permission to stream from software (the key is in LIVE Center). Without it, TikTok rejects the stream.",
+            ),
+            Platform::Instagram => tr(
+                "Cuenta profesional y 1000 seguidores. La clave cambia en cada directo y la sesión se corta a la hora.",
+                "A professional account and 1,000 followers. The key changes every stream and the session ends after about an hour.",
+            ),
+            Platform::Facebook => tr(
+                "Página o perfil en modo profesional con al menos 60 días y 100 seguidores.",
+                "A Page or professional-mode profile at least 60 days old with 100 followers.",
+            ),
+            Platform::X => tr(
+                "Suscripción a X Premium. Emite como mucho en 1080p a 30 fps.",
+                "An X Premium subscription. It streams at most 1080p at 30 fps.",
+            ),
+            Platform::YouTube | Platform::Twitch | Platform::Kick | Platform::Custom => return None,
+        })
+    }
+
     /// Página web donde se prepara el directo.
     pub fn live_page(self) -> Option<&'static str> {
         match self {
@@ -3471,6 +3495,13 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn platforms_with_requirements_say_so() {
+        use super::Platform;
+        let with: Vec<_> = Platform::ALL.into_iter().filter(|p| p.requirement().is_some()).collect();
+        assert_eq!(with, [Platform::Instagram, Platform::TikTok, Platform::X, Platform::Facebook]);
+    }
 
     #[test]
     fn song_titles_lose_what_videos_add() {

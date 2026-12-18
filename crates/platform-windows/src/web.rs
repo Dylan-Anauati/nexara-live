@@ -407,7 +407,7 @@ fn create_window(width: u32, height: u32) -> Result<HWND, String> {
         CreateWindowExW(
             WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
             class,
-            w!("Midulive page"),
+            w!("NEXARA LIVE"),
             WS_POPUP,
             0,
             0,

@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Repositorio de GitHub del que salen las versiones.
-pub const REPO: &str = "midudev/midulive";
+pub const REPO: &str = "Dylan-Anauati/nexara-live";
 #[cfg(not(windows))]
 const BUNDLE_ID: &str = "dev.midu.midulive";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
@@ -32,10 +32,10 @@ const TEAM_ID: &str = "P4DNBM9D8V";
 const APP_NAME: &str = "Midulive.app";
 /// La carpeta donde `scripts/install.ps1` deja la app.
 #[cfg(windows)]
-const APP_NAME: &str = "Midulive";
+const APP_NAME: &str = "NEXARA LIVE";
 /// El programa dentro de la carpeta de la app de Windows.
 #[cfg(windows)]
-const EXE_NAME: &str = "midulive.exe";
+const EXE_NAME: &str = "nexara-live.exe";
 /// `scripts/install.ps1` lo deja junto al programa: marca la app instalada.
 #[cfg(windows)]
 const UNINSTALLER: &str = "uninstall.ps1";
@@ -173,7 +173,7 @@ pub fn updates_itself() -> bool {
 /// El zip de la release para este sistema.
 fn zip_name(version: &Version) -> String {
     if cfg!(windows) {
-        format!("Midulive-{version}-windows-x64.zip")
+        format!("NexaraLive-{version}-windows-x64.zip")
     } else {
         format!("Midulive-{version}-macos-arm64.zip")
     }
@@ -285,7 +285,7 @@ fn installed_app(exe: &Path) -> Option<PathBuf> {
 /// casos sólo queda descargarla a mano desde la página de la release.
 pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
     let Some(app) = app else {
-        return Some(tr("Midulive no se está ejecutando desde su app.", "Midulive isn't running from its app."));
+        return Some(tr("NEXARA LIVE no se está ejecutando desde su app.", "NEXARA LIVE isn't running from its app."));
     };
     // macOS abre las apps que no se han movido de la carpeta de la descarga
     // desde una copia temporal de sólo lectura.
@@ -323,7 +323,7 @@ fn staging_dir(app: &Path) -> PathBuf {
             return cache;
         }
     }
-    parent.join(".Midulive-update")
+    parent.join(".NexaraLive-update")
 }
 
 /// Descarga `release`, comprueba que es íntegra, nuestra y notarizada, y la deja
@@ -343,7 +343,7 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
     let stage = staging_dir(app);
     clean(&stage);
     std::fs::create_dir_all(&stage)?;
-    let zip_path = stage.join("Midulive.zip");
+    let zip_path = stage.join("NexaraLive.zip");
     std::fs::write(&zip_path, &zip)?;
     let new_app = unzip(&zip_path, &stage)?;
     verify(&new_app, &release.version)?;
@@ -378,7 +378,7 @@ fn unzip(zip_path: &Path, stage: &Path) -> Result<PathBuf> {
     ensure!(
         new_app.join(EXE_NAME).is_file(),
         "{}",
-        tr("El zip no contiene midulive.exe", "The zip doesn't contain midulive.exe")
+        tr("El zip no contiene nexara-live.exe", "The zip doesn't contain nexara-live.exe")
     );
     Ok(new_app)
 }
@@ -430,7 +430,7 @@ fn signature_report(app: &Path) -> Result<String> {
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [Text.Encoding]::UTF8
         $dir = $env:MIDULIVE_VERIFY_DIR
-        $exe = Get-Item -LiteralPath (Join-Path $dir 'midulive.exe')
+        $exe = Get-Item -LiteralPath (Join-Path $dir 'nexara-live.exe')
         "version`t$($exe.VersionInfo.ProductVersion)"
         $others = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { $_.Extension -in '.exe', '.dll' })
         foreach ($program in @($exe) + $others) {
@@ -514,7 +514,7 @@ pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     #[cfg(windows)]
     let exe = {
-        let finisher = new_app.with_file_name("midulive-update.exe");
+        let finisher = new_app.with_file_name("nexara-live-update.exe");
         std::fs::copy(new_app.join(EXE_NAME), &finisher)?;
         finisher
     };
@@ -564,7 +564,7 @@ pub fn finish(args: &[String]) -> i32 {
     let deadline = std::time::Instant::now() + WAIT_FOR_EXIT;
     while ::platform::process::is_alive(pid) {
         if std::time::Instant::now() > deadline {
-            log::warn!("Midulive no se ha cerrado: la actualización se descarta");
+            log::warn!("NEXARA LIVE no se ha cerrado: la actualización se descarta");
             clean(&stage);
             return 1;
         }
@@ -614,7 +614,7 @@ fn keep_install_record(previous: &Path, app: &Path) {
     if let Err(error) = std::fs::copy(previous.join(UNINSTALLER), app.join(UNINSTALLER)) {
         log::warn!("No se pudo conservar el desinstalador: {error}");
     }
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Midulive";
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaraLive";
     if run(Command::new(system32("reg.exe")).args(["query", key])).is_ok() {
         // Este proceso es el programa nuevo.
         let version = Version::current().to_string();
@@ -874,7 +874,7 @@ mod tests {
         let report = signature_report(&app).unwrap();
         // `verify` compares this exact version, so the exe has to carry it as is (not 0.4.0.0, not empty).
         assert!(report.lines().any(|line| line == format!("version\t{}", Version::current())), "{report}");
-        assert!(report.lines().any(|line| line.starts_with("file\tmidulive.exe\tNotSigned\t")), "{report}");
+        assert!(report.lines().any(|line| line.starts_with("file\tnexara-live.exe\tNotSigned\t")), "{report}");
         assert!(check_signatures(&report, "CN=Midulive", &Version::current()).is_err());
         assert!(verify(&app, &Version::current()).is_err());
         std::fs::remove_dir_all(&app).unwrap();
@@ -888,7 +888,7 @@ mod tests {
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join(EXE_NAME), "exe").unwrap();
         std::fs::write(files.join("LICENSE"), "license").unwrap();
-        let zip = stage.join("Midulive.zip");
+        let zip = stage.join("NexaraLive.zip");
         run(Command::new(system32("tar.exe"))
             .arg("-a")
             .arg("-cf")
@@ -905,7 +905,7 @@ mod tests {
         run(Command::new(system32("tar.exe")).arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&files).arg("other.txt"))
             .unwrap();
         std::fs::remove_dir_all(&new_app).unwrap();
-        assert!(unzip(&zip, &stage).is_err(), "un zip sin midulive.exe");
+        assert!(unzip(&zip, &stage).is_err(), "un zip sin nexara-live.exe");
         std::fs::remove_dir_all(&stage).unwrap();
     }
 }

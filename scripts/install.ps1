@@ -1,10 +1,10 @@
-# Installs or updates Midulive on Windows from the latest GitHub release:
+# Installs or updates NEXARA LIVE on Windows from the latest GitHub release:
 #
-#   irm https://raw.githubusercontent.com/midudev/midulive/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Dylan-Anauati/nexara-live/main/scripts/install.ps1 | iex
 #
-# The app goes to %LOCALAPPDATA%\Programs\Midulive, with a Start menu shortcut and
+# The app goes to %LOCALAPPDATA%\Programs\NEXARA LIVE, with a Start menu shortcut and
 # an entry in Settings > Apps to uninstall it. No administrator rights needed.
-# MIDULIVE_REPO (owner/name) installs from another repository's releases.
+# NEXARA_REPO (owner/name) installs from another repository's releases.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -16,32 +16,32 @@ function Get-Sha256($path) {
 }
 
 # Once releases are signed, set this to the certificate's subject, as
-# (Get-AuthenticodeSignature midulive.exe).SignerCertificate.Subject prints it:
-# the installer then refuses a midulive.exe that the certificate didn't sign.
+# (Get-AuthenticodeSignature nexara-live.exe).SignerCertificate.Subject prints it:
+# the installer then refuses a nexara-live.exe that the certificate didn't sign.
 $publisher = ''
 
-function Install-Midulive {
-    $repo = if ($env:MIDULIVE_REPO) { $env:MIDULIVE_REPO } else { 'midudev/midulive' }
-    if (-not [Environment]::Is64BitOperatingSystem) { throw 'Midulive needs 64-bit Windows.' }
-    if ([Environment]::OSVersion.Version.Build -lt 19041) { throw 'Midulive needs Windows 10 2004 or later.' }
+function Install-NexaraLive {
+    $repo = if ($env:NEXARA_REPO) { $env:NEXARA_REPO } else { 'Dylan-Anauati/nexara-live' }
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'NEXARA LIVE needs 64-bit Windows.' }
+    if ([Environment]::OSVersion.Version.Build -lt 19041) { throw 'NEXARA LIVE needs Windows 10 2004 or later.' }
 
-    $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'midulive-installer' }
-    $zipAsset = $release.assets | Where-Object { $_.name -like 'Midulive-*-windows-x64.zip' } | Select-Object -First 1
+    $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'nexara-live-installer' }
+    $zipAsset = $release.assets | Where-Object { $_.name -like 'NexaraLive-*-windows-x64.zip' } | Select-Object -First 1
     if (-not $zipAsset) { throw "The latest release of $repo ($($release.tag_name)) has no Windows build." }
     $sumAsset = $release.assets | Where-Object { $_.name -eq "$($zipAsset.name).sha256" } | Select-Object -First 1
     if (-not $sumAsset) { throw "The release has no checksum for $($zipAsset.name)." }
 
-    $dir = Join-Path $env:LOCALAPPDATA 'Programs\Midulive'
-    $exe = Join-Path $dir 'midulive.exe'
-    if (Get-Process midulive -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
-        throw 'Close Midulive and run the installer again.'
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\NEXARA LIVE'
+    $exe = Join-Path $dir 'nexara-live.exe'
+    if (Get-Process nexara-live -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
+        throw 'Close NEXARA LIVE and run the installer again.'
     }
 
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ("midulive-" + [Guid]::NewGuid())
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ("nexara-live-" + [Guid]::NewGuid())
     $keep = $false
     New-Item -ItemType Directory $temp | Out-Null
     try {
-        Write-Host "Downloading Midulive $($release.tag_name)..."
+        Write-Host "Downloading NEXARA LIVE $($release.tag_name)..."
         $zip = Join-Path $temp $zipAsset.name
         Invoke-WebRequest $zipAsset.browser_download_url -OutFile $zip -UseBasicParsing
         $expected = ((Invoke-RestMethod $sumAsset.browser_download_url) -split '\s+')[0].Trim().ToLowerInvariant()
@@ -51,12 +51,12 @@ function Install-Midulive {
         $unpacked = Join-Path $temp 'app'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
-        $unpackedExe = Join-Path $unpacked 'midulive.exe'
-        if (-not (Test-Path $unpackedExe)) { throw 'The package has no midulive.exe.' }
+        $unpackedExe = Join-Path $unpacked 'nexara-live.exe'
+        if (-not (Test-Path $unpackedExe)) { throw 'The package has no nexara-live.exe.' }
         if ($publisher) {
-            # midulive.exe and every other .exe or .dll in the package: a DLL next to
-            # it would load into the app too. The package only ships midulive.exe, so
-            # any other program file has to come from the same publisher. midulive.exe
+            # nexara-live.exe and every other .exe or .dll in the package: a DLL next to
+            # it would load into the app too. The package only ships nexara-live.exe, so
+            # any other program file has to come from the same publisher. nexara-live.exe
             # is named on its own so the check never passes with nothing to check.
             $programs = @(Get-Item $unpackedExe) + @(Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.dll)
             foreach ($program in $programs) {
@@ -78,7 +78,7 @@ function Install-Midulive {
                 try { Move-Item $previous $dir -ErrorAction Stop }
                 catch {
                     $keep = $true
-                    throw "Midulive could not be updated ($($failure.Exception.Message)); the previous version is in $previous."
+                    throw "NEXARA LIVE could not be updated ($($failure.Exception.Message)); the previous version is in $previous."
                 }
             }
             throw $failure
@@ -87,7 +87,7 @@ function Install-Midulive {
         if (-not $keep) { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Midulive.lnk'
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'NEXARA LIVE.lnk'
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
     $link.TargetPath = $exe
     $link.WorkingDirectory = $dir
@@ -96,12 +96,12 @@ function Install-Midulive {
     # Uninstall: Settings > Apps runs this script, which removes everything above
     # (the settings and the log in %APPDATA% and %LOCALAPPDATA% stay).
     $uninstall = Join-Path $dir 'uninstall.ps1'
-    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Midulive'
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaraLive'
     $quoted = { param($path) $path.Replace("'", "''") }
     @"
 `$ErrorActionPreference = 'Stop'
-if (Get-Process midulive -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq '$(& $quoted $exe)' }) {
-    throw 'Close Midulive before uninstalling it.'
+if (Get-Process nexara-live -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq '$(& $quoted $exe)' }) {
+    throw 'Close NEXARA LIVE before uninstalling it.'
 }
 Remove-Item '$(& $quoted $shortcut)' -Force -ErrorAction SilentlyContinue
 Set-Location `$env:TEMP
@@ -111,9 +111,9 @@ Remove-Item '$key' -Recurse -Force -ErrorAction SilentlyContinue
 
     New-Item $key -Force | Out-Null
     $values = @{
-        DisplayName     = 'Midulive'
+        DisplayName     = 'NEXARA LIVE'
         DisplayVersion  = $release.tag_name.TrimStart('v')
-        Publisher       = 'midudev'
+        Publisher       = 'NEXARA'
         DisplayIcon     = $exe
         InstallLocation = $dir
         UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstall`""
@@ -122,7 +122,7 @@ Remove-Item '$key' -Recurse -Force -ErrorAction SilentlyContinue
     Set-ItemProperty $key -Name NoModify -Value 1 -Type DWord
     Set-ItemProperty $key -Name NoRepair -Value 1 -Type DWord
 
-    Write-Host "Midulive $($release.tag_name) is installed. Open it from the Start menu."
+    Write-Host "NEXARA LIVE $($release.tag_name) is installed. Open it from the Start menu."
 }
 
-Install-Midulive
+Install-NexaraLive
