@@ -250,6 +250,7 @@ pub struct Destination {
     pub name: String,
     pub enabled: bool,
     pub server: String,
+    #[serde(with = "crate::sealed")]
     pub key: String,
     /// Lienzo que recibe (sólo cuenta con el lienzo vertical activado).
     #[serde(default)]
@@ -2680,6 +2681,7 @@ pub struct Config {
     pub kick_client: KickClient,
     pub kick: Option<KickAccount>,
     /// Token de StreamElements con el que llegan las donaciones (ver `crate::tips`).
+    #[serde(with = "crate::sealed")]
     pub streamelements_token: String,
     /// Página de donaciones propia (ver `crate::donations`).
     pub donations: DonationSettings,
@@ -2715,6 +2717,7 @@ fn version_before_whats_new() -> String {
 #[serde(default)]
 pub struct DonationSettings {
     /// Dirección y clave: «https://…#clave».
+    #[serde(with = "crate::sealed")]
     pub code: String,
     /// Última donación ya anunciada; `None` hasta conectarse por primera vez.
     pub seen: Option<u64>,
@@ -2739,6 +2742,7 @@ pub struct ControlSettings {
     pub enabled: bool,
     pub port: u16,
     /// Va en cada dirección; se crea al activarlo.
+    #[serde(with = "crate::sealed")]
     pub key: String,
 }
 
@@ -2845,6 +2849,7 @@ pub const REPLAY_SECS: [u32; 5] = [15, 30, 60, 120, 300];
 #[serde(default)]
 pub struct YouTubeClient {
     pub id: String,
+    #[serde(with = "crate::sealed")]
     pub secret: String,
 }
 
@@ -2853,6 +2858,7 @@ pub struct YouTubeClient {
 #[serde(default)]
 pub struct KickClient {
     pub id: String,
+    #[serde(with = "crate::sealed")]
     pub secret: String,
 }
 
@@ -2860,7 +2866,9 @@ pub struct KickClient {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KickAccount {
     pub slug: String,
+    #[serde(with = "crate::sealed")]
     pub access_token: String,
+    #[serde(with = "crate::sealed")]
     pub refresh_token: String,
     /// Tiene permiso para escribir en el chat; las sesiones antiguas, no.
     #[serde(default)]
@@ -2872,7 +2880,9 @@ pub struct KickAccount {
 pub struct YouTubeAccount {
     pub channel_id: String,
     pub title: String,
+    #[serde(with = "crate::sealed")]
     pub access_token: String,
+    #[serde(with = "crate::sealed")]
     pub refresh_token: String,
 }
 
@@ -2891,7 +2901,9 @@ pub struct TwitchAccount {
     pub user_id: String,
     pub login: String,
     pub display_name: String,
+    #[serde(with = "crate::sealed")]
     pub access_token: String,
+    #[serde(with = "crate::sealed")]
     pub refresh_token: String,
 }
 
@@ -3147,7 +3159,17 @@ impl Config {
         let path = Self::path();
         let mut cfg: Config = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(cfg) => cfg,
+                Ok(cfg) => {
+                    if crate::sealed::take_failed() {
+                        // Las claves que falten se perderían al guardar: el
+                        // archivo sigue sirviendo en el PC del que vino.
+                        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                        let backup = path.with_extension(format!("json.otro-pc-{stamp}"));
+                        let copied = std::fs::copy(&path, &backup).is_ok();
+                        log::error!("Hay claves que Windows no pudo descifrar (copia guardada: {copied})");
+                    }
+                    cfg
+                }
                 Err(e) => {
                     // Se arranca con la configuración por defecto, pero el primer
                     // guardado sobrescribiría escenas, destinos y claves: se aparta
