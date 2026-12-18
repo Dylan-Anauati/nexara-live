@@ -4,7 +4,7 @@
 
 use crate::config::VideoSettings;
 use crate::engine::audio::{AudioInput, Mixer};
-use crate::engine::capture::{DisplayRef, FrameSlot};
+use crate::engine::capture::{CameraRate, DisplayRef, FrameSlot};
 use platform::capture::{Session, Target};
 use platform::cv::formats::kCVPixelFormatType_32BGRA;
 use platform::cv::{ColorMatrix, PixelBufferMut};
@@ -607,6 +607,25 @@ pub fn camera_silent(id: &str) -> bool {
     SILENT_CAMERAS.lock().is_ok_and(|list| list.iter().any(|c| c == id))
 }
 
+/// What the cameras in use deliver, measured: chosen id, size, frames per
+/// second and the rate the camera announced.
+static CAMERA_RATES: Mutex<Vec<(String, CameraRate)>> = Mutex::new(Vec::new());
+
+/// How long frames are counted before saying a rate.
+const RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// The measured rate of the camera with this id, once it has one.
+pub fn camera_rate(id: &str) -> Option<CameraRate> {
+    CAMERA_RATES.lock().ok()?.iter().find(|(c, _)| c == id).map(|(_, rate)| *rate)
+}
+
+fn set_camera_rate(id: &str, rate: Option<CameraRate>) {
+    if let Ok(mut list) = CAMERA_RATES.lock() {
+        list.retain(|(c, _)| c != id);
+        list.extend(rate.map(|rate| (id.to_string(), rate)));
+    }
+}
+
 /// Keeps `SILENT_CAMERAS` up to date for one capture.
 struct CameraHealth {
     id: String,
@@ -619,6 +638,9 @@ impl CameraHealth {
             return;
         }
         self.silent = silent;
+        if silent {
+            set_camera_rate(&self.id, None);
+        }
         if let Ok(mut list) = SILENT_CAMERAS.lock() {
             if silent {
                 list.push(self.id.clone());
@@ -632,6 +654,7 @@ impl CameraHealth {
 impl Drop for CameraHealth {
     fn drop(&mut self) {
         self.set(false);
+        set_camera_rate(&self.id, None);
     }
 }
 
@@ -674,6 +697,7 @@ fn run_camera(
             }
         };
         let mut last = None::<Instant>;
+        let mut counted = (Instant::now(), 0u32);
         while !cancelled.load(Ordering::Relaxed) {
             let busy = active.load(Ordering::Relaxed);
             let due = busy || last.is_none_or(|t| t.elapsed() >= IDLE_INTERVAL);
@@ -685,6 +709,14 @@ fn run_camera(
             match read {
                 Ok(true) => {
                     health.set(false);
+                    counted.1 += 1;
+                    let elapsed = counted.0.elapsed();
+                    if elapsed >= RATE_WINDOW {
+                        let (width, height) = camera.size();
+                        let fps = f64::from(counted.1) / elapsed.as_secs_f64();
+                        set_camera_rate(&health.id, Some(CameraRate { width, height, fps, announced: camera.fps() }));
+                        counted = (Instant::now(), 0);
+                    }
                     if due {
                         last = Some(Instant::now());
                     }
@@ -867,8 +899,15 @@ mod tests {
             slot.present_through(Instant::now());
             frame = slot.get();
         }
+        let deadline = Instant::now() + RATE_WINDOW * 2;
+        while frame.is_some() && camera_rate("").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rate = camera_rate("");
         drop(capture);
         let frame = frame.unwrap_or_else(|| panic!("a frame from {} within 5 s", first.name));
+        let rate = rate.expect("a measured rate");
+        assert!(rate.fps > 1.0 && rate.fps < 250.0 && rate.width > 0, "{rate:?}");
         assert!(frame.width() > 0 && frame.height() <= 720 * 2);
     }
 

@@ -3,6 +3,7 @@
 
 use super::main_view::{HOLD_TO_TOGGLE, Shell};
 use crate::config::{Canvas, Config, Source, SourceKind};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AppContext as _, Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
     WindowBounds, WindowOptions, point, px, size,
@@ -100,6 +101,23 @@ fn dragging_in_the_preview_selects_moves_and_resizes(cx: &mut TestAppContext) {
     // 4) Clic fuera de la caja: se deselecciona.
     cx.simulate_click(on_screen(rect, canvas, 1800., 1000.), none);
     main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
+
+    // 5) Doble clic: en vacío no hace nada; en la caja abre sus propiedades.
+    let mut double = |x: f32, y: f32| {
+        let position = on_screen(rect, canvas, x, y);
+        for click_count in [1, 2] {
+            cx.simulate_event(gpui_kit::MouseDownEvent { position, button: MouseButton::Left, modifiers: none, click_count, first_mouse: false });
+            cx.simulate_event(gpui_kit::MouseUpEvent { position, button: MouseButton::Left, modifiers: none, click_count });
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    };
+    assert!(!double(1800., 1000.));
+    assert!(double(x + w / 2., y + h / 2.));
+    main.read_with(&cx, |m, _| {
+        let s = m.source(id).unwrap();
+        assert_eq!((m.selected, s.x, s.y), (Some(id), x, y), "abrirlas no la mueve");
+    });
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

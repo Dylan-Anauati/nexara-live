@@ -707,6 +707,27 @@ impl MainView {
         self.vertical_changed(cx);
     }
 
+    /// Lienzo de un destino: uno o, con `None`, los dos (Twitch y YouTube, que
+    /// usa una segunda señal). Si hace falta el vertical, lo enciende.
+    pub fn choose_canvas(&mut self, id: u64, only: Option<Canvas>, cx: &mut Context<Self>) {
+        let Some(dest) = self.config.destinations.iter_mut().find(|d| d.id == id) else { return };
+        if dest.platform == Platform::YouTube {
+            dest.canvas = only.unwrap_or_default();
+            let second = self.config.youtube_vertical().map(|d| d.id);
+            match (only, second) {
+                (None, None) => drop(self.config.add_vertical_destination(Platform::YouTube)),
+                (Some(_), Some(second)) => self.config.destinations.retain(|d| d.id != second),
+                _ => {}
+            }
+        } else {
+            dest.choose_canvas(only);
+        }
+        if only != Some(Canvas::Main) && !self.config.vertical.enabled {
+            self.set_vertical_enabled(true, cx);
+        }
+        self.settings_changed(cx);
+    }
+
     /// Activa o desactiva un destino, también en pleno directo: se suma al
     /// momento y, para quitarlo, se pide confirmación. Un destino del lienzo
     /// vertical enciende ese lienzo.
@@ -3642,13 +3663,21 @@ impl Render for PreviewView {
             .p(px(STAGE_PADDING))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     // Con los dos lienzos a la vista, se edita el que se pulsa.
                     let canvas = this.canvas_at(ev.position, cx);
                     this.main.update(cx, |m, cx| m.set_editing(canvas, cx));
                     if let Some((pos, scale)) = this.to_canvas(ev.position, canvas, cx) {
                         let alt = ev.modifiers.alt;
-                        this.main.update(cx, |m, cx| m.preview_mouse_down(pos, HANDLE * scale, alt, cx));
+                        this.main.update(cx, |m, cx| {
+                            m.preview_mouse_down(pos, HANDLE * scale, alt, cx);
+                            // Doble clic en una fuente (no en sus tiradores): sus propiedades, como en la lista.
+                            let on_handle = m.drag.as_ref().is_some_and(|d| !matches!(d.kind, DragKind::Move));
+                            if let Some(id) = m.selected.filter(|_| ev.click_count == 2 && !on_handle) {
+                                m.drag = None;
+                                dialogs::edit_source(m, id, window, cx);
+                            }
+                        });
                     }
                 }),
             )
@@ -5091,7 +5120,7 @@ impl Dock {
                                     .gap_1p5()
                                     .min_w_0()
                                     .child(div().text_sm().truncate().child(dest.name.clone()))
-                                    .when(canvas == Canvas::Vertical, |el| {
+                                    .when(canvas == Canvas::Vertical || (m.config.vertical.enabled && enhanced && dest.both_canvases()), |el| {
                                         el.child(
                                             div()
                                                 .flex_none()
@@ -5100,7 +5129,7 @@ impl Dock {
                                                 .bg(palette::accent().opacity(0.18))
                                                 .text_color(palette::accent())
                                                 .text_xs()
-                                                .child("Vertical"),
+                                                .child(if canvas == Canvas::Vertical { "Vertical" } else { "+ Vertical" }),
                                         )
                                     }),
                             )
