@@ -1053,9 +1053,13 @@ fn activity_entry(message: &ChatMessage) -> Option<activity::Entry> {
         // Las de un regalo múltiple ya se cuentan en el total.
         NoticeKind::Gift { bundled: true } | NoticeKind::Announcement | NoticeKind::Streak | NoticeKind::Other => return None,
     };
+    // «Regala 5 suscripciones» y «100 bits»; «Regala una suscripción a Ana» es una.
+    let number = |word: usize| what.split_whitespace().nth(word).and_then(|n| n.parse::<u32>().ok());
     Some(activity::Entry {
         platform: Platform::Twitch,
         kind,
+        count: if kind == activity::Kind::Gift { number(1).unwrap_or(1) } else { 1 },
+        money: if kind == activity::Kind::Money { number(0).map(|n| (n.into(), "Bits".to_string())) } else { None },
         who: message.display_name.clone(),
         what: what.clone(),
         note: if kind == activity::Kind::Money { crate::speech::without_cheers(&message.text) } else { message.text.clone() },

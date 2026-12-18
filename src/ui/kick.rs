@@ -71,6 +71,7 @@ impl Kick {
         let mut lines = Vec::new();
         let mut entries = Vec::new();
         for event in events {
+            let (mut count, mut money) = (1, None);
             let (kind, who, what, note) = match event {
                 Event::Status(status) => {
                     if self.status != status {
@@ -97,6 +98,7 @@ impl Kick {
                     continue;
                 }
                 Event::Followers(new) => {
+                    count = new as u32;
                     let what = match new {
                         1 => tr("Nuevo seguidor", "New follower").to_string(),
                         n => trf!("{n} seguidores nuevos", "{n} new followers"),
@@ -110,14 +112,18 @@ impl Kick {
                     };
                     (if months > 1 { Kind::Resubscription } else { Kind::Subscription }, name, what, String::new())
                 }
-                Event::GiftedSubscriptions { name, count } => {
-                    let what = match count {
+                Event::GiftedSubscriptions { name, count: gifts } => {
+                    count = gifts as u32;
+                    let what = match gifts {
                         1 => tr("Regala 1 suscripción", "Gifts 1 subscription").to_string(),
                         n => trf!("Regala {n} suscripciones", "Gifts {n} subscriptions"),
                     };
                     (Kind::Gift, name, what, String::new())
                 }
-                Event::Kicks { name, gift, amount, message } => (Kind::Money, name, format!("{amount} Kicks · {gift}"), message),
+                Event::Kicks { name, gift, amount, message } => {
+                    money = Some((amount as f64, "Kicks".to_string()));
+                    (Kind::Money, name, format!("{amount} Kicks · {gift}"), message)
+                }
                 Event::Host { name, viewers } => {
                     let what = match viewers {
                         1 => tr("Raid con 1 espectador", "Raid with 1 viewer").to_string(),
@@ -129,7 +135,7 @@ impl Kick {
             if !who.is_empty() {
                 lines.push(Line::Notice(format!("Kick · {who}: {what}")));
             }
-            entries.push(Entry { platform: Platform::Kick, kind, who, what, note });
+            entries.push(Entry { platform: Platform::Kick, kind, who, what, note, count, money });
         }
         self.flush(&mut lines, cx);
         if !entries.is_empty() {

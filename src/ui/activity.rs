@@ -58,11 +58,15 @@ pub struct Entry {
     pub what: String,
     /// El mensaje que lo acompaña, si lo hay.
     pub note: String,
+    /// Cuántos: seguidores nuevos o suscripciones regaladas a la vez.
+    pub count: u32,
+    /// Importe y moneda («ARS», «Bits»…), si se sabe.
+    pub money: Option<(f64, String)>,
 }
 
 impl Entry {
     pub fn follow(platform: Platform, who: String) -> Self {
-        Self { platform, kind: Kind::Follow, who, what: tr("Nuevo seguidor", "New follower").into(), note: String::new() }
+        Self { platform, kind: Kind::Follow, who, what: tr("Nuevo seguidor", "New follower").into(), note: String::new(), count: 1, money: None }
     }
 }
 

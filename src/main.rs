@@ -26,6 +26,7 @@ mod report;
 mod sealed;
 mod selftest;
 mod speech;
+mod streams;
 mod tips;
 mod twitch;
 mod websocket;

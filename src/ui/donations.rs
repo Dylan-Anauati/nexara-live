@@ -84,10 +84,13 @@ impl Donations {
                 // Lo escribe cualquiera y se lee en voz alta: pasa por el filtro del bot.
                 let bot = &main.read(cx).config.bot;
                 let clean = |text: String| if crate::bot::is_allowed(bot, &text) { text } else { String::new() };
+                let money = tip.money();
                 let name = clean(tip.name);
                 let entry = Entry {
                     platform: Platform::Custom,
                     kind: Kind::Money,
+                    count: 1,
+                    money,
                     who: if name.is_empty() { tr("Anónimo", "Anonymous").into() } else { name },
                     what: trf!("Donación · {}", "Donation · {}", tip.amount),
                     note: clean(tip.message),

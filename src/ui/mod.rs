@@ -26,6 +26,7 @@ mod measured;
 mod meters;
 mod settings;
 mod simple;
+mod streams;
 mod chat;
 mod live_panel;
 mod tips;

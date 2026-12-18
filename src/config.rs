@@ -864,6 +864,8 @@ impl AudioSettings {
 pub struct AppVolume {
     pub app: String,
     pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl AudioSettings {
@@ -2717,6 +2719,8 @@ pub struct Config {
     /// Buscar versiones nuevas al abrir la app y cada pocas horas (Ajustes →
     /// General). Activado por defecto; sólo se instalan al pedirlo.
     pub check_updates: bool,
+    /// Enseñar el resumen al terminar un directo.
+    pub stream_summary: bool,
     /// Última versión de Midulive que abrió este perfil. Al abrirlo una más
     /// nueva, enseña las novedades de las que hay en medio.
     #[serde(default = "version_before_whats_new")]
@@ -3119,6 +3123,7 @@ impl Default for Config {
             mouse_buttons: Vec::new(),
             hide_notifications: true,
             check_updates: true,
+            stream_summary: true,
             // Un perfil nuevo no tiene novedades que contar.
             last_version: env!("CARGO_PKG_VERSION").into(),
         }

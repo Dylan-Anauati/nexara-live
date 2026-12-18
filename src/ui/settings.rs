@@ -14,7 +14,7 @@ use crate::config::{
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -2142,25 +2142,7 @@ impl SettingsView {
             .icon(IconName::Plus)
             .label(tr("Agregar programa", "Add program"))
             .disabled(!system_on)
-            .dropdown_menu(move |mut menu, _, _| {
-                let free: Vec<String> = crate::engine::list_audio_apps()
-                    .into_iter()
-                    .filter(|a| !taken.iter().any(|v| v.app.eq_ignore_ascii_case(a)))
-                    .collect();
-                if free.is_empty() {
-                    menu = menu.item(
-                        PopupMenuItem::new(tr("Ningún otro programa tiene sonido ahora", "No other program has sound right now"))
-                            .disabled(true),
-                    );
-                }
-                for exe in free {
-                    let weak = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(app_name(&exe)).on_click(move |_, _, cx| {
-                        weak.update(cx, |m, cx| m.set_app_volume(&exe, Some(1.0), cx)).ok();
-                    }));
-                }
-                menu
-            });
+            .dropdown_menu(app_menu(weak, taken));
         rows.push(
             row(
                 tr("Otro programa", "Another program"),
@@ -2613,8 +2595,43 @@ impl SettingsView {
                     }),
             )
             .child(control_group(main, m, &scenes, cx))
+            .child(streams_group(main, m, cx))
             .child(help_group(main, cx))
     }
+}
+
+/// Ajustes → General → Tus directos: el historial y el resumen al terminar.
+fn streams_group(main: &Entity<MainView>, m: &MainView, cx: &App) -> Div {
+    let streams = m.streams.clone();
+    group(
+        tr("Tus directos", "Your streams"),
+        [
+            row(
+                trf!("Este año: {}", "This year: {}", m.streams.read(cx).this_year()),
+                Some(tr(
+                    "Horas, espectadores, chat y donaciones de cada directo. Se guarda solo en este equipo.",
+                    "Hours, viewers, chat and donations of each stream. Saved only on this PC.",
+                )),
+                div().debug_selector(|| "streams-open".into()).child(
+                    Button::new("streams-open")
+                        .outline()
+                        .small()
+                        .label(tr("Ver historial", "See history"))
+                        .on_click(move |_, window, cx| super::streams::open(streams.clone(), None, window, cx)),
+                ),
+                cx,
+            ),
+            row(
+                tr("Mostrar el resumen al terminar", "Show the summary when you finish"),
+                None,
+                Switch::new("stream-summary")
+                    .checked(m.config.stream_summary)
+                    .on_change(on(main, |m, on: &bool, _, cx| m.set_stream_summary(*on, cx))),
+                cx,
+            ),
+        ],
+        cx,
+    )
 }
 
 /// Ajustes → General → Ayuda: el informe para pedir ayuda y a quién enviarlo.
@@ -2721,8 +2738,34 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
     }
 }
 
+/// Los programas con sonido a los que todavía no se les puso volumen propio.
+pub(super) fn app_menu(
+    weak: WeakEntity<MainView>,
+    taken: Vec<crate::config::AppVolume>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |mut menu, _, _| {
+        let free: Vec<String> = crate::engine::list_audio_apps()
+            .into_iter()
+            .filter(|a| !taken.iter().any(|v| v.app.eq_ignore_ascii_case(a)))
+            .collect();
+        if free.is_empty() {
+            menu = menu.item(
+                PopupMenuItem::new(tr("Ningún otro programa tiene sonido ahora", "No other program has sound right now"))
+                    .disabled(true),
+            );
+        }
+        for exe in free {
+            let weak = weak.clone();
+            menu = menu.item(PopupMenuItem::new(app_name(&exe)).on_click(move |_, _, cx| {
+                weak.update(cx, |m, cx| m.set_app_volume(&exe, Some(1.0), cx)).ok();
+            }));
+        }
+        menu
+    }
+}
+
 /// «Discord.exe» → «Discord».
-fn app_name(exe: &str) -> String {
+pub(super) fn app_name(exe: &str) -> String {
     exe.rsplit_once('.').map_or(exe, |(name, _)| name).to_string()
 }
 

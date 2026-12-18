@@ -110,6 +110,7 @@ impl YouTube {
                 name: name.into(),
                 text: text.into(),
                 amount: amount.map(str::to_string),
+                money: None,
                 tier: 3,
                 owner: false,
                 moderator,
@@ -498,6 +499,9 @@ impl YouTube {
                     entries.extend(message.amount.as_ref().map(|amount| activity::Entry {
                         platform: Platform::YouTube,
                         kind: activity::Kind::Money,
+                        count: 1,
+                        // Lo que ya estaba en el chat al conectarse se contó entonces.
+                        money: message.money.clone().filter(|_| !message.old),
                         who: message.name.clone(),
                         what: format!("Super Chat · {amount}"),
                         note: message.text.clone(),
@@ -509,10 +513,10 @@ impl YouTube {
                         lines.push(Line::Message(to_message(message)));
                     }
                 }
-                Event::Member { name, text, gift } => {
+                Event::Member { name, text, gift, count } => {
                     lines.push(Line::Notice(format!("YouTube · {name}: {text}")));
                     let kind = if gift { activity::Kind::Gift } else { activity::Kind::Subscription };
-                    entries.push(activity::Entry { platform: Platform::YouTube, kind, who: name, what: text, note: String::new() });
+                    entries.push(activity::Entry { platform: Platform::YouTube, kind, who: name, what: text, note: String::new(), count, money: None });
                 }
                 Event::Subscriber(name) => entries.push(activity::Entry::follow(Platform::YouTube, name)),
                 Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),

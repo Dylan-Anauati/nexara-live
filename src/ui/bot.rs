@@ -37,7 +37,7 @@ impl Values {
     fn add(&mut self, entry: &Entry) {
         let name = match entry.kind {
             Kind::Follow => {
-                self.followers += 1;
+                self.followers += u64::from(entry.count);
                 "ultimo_seguidor"
             }
             Kind::Subscription | Kind::Resubscription => {
