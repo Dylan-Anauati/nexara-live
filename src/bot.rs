@@ -325,6 +325,14 @@ impl Brain {
                 (!all.is_empty()).then(|| trf!("Comandos: {}", "Commands: {}", all.join(" ")))
             }
             "donar" | "donate" => values("donar").map(|url| trf!("Puedes apoyar el directo aquí: {url}", "You can support the stream here: {url}")),
+            // No sale en !comandos: es para quien pregunta con qué se transmite.
+            "nexara" => Some(
+                tr(
+                    "Este directo sale con NEXARA LIVE: transmite a varias plataformas a la vez, gratis. nexara.lat",
+                    "This stream runs on NEXARA LIVE: stream to several platforms at once, for free. nexara.lat",
+                )
+                .into(),
+            ),
             "cancion" | "canción" | "song" | "sr" if settings.songs => Some(self.request_song(rest, who, message.name, actions)),
             "cola" | "queue" if settings.songs => {
                 if self.songs.is_empty() {
@@ -775,6 +783,14 @@ mod tests {
         assert_eq!(brain.on_message(&s, message(), 2_000, true, &page), said("Puedes apoyar el directo aquí: https://don.example"));
         let s = BotSettings { blocked_words: "malo".into(), block_links: true, ..settings() };
         assert!(is_allowed(&s, "¡Vamos!") && !is_allowed(&s, "eres MALO") && !is_allowed(&s, "mira bit.ly/x"));
+    }
+
+    #[test]
+    fn nexara_says_what_the_stream_runs_on() {
+        let (mut brain, s) = (Brain::default(), settings());
+        let message = Incoming { platform: Platform::Kick, author: "ana", name: "ana", text: "!nexara", trusted: false };
+        let answer = brain.on_message(&s, message, 1_000, true, &none);
+        assert!(matches!(&answer[..], [Action::Say { text, .. }] if text.contains("NEXARA LIVE") && text.contains("nexara.lat")), "{answer:?}");
     }
 
     #[test]

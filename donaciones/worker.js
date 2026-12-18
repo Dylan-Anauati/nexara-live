@@ -19,7 +19,7 @@ const MEDIOS = {
 };
 const PAGINA = {
   titulo: "Apoya el directo", texto: "", ars: [1000, 3000, 5000, 10000], usd: [3, 5, 10, 25],
-  color: "#6db5f0", alerta: "Donación · {detalle}", canales: [],
+  color: "#378ADD", alerta: "Donación · {detalle}", canales: [],
 };
 const POR_MINUTO = 10;
 const DIA = 86_400_000;

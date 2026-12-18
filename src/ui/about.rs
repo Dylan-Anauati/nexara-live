@@ -1,4 +1,4 @@
-//! Ventana «Acerca de Midulive»: versión, copyright, licencia y enlaces.
+//! Ventana «Acerca de NEXARA LIVE»: versión, copyright, licencia y enlaces.
 //!
 //! Son los avisos legales que pide la GPL-3.0 a una app con interfaz (sección 0,
 //! «Appropriate Legal Notices»): el copyright, que no hay garantía, que se puede
@@ -33,7 +33,8 @@ fn body(cx: &App) -> Div {
         .child(
             v_flex()
                 .items_center()
-                .child(div().text_lg().font_semibold().child("NEXARA LIVE"))
+                .child(img(super::ISOTIPO).h(px(56.)).w(px(59.)).mb_2())
+                .child(div().text_lg().font_family(super::HEADING_FONT).font_bold().child("NEXARA LIVE"))
                 .child(
                     div()
                         .text_sm()

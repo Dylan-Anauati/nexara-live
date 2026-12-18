@@ -1922,7 +1922,7 @@ impl Default for SongStyle {
             size: 28.0,
             font: CountdownFont::System,
             rgb: 0xFFFFFF,
-            accent: 0x7C6CFF,
+            accent: 0x378ADD,
             cover_accent: true,
             bg_rgb: 0x14141C,
             bg_opacity: 0.86,

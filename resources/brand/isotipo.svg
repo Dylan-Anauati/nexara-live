@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 542.0 512.0" width="542" height="512">
+  <defs>
+    <linearGradient id="base" gradientUnits="userSpaceOnUse"
+        x1="433.6" y1="0" x2="81.3" y2="512.0">
+      <stop offset="0%" stop-color="#4593E0"/><stop offset="50%" stop-color="#2E80C8"/>
+      <stop offset="100%" stop-color="#042C53"/>
+    </linearGradient>
+    <radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="239.8" cy="258.1" r="243.6">
+      <stop offset="0%" stop-color="#1D9E75" stop-opacity="0.85"/>
+      <stop offset="60%" stop-color="#1D9E75" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#1D9E75" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="live" gradientUnits="userSpaceOnUse" x1="0" y1="206.2" x2="0" y2="309.9"><stop offset="0%" stop-color="#FF5A6A"/><stop offset="100%" stop-color="#E0283C"/></linearGradient><linearGradient id="core" gradientUnits="userSpaceOnUse" x1="0" y1="206.2" x2="0" y2="309.9">
+      <stop offset="0%" stop-color="#2C6FB0"/><stop offset="100%" stop-color="#042C53"/>
+    </linearGradient>
+    <clipPath id="coreclip"><circle cx="270.9" cy="258.1" r="93.7"/></clipPath>
+    <clipPath id="sil"><path clip-rule="evenodd" d="M 118.89 203.26 L 118.89 352.04 L 164.75 306.18 L 164.75 249.12 Z M 423.55 162.33 L 377.85 208.02 L 377.85 265.25 L 423.55 310.94 Z M 13.71 14.82 L 13.71 497.97 L 194.04 497.97 L 194.04 386.55 L 241.87 338.72 L 300.77 338.72 L 459.07 497.01 L 528.21 497.01 L 528.21 13.71 L 347.26 13.71 L 347.26 129.21 L 299.45 177.01 L 243.31 177.01 L 81.12 14.82 Z M 71.70 89.20 L 197.28 214.78 L 197.28 300.14 L 135.42 362.00 L 135.42 439.98 L 71.70 439.98 Z M 406.27 72.35 L 470.73 72.35 L 470.73 425.26 L 345.01 299.55 L 345.01 213.63 L 406.27 152.37 Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#sil)">
+    <rect x="0" y="0" width="542.0" height="512.0" fill="url(#base)"/>
+    <circle cx="239.8" cy="258.1" r="243.6" fill="url(#halo)"/>
+  </g>
+  <circle cx="270.9" cy="258.1" r="93.7" fill="url(#base)"/>
+  <circle cx="239.8" cy="258.1" r="243.6" fill="url(#halo)" clip-path="url(#coreclip)"/>
+  <circle cx="270.9" cy="258.1" r="51.9" fill="url(#live)"/>
+</svg>

@@ -819,7 +819,13 @@ pub(super) fn choice<T: Clone + PartialEq + 'static>(
 
 /// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
 fn group_title(title: &'static str, cx: &App) -> Div {
-    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
+    div()
+        .px_1()
+        .text_xs()
+        .font_family(super::HEADING_FONT)
+        .font_semibold()
+        .text_color(cx.theme().muted_foreground)
+        .child(title.to_uppercase())
 }
 
 /// Tarjeta con una fila por ajuste, separadas por una línea.

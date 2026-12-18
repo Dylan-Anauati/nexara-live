@@ -55,6 +55,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### Fonts (`resources/fonts`)
+
+Inter (Copyright (c) 2016 The Inter Project Authors, https://github.com/rsms/inter) and Montserrat (Copyright 2011 The
+Montserrat Project Authors, https://github.com/JulietaUla/Montserrat) are licensed under the SIL Open Font License,
+Version 1.1. The full license of each one is in `resources/fonts/Inter-OFL.txt` and `resources/fonts/Montserrat-OFL.txt`.
+
+### NEXARA brand (`resources/brand`, `resources/AppIcon.ico`)
+
+The NEXARA isotype and the NEXARA LIVE icon belong to NEXARA. They are not covered by the GPL: a modified version must
+use its own name and icon.
+
 ### Platform logos (`resources/platforms`)
 
 YouTube, Twitch, Kick, Instagram, TikTok, X and Facebook are trademarks of their respective owners. Midulive uses their logos
