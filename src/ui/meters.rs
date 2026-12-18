@@ -336,7 +336,12 @@ mod tests {
         // Nivel bajo: sólo verde.
         let low = segments(-30.);
         assert_eq!(low.len(), 1);
-        assert_eq!((low[0].1, low[0].2), (palette::ok(), palette::ok()));
+        // Pasar por RGB para mezclar redondea el último decimal.
+        let same = |a: Hsla, b: Hsla| {
+            let (a, b) = (a.to_rgb(), b.to_rgb());
+            (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs()) < 1e-4
+        };
+        assert!(same(low[0].1, palette::ok()) && same(low[0].2, palette::ok()));
         assert!((low[0].0 - 0.5).abs() < 1e-6);
         // A media zona el último tramo acaba en el color intermedio, y la barra
         // completa ocupa justo hasta el nivel.

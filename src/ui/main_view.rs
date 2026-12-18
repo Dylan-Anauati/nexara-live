@@ -645,8 +645,17 @@ impl MainView {
 
     /// Muestra u oculta un lienzo en el preview. Siempre queda al menos uno y
     /// el que se muestra pasa a ser el que se edita.
+    ///
+    /// Con el lienzo vertical apagado, pedirlo lo enciende (en directo no, igual
+    /// que en Ajustes).
     pub fn toggle_canvas_shown(&mut self, canvas: Canvas, cx: &mut Context<Self>) {
         if !self.config.vertical.enabled {
+            if canvas == Canvas::Vertical && !self.is_live() {
+                self.config.ui.hidden_canvases.clear();
+                self.editing = canvas;
+                self.set_vertical_enabled(true, cx);
+                self.settings_changed(cx);
+            }
             return;
         }
         let shown = self.shown_canvases();
@@ -3038,12 +3047,13 @@ impl Render for TopBar {
                         el.child(badge(format!("REC  {}", format_clock(stats.record_secs)), palette::live()))
                     })
                     .map(|el| {
-                        if !m.config.vertical.enabled {
-                            return el.child(
-                                div().text_xs().text_color(theme.muted_foreground).child(format!("{cw}×{ch}")),
-                            );
-                        }
-                        // Con dos lienzos: qué lienzos se ven en el preview (uno o los dos, nunca ninguno).
+                        let vertical_on = m.config.vertical.enabled;
+                        let live = m.is_live();
+                        // Qué lienzos se ven en el preview (uno o los dos, nunca ninguno).
+                        // Se ve siempre: con el vertical apagado, su botón lo enciende.
+                        let el = el.when(!vertical_on, |el| {
+                            el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{cw}×{ch}")))
+                        });
                         let shown = m.shown_canvases();
                         let segment = |canvas: Canvas| {
                             let (id, icon) = match canvas {
@@ -3053,7 +3063,17 @@ impl Render for TopBar {
                             let on_ = shown.contains(&canvas);
                             let last = on_ && shown.len() == 1;
                             let name = canvas.label().to_lowercase();
-                            let tip: SharedString = if last {
+                            let tip: SharedString = if !vertical_on && canvas == Canvas::Vertical {
+                                if live {
+                                    tr("El lienzo vertical se enciende antes de transmitir o grabar", "Turn on the vertical canvas before streaming or recording")
+                                } else {
+                                    tr(
+                                        "Encender el lienzo vertical, para TikTok, Reels o Shorts y para clips verticales",
+                                        "Turn on the vertical canvas, for TikTok, Reels or Shorts and for vertical clips",
+                                    )
+                                }
+                                .into()
+                            } else if last {
                                 tr("Siempre se ve al menos un lienzo", "At least one canvas is always shown").into()
                             } else if on_ {
                                 trf!("Ocultar el lienzo {name} del preview", "Hide the {name} canvas from the preview").into()
@@ -3094,6 +3114,7 @@ impl Render for TopBar {
                         el.child(own_clicks(
                             h_flex()
                                 .id("canvas-toggle")
+                                .debug_selector(|| "canvas-toggle".into())
                                 .flex_none()
                                 .p(px(2.))
                                 .gap(px(2.))
