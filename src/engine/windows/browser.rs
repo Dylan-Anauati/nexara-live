@@ -286,4 +286,51 @@ mod tests {
             assert_eq!(retry_delay(failure, u32::MAX), RECREATE_MAX);
         }
     }
+
+    #[test]
+    fn a_page_reaches_the_engine() {
+        let source = BrowserSource {
+            url: "data:text/html,<body style='background:red'><script>setInterval(()=>document.body.textContent=Date.now(),50)</script>".into(),
+            width: 320,
+            height: 180,
+            ..Default::default()
+        };
+        for size in [(320, 180), (1280, 720)] {
+            let source = BrowserSource { width: size.0, height: size.1, ..source.clone() };
+            let slot = Arc::new(FrameSlot::default());
+            let _capture = BrowserCapture::start(&source, slot.clone(), Arc::new(AtomicBool::new(true)));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let frame = loop {
+                slot.present_through(Instant::now());
+                if let Some(frame) = slot.get() {
+                    break frame;
+                }
+                assert!(Instant::now() < deadline, "no frame of {size:?} in 10 s");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!((frame.width() as u32, frame.height() as u32), size);
+        }
+    }
+
+    /// The engine starts asleep until the preview shows: the page must wake up.
+    #[test]
+    fn a_page_that_starts_asleep_wakes_up() {
+        let source = BrowserSource {
+            url: "data:text/html,<body><script>setInterval(()=>document.body.textContent=Date.now(),50)</script>".into(),
+            width: 320,
+            height: 180,
+            ..Default::default()
+        };
+        let slot = Arc::new(FrameSlot::default());
+        let active = Arc::new(AtomicBool::new(false));
+        let _capture = BrowserCapture::start(&source, slot.clone(), active.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        active.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slot.get().is_none() {
+            slot.present_through(Instant::now());
+            assert!(Instant::now() < deadline, "the page never woke up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

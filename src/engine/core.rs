@@ -2451,10 +2451,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let slots = inner.capture_slots.lock().clone();
         let slots_changed = !Arc::ptr_eq(&last_slots, &slots);
         last_slots = slots;
-        for (key, slot) in last_slots.iter() {
-            if !matches!(key, CaptureKey::Browser(_)) {
-                slot.raw.present_through(tick + interval / 2);
-            }
+        for (_, slot) in last_slots.iter() {
+            slot.raw.present_through(tick + interval / 2);
         }
         // El vertical sólo se puede ver si existe; si no queda ninguno, el principal.
         let mut preview_target = *inner.preview_canvases.lock();
@@ -3378,6 +3376,30 @@ fn a_video_covers_the_scene_change() {
     engine.set_scene(&cfg.scenes[0]);
     wait_preview(&engine, "sin el archivo también se cambia", || now().is_some_and(|(l, _)| l[0] > 200 && l[2] < 60));
     engine.shutdown();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_web_page_is_seen_in_the_scene() {
+    let mut cfg = color_scenes([0x000000, 0x0000FF]);
+    let page = crate::config::BrowserSource {
+        url: "data:text/html,<body><script>setInterval(()=>document.body.textContent=Date.now(),50)</script>".into(),
+        width: 320,
+        height: 180,
+        ..Default::default()
+    };
+    cfg.scenes[0].sources.push(crate::config::Source::new("Web", SourceKind::Browser(page), (320, 180)));
+    let (engine, _preview) = Engine::new(&cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        engine.preview_seen();
+        let health = engine.frame_health(&cfg.scenes[0]);
+        if health.iter().any(|(_, h)| *h == FrameHealth::Ok) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{health:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// La cámara virtual lleva lo que sale aunque no se emita, y al apagarla el
