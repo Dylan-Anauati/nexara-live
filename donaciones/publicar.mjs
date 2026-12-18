@@ -3,7 +3,9 @@
 // a Cloudflare: no se escriben en ningún archivo ni se ven en pantalla.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 
 process.chdir(import.meta.dirname);
@@ -106,10 +108,19 @@ const claves = { ...(await mercadoPago()), ...(await paypal()) };
 const nombre = (await preguntar("\nNombre para la dirección, sin espacios [donaciones]: ")).toLowerCase() || "donaciones";
 if (!/^[a-z0-9]([a-z0-9-]{0,50}[a-z0-9])?$/.test(nombre)) salir("Sólo letras, números y guiones.");
 
-console.log("\nPublicando…");
-const r = wrangler(["deploy", "--name", nombre], { stdio: ["inherit", "pipe", "inherit"] });
-const direccion = r.stdout?.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/)?.[0];
-if (r.status || !direccion) salir(`${r.stdout ?? ""}\nNo se pudo publicar.`);
+console.log(`
+Publicando…
+(Si tu cuenta es nueva, Cloudflare pregunta en inglés si quieres registrar un
+subdominio workers.dev: responde «y», escribe el nombre que quieras, por ejemplo
+el de tu canal, y confirma con «y». Será parte de la dirección pública.)
+`);
+// Con la salida a la vista: si no, Cloudflare no puede preguntar por el subdominio
+// de una cuenta nueva. La dirección se lee del registro que deja en un archivo.
+const registro = join(tmpdir(), `nexara-donaciones-${process.pid}.ndjson`);
+const r = wrangler(["deploy", "--name", nombre], { stdio: "inherit", env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_OUTPUT_FILE_PATH: registro } });
+const direccion = existsSync(registro) ? readFileSync(registro, "utf8").match(/https:\/\/[a-z0-9.-]+\.workers\.dev/)?.[0] : undefined;
+rmSync(registro, { force: true });
+if (r.status || !direccion) salir("No se pudo publicar.");
 // Una clave nueva cada vez: si se filtró el código anterior, deja de valer.
 claves.CLAVE = randomBytes(24).toString("hex");
 const s = wrangler(["secret", "bulk", "--name", nombre], { input: JSON.stringify(claves), stdio: ["pipe", "pipe", "pipe"] });
