@@ -5,7 +5,7 @@ use crate::config::{BrowserSource, Canvas, Mask, Platform, SourceKind, Transitio
 use crate::engine::FrameHealth;
 use crate::ui::main_view::{format_count, preflight_problems};
 use crate::ui::dialogs;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use gpui_kit::component::WindowExt as _;
 
 #[gpui_kit::test]
@@ -217,6 +217,25 @@ fn youtube_vertical_signal_toggles_with_one_switch(cx: &mut TestAppContext) {
     assert!(main.read_with(cx, |m, _| m.config.destinations.iter().any(|d| d.id == id && d.name == "YouTube vertical")));
     super::settings_window(cx, &main);
     main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// En una instalación nueva (sin vertical) los botones de lienzo ya se ven, y
+/// el de «Vertical» lo enciende.
+#[gpui_kit::test]
+fn the_vertical_button_is_there_from_the_start_and_turns_it_on(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.update(|window, cx| frame(window, cx));
+    assert!(!main.read_with(&vcx, |m, _| m.config.vertical.enabled));
+    assert!(vcx.debug_bounds("canvas-toggle").is_some(), "los botones se ven con el vertical apagado");
+    main.update(&mut vcx, |m, cx| {
+        m.toggle_canvas_shown(Canvas::Vertical, cx);
+        assert!(m.config.vertical.enabled);
+        assert_eq!(m.shown_canvases(), Canvas::ALL);
+        assert_eq!(m.editing_canvas(), Canvas::Vertical);
+    });
+    vcx.update(|window, cx| frame(window, cx));
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
 }
 
 /// Con el vertical activado se ven los dos lienzos; se puede ocultar
