@@ -28,7 +28,7 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{AnimationSettings, AppVolume, 
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MicEffects, MouseAction, MouseBinding, Platform,
+    Canvas, Config, Countdown, CountdownState, Formats, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MicEffects, MouseAction, MouseBinding, Platform,
     Rect, SavedBounds, Scene, Source,
     FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -668,6 +668,8 @@ impl MainView {
     /// Tras cambiar los ajustes del lienzo vertical: da posición vertical a las
     /// fuentes que no la tengan y avisa al motor.
     pub fn vertical_changed(&mut self, cx: &mut Context<Self>) {
+        // Antes que el lienzo: sin vertical, la repetición vertical lo suelta.
+        self.engine.set_replay(&self.config);
         let vertical = &self.config.vertical;
         self.engine.set_vertical(vertical.enabled.then_some((vertical.width, vertical.height)));
         if vertical.enabled {
@@ -1943,12 +1945,16 @@ impl MainView {
 
     pub fn toggle_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.is_recording() {
-            if let Some(path) = self.engine.stop_record() {
-                let reveal = path.clone();
+            let paths = self.engine.stop_record();
+            if let Some(first) = paths.first().cloned() {
                 window.push_notification(
-                    Notification::success(path.file_name().unwrap_or_default().to_string_lossy().to_string())
-                        .title(tr("Grabación guardada", "Recording saved"))
-                        .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+                    Notification::success(file_names(&paths))
+                        .title(if paths.len() > 1 {
+                            tr("Grabaciones guardadas", "Recordings saved")
+                        } else {
+                            tr("Grabación guardada", "Recording saved")
+                        })
+                        .on_click(move |_, _, cx| cx.reveal_path(&first)),
                     cx,
                 );
             }
@@ -1974,15 +1980,23 @@ impl MainView {
                 Err(e) => Err(e),
             };
             match &result {
-                Ok(path) => log::info!("Repetición guardada: {}", path.display()),
+                Ok(paths) => paths.iter().for_each(|path| log::info!("Repetición guardada: {}", path.display())),
                 Err(e) => log::warn!("No se pudo guardar la repetición: {e:#}"),
             }
             let Some(home) = home else { return };
             let _ = home.update(cx, |_, window, cx| {
                 let notification = match result {
-                    Ok(path) => Notification::success(path.file_name().unwrap_or_default().to_string_lossy().to_string())
-                        .title(tr("Repetición guardada", "Replay saved"))
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    Ok(paths) => Notification::success(file_names(&paths))
+                        .title(if paths.len() > 1 {
+                            tr("Repeticiones guardadas", "Replays saved")
+                        } else {
+                            tr("Repetición guardada", "Replay saved")
+                        })
+                        .on_click(move |_, _, cx| {
+                            if let Some(path) = paths.first() {
+                                cx.reveal_path(path);
+                            }
+                        }),
                     Err(e) => Notification::error(format!("{e:#}"))
                         .title(tr("No se pudo guardar la repetición", "Couldn't save the replay")),
                 };
@@ -2079,7 +2093,14 @@ impl MainView {
     /// Ajustes → Grabación: cuántos segundos guarda la repetición.
     pub fn set_replay_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
         self.config.output.replay_secs = secs;
-        self.engine.set_replay(secs);
+        self.engine.set_replay(&self.config);
+        self.settings_changed(cx);
+    }
+
+    /// Ajustes → Grabación: de qué lienzos sale la repetición.
+    pub fn set_replay_formats(&mut self, formats: Formats, cx: &mut Context<Self>) {
+        self.config.output.replay_formats = formats;
+        self.engine.set_replay(&self.config);
         self.settings_changed(cx);
     }
 
@@ -5356,6 +5377,11 @@ impl Dock {
 /// emisión, para que no se haga por un clic sin querer). En reposo va tintado
 /// de `color`; al pulsarlo se rellena de izquierda a derecha y, si se suelta o
 /// se sale de él antes de llenarse, se vacía sin hacer nada.
+/// Nombres de los archivos guardados, uno por línea, para un aviso.
+fn file_names(paths: &[std::path::PathBuf]) -> String {
+    paths.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join("\n")
+}
+
 fn hold_button(
     id: &'static str,
     icon: Icon,

@@ -185,15 +185,24 @@ impl Session {
         [&self.pipelines[feed_ix(Feed::YouTube)], &self.pipelines[feed_ix(Feed::Main)], &self.recording].into_iter().flatten()
     }
 
-    /// Guarda los últimos `secs` segundos en un solo reparto. El que ya los
-    /// tenga sigue siendo el mismo: cambiar perdería lo acumulado.
-    fn place_replay(&self, secs: u32) {
-        if secs == 0 {
+    /// Guarda los últimos `secs` segundos en un solo reparto horizontal y, si se
+    /// pide, en el vertical. El que ya los tenga sigue siendo el mismo: cambiar
+    /// perdería lo acumulado.
+    fn place_replay(&self, secs: u32, (horizontal, vertical): (bool, bool)) {
+        if secs == 0 || !horizontal {
             self.replay_pipelines().for_each(|p| *p.hub.replay.lock() = None);
         } else if !self.replay_pipelines().any(|p| p.hub.replay.lock().is_some())
             && let Some(pipeline) = self.replay_pipelines().next()
         {
             *pipeline.hub.replay.lock() = Some(Replay::new(secs));
+        }
+        if let Some(pipeline) = &self.pipelines[feed_ix(Feed::Vertical)] {
+            let mut replay = pipeline.hub.replay.lock();
+            if secs == 0 || !vertical {
+                *replay = None;
+            } else if replay.is_none() {
+                *replay = Some(Replay::new(secs));
+            }
         }
     }
 }
@@ -410,6 +419,8 @@ struct RenderSession {
 struct Inner {
     /// Segundos de repetición que se guardan (0: ninguno).
     replay_secs: AtomicU32,
+    /// De qué lienzos sale la repetición: `(horizontal, vertical)`.
+    replay_formats: Mutex<(bool, bool)>,
     scene: Mutex<Arc<Scene>>,
     scene_version: AtomicU64,
     /// Modo estudio: la escena que se prepara. Ocupa el preview, y lo que sale
@@ -520,7 +531,7 @@ impl Inner {
     /// Llamar con el cerrojo de sesión tomado para publicar los cambios en orden.
     fn publish_encoders(&self, session: Option<&Session>) {
         if let Some(session) = session {
-            session.place_replay(self.replay_secs.load(Ordering::Relaxed));
+            session.place_replay(self.replay_secs.load(Ordering::Relaxed), *self.replay_formats.lock());
         }
         let next = session.filter(|s| !s.is_empty()).map(|s| Arc::new(RenderSession {
             encoders: s.canvas_encoders(),
@@ -723,6 +734,7 @@ impl Engine {
             #[cfg(windows)]
             now_playing: Arc::default(),
             replay_secs: AtomicU32::new(config.output.replay_secs),
+            replay_formats: Mutex::new(config.formats(config.output.replay_formats)),
             preview_seen_ns: AtomicU64::new(super::sys::now_ns()),
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
@@ -1356,12 +1368,17 @@ impl Engine {
         Ok(hub)
     }
 
-    /// Suelta los lienzos que ya no emiten ni graban (y la sesión si no queda ninguno).
+    /// Suelta los lienzos que ya no emiten ni graban (y la sesión si no queda
+    /// ninguno). El vertical sigue mientras haga falta para su repetición.
     fn end_idle_pipelines(&self) {
         let mut guard = self.inner.session.lock();
         let Some(session) = guard.as_mut() else { return };
-        for slot in session.pipelines.iter_mut().chain(std::iter::once(&mut session.recording)) {
+        let busy = session.enhanced.is_some()
+            || session.pipelines.iter().chain(std::iter::once(&session.recording)).flatten().any(|p| !p.hub.idle());
+        let keep_vertical = busy && self.wants_vertical_replay();
+        for (i, slot) in session.pipelines.iter_mut().chain(std::iter::once(&mut session.recording)).enumerate() {
             if slot.as_ref().is_some_and(|p| p.hub.idle())
+                && !(keep_vertical && i == feed_ix(Feed::Vertical))
                 && let Some(pipeline) = slot.take()
             {
                 session.audio.remove(&pipeline.hub);
@@ -1374,6 +1391,20 @@ impl Engine {
         self.sync_app_audio();
         self.inner.publish_encoders(guard.as_ref());
         self.inner.scene_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn wants_vertical_replay(&self) -> bool {
+        self.inner.replay_secs.load(Ordering::Relaxed) > 0 && self.inner.replay_formats.lock().1
+    }
+
+    /// Con el directo o la grabación en marcha, abre el lienzo vertical si la
+    /// repetición también se guarda en vertical. Si no se puede, sigue sin él.
+    fn ensure_replay_pipeline(&self, config: &Config) {
+        if self.wants_vertical_replay()
+            && let Err(e) = self.ensure_pipeline(Feed::Vertical, config)
+        {
+            log::warn!("La repetición va sin el vertical: {e:#}");
+        }
     }
 
     /// Codificador propio de grabación (calidad independiente del directo).
@@ -1530,6 +1561,7 @@ impl Engine {
         if let Some(dest) = enhanced.first() {
             self.start_enhanced(dest, config);
         }
+        self.ensure_replay_pipeline(config);
         Ok(())
     }
 
@@ -1672,7 +1704,8 @@ impl Engine {
         self.inner.sync_captures();
     }
 
-    /// Graba el lienzo principal.
+    /// Graba los lienzos que pide `record_formats`, un archivo por lienzo.
+    /// Devuelve el primero (el horizontal si se graba).
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
             bail!(tr("NEXARA LIVE se está cerrando", "NEXARA LIVE is closing"));
@@ -1680,44 +1713,88 @@ impl Engine {
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
         }
-        let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
+        let (horizontal, vertical) = config.formats(config.output.record_formats);
+        let mut targets = Vec::new();
+        if horizontal {
+            match self.ensure_recording_pipeline(config) {
+                Ok(target) => targets.push((target, "")),
+                Err(e) => {
+                    self.end_idle_pipelines();
+                    return Err(e);
+                }
+            }
+        }
+        if vertical {
+            let target = self.ensure_pipeline(Feed::Vertical, config).and_then(|hub| {
+                let info = self.inner.session.lock().as_ref()
+                    .and_then(|s| s.pipelines[feed_ix(Feed::Vertical)].as_ref())
+                    .map(|p| p.info.stream_info());
+                let Some(info) = info else { bail!(tr("No hay sesión de codificación", "No encoding session")) };
+                Ok((hub, info, self.keyframe_requester(Feed::Vertical)))
+            });
+            match target {
+                Ok(target) => targets.push((target, "vertical ")),
+                // Con el horizontal en marcha, mejor grabar sólo ése que nada.
+                Err(e) if !targets.is_empty() => log::warn!("La grabación va sin el vertical: {e:#}"),
+                Err(e) => {
+                    self.end_idle_pipelines();
+                    return Err(e);
+                }
+            }
+        }
         if config.output.record_tracks
             && let Err(e) = self.ensure_stems(config)
         {
             // La grabación vale más que sus pistas sueltas.
             log::warn!("La grabación va sin pistas separadas: {e:#}");
         }
-        let headers = hub.headers.lock().clone();
-        let result = Recorder::start(
-            &config.output.record_dir, info, headers, requester.clone(), &self.inner.output_workers,
-        );
-        match result {
-            Ok(recorder) => {
-                let path = recorder.path.clone();
-                *self.inner.last_record_error.lock() = recorder.error.clone();
-                *hub.recorder.write() = Some(recorder);
-                hub.sync_headers();
-                requester(None, KeyframeNeed::Now);
-                *self.inner.record_started.lock() = Some(Instant::now());
-                *self.inner.last_record_path.lock() = Some(path.clone());
-                self.inner.sync_captures();
-                Ok(path)
-            }
-            Err(e) => {
-                self.end_idle_pipelines();
-                Err(e)
+        let (mut paths, mut failure) = (Vec::new(), None);
+        for ((hub, info, requester), what) in targets {
+            let headers = hub.headers.lock().clone();
+            match Recorder::start(&config.output.record_dir, what, info, headers, requester.clone(), &self.inner.output_workers) {
+                Ok(recorder) => {
+                    if paths.is_empty() {
+                        *self.inner.last_record_error.lock() = recorder.error.clone();
+                    }
+                    paths.push(recorder.path.clone());
+                    *hub.recorder.write() = Some(recorder);
+                    hub.sync_headers();
+                    requester(None, KeyframeNeed::Now);
+                }
+                Err(e) => {
+                    log::warn!("No se pudo grabar el lienzo {}: {e:#}", if what.is_empty() { "horizontal" } else { "vertical" });
+                    failure.get_or_insert(e);
+                }
             }
         }
+        let Some(path) = paths.into_iter().next() else {
+            self.end_idle_pipelines();
+            return Err(failure.unwrap_or_else(|| anyhow::anyhow!(tr("No hay nada que grabar", "Nothing to record"))));
+        };
+        *self.inner.record_started.lock() = Some(Instant::now());
+        *self.inner.last_record_path.lock() = Some(path.clone());
+        self.inner.sync_captures();
+        self.ensure_replay_pipeline(config);
+        Ok(path)
     }
 
-    /// Cambia cuántos segundos se guardan para la repetición (0: ninguno). Con
-    /// otra duración se empieza de nuevo.
-    pub fn set_replay(&self, secs: u32) {
-        if self.inner.replay_secs.swap(secs, Ordering::Relaxed) != secs
-            && let Some(session) = self.inner.session.lock().as_ref()
-        {
-            session.place_replay(0);
-            session.place_replay(secs);
+    /// Aplica la duración y los lienzos de la repetición de `config` (0 s:
+    /// ninguna). Con otra duración se empieza de nuevo.
+    pub fn set_replay(&self, config: &Config) {
+        let secs = config.output.replay_secs;
+        let formats = config.formats(config.output.replay_formats);
+        let new_secs = self.inner.replay_secs.swap(secs, Ordering::Relaxed) != secs;
+        let new_formats = std::mem::replace(&mut *self.inner.replay_formats.lock(), formats) != formats;
+        if !new_secs && !new_formats {
+            return;
+        }
+        if new_secs && let Some(session) = self.inner.session.lock().as_ref() {
+            session.place_replay(0, formats);
+        }
+        if self.inner.session.lock().is_some() {
+            self.ensure_replay_pipeline(config);
+            // Suelta el vertical si ya no hace falta y coloca la repetición.
+            self.end_idle_pipelines();
         }
     }
 
@@ -1727,41 +1804,61 @@ impl Engine {
         self.inner.session.lock().as_ref().is_some_and(|s| s.replay_pipelines().any(|p| p.hub.replay.lock().is_some()))
     }
 
-    /// Toma la repetición tal como está ahora. Lo que devuelve la escribe en
-    /// `dir`: ejecutarlo fuera del hilo de la interfaz.
-    pub fn take_replay(&self, dir: &str) -> Result<impl FnOnce() -> Result<PathBuf> + Send + 'static> {
-        let found = self.inner.session.lock().as_ref().and_then(|s| {
-            s.replay_pipelines().find_map(|p| {
-                let packets = p.hub.replay.lock().as_ref()?.packets();
-                Some((p.info.stream_info(), p.hub.headers.lock().clone(), packets))
-            })
-        });
-        let Some((info, headers, packets)) = found.filter(|(_, _, packets)| !packets.is_empty()) else {
-            bail!(tr("La repetición necesita que estés en directo o grabando", "Replays need you to be live or recording"));
+    /// Toma la repetición tal como está ahora, de cada lienzo que la guarda. Lo
+    /// que devuelve la escribe en `dir` (un archivo por lienzo): ejecutarlo
+    /// fuera del hilo de la interfaz.
+    pub fn take_replay(&self, dir: &str) -> Result<impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static> {
+        let take = |p: &Pipeline, what: &'static str| {
+            let packets = p.hub.replay.lock().as_ref()?.packets();
+            (!packets.is_empty()).then(|| (what, p.info.stream_info(), p.hub.headers.lock().clone(), packets))
         };
+        let found: Vec<_> = self.inner.session.lock().as_ref().map(|s| {
+            let horizontal = s.replay_pipelines().find_map(|p| take(p, tr("repetición ", "replay ")));
+            let vertical = s.pipelines[feed_ix(Feed::Vertical)].as_ref().and_then(|p| take(p, tr("repetición vertical ", "vertical replay ")));
+            horizontal.into_iter().chain(vertical).collect()
+        }).unwrap_or_default();
+        if found.is_empty() {
+            bail!(tr("La repetición necesita que estés en directo o grabando", "Replays need you to be live or recording"));
+        }
         let dir = dir.to_string();
-        Ok(move || recorder::save_clip(&dir, &info, &headers, &packets))
+        Ok(move || {
+            let (mut saved, mut failure) = (Vec::new(), None);
+            for (what, info, headers, packets) in found {
+                match recorder::save_clip(&dir, what, &info, &headers, &packets) {
+                    Ok(path) => saved.push(path),
+                    Err(e) => {
+                        log::warn!("No se pudo guardar la {what}: {e:#}");
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+            match failure {
+                Some(e) if saved.is_empty() => Err(e),
+                _ => Ok(saved),
+            }
+        })
     }
 
-    pub fn stop_record(&self) -> Option<PathBuf> {
-        let mut path = None;
+    /// Para la grabación y devuelve sus archivos (el horizontal primero).
+    pub fn stop_record(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
         let hubs: Vec<Arc<Hub>> = {
             let guard = self.inner.session.lock();
             guard.as_ref().map(|s| {
-                s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect()
+                s.recording.iter().chain(&s.pipelines[0]).chain(&s.pipelines[1]).map(|p| p.hub.clone()).collect()
             }).unwrap_or_default()
         };
         for hub in hubs {
             if let Some(r) = hub.recorder.write().take() {
                 // Al cerrarse el canal, el grabador drena la cola y finaliza el archivo.
-                path = Some(r.path);
+                paths.push(r.path);
             }
         }
         *self.inner.record_started.lock() = None;
         self.inner.mixer.remove_stems();
         self.end_idle_pipelines();
         self.inner.sync_captures();
-        path
+        paths
     }
 
     /// Picos de audio desde la última lectura (para los vúmetros).

@@ -1032,6 +1032,50 @@ pub(super) mod tests {
         engine.shutdown();
     }
 
+    /// Con el lienzo vertical, la repetición y la grabación dejan un archivo por
+    /// lienzo aunque el directo sólo sea horizontal; y el vertical se suelta en
+    /// cuanto deja de hacer falta.
+    #[test]
+    fn replays_and_recordings_come_in_both_shapes() {
+        let mut config = stream_config();
+        config.output.replay_secs = 2;
+        config.output.keyframe_interval_sec = 1;
+        config.vertical.enabled = true;
+        config.destinations.clear();
+        let (port, _received) = fake_server();
+        let mut dest = Destination::new(Platform::YouTube);
+        (dest.server, dest.key, dest.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "a".into(), true);
+        config.destinations.push(dest);
+        let dir = std::env::temp_dir().join(format!("nexara-formatos-{}", std::process::id()));
+        config.output.record_dir = dir.to_string_lossy().to_string();
+        let (engine, _preview) = Engine::new(&config);
+        let vertical_open = || engine.inner.session.lock().as_ref().is_some_and(|s| s.pipelines[1].is_some());
+        engine.start_stream(&config).unwrap();
+        assert!(vertical_open(), "el directo es horizontal, pero la repetición también va en vertical");
+        let recording = engine.start_record(&config).unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        let clips = engine.take_replay(&config.output.record_dir).unwrap()().unwrap();
+        let names: Vec<String> = clips.iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
+        assert!(names.len() == 2 && names[1].contains("vertical"), "{names:?}");
+        let recordings = engine.stop_record();
+        assert_eq!(recordings.len(), 2, "{recordings:?}");
+        assert_eq!(recordings[0], recording);
+        engine.wait_for_outputs();
+        for path in clips.iter().chain(&recordings) {
+            let data = std::fs::read(path).unwrap();
+            assert!(data.len() > 5_000 && data.windows(4).any(|w| w == b"moov"), "{} con {} bytes", path.display(), data.len());
+        }
+        config.output.replay_formats = crate::config::Formats::Horizontal;
+        engine.set_replay(&config);
+        assert!(!vertical_open(), "sin repetición vertical ni nada en vertical, se suelta");
+        let clips = engine.take_replay(&config.output.record_dir).unwrap()().unwrap();
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        engine.stop_stream();
+        assert!(engine.inner.session.lock().is_none());
+        engine.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// La repetición sale del directo sin parar nada, y es un MP4 con lo último.
     #[test]
     fn a_replay_is_saved_while_live() {
@@ -1050,7 +1094,7 @@ pub(super) mod tests {
         engine.start_stream(&config).unwrap();
         assert!(engine.replay_ready());
         std::thread::sleep(Duration::from_secs(6));
-        let path = engine.take_replay(&dir_name).unwrap()().unwrap();
+        let [path] = &engine.take_replay(&dir_name).unwrap()().unwrap()[..] else { panic!("sin vertical, un solo archivo") };
         let data = std::fs::read(&path).unwrap();
         assert!(data.len() > 5_000, "{} bytes", data.len());
         // `mdhd` del vídeo: escala de tiempo y duración.
@@ -1061,7 +1105,8 @@ pub(super) mod tests {
         assert!(engine.is_streaming(), "el directo sigue");
         while received.try_recv().is_ok() {}
         assert!(received.recv_timeout(Duration::from_secs(5)).is_ok(), "y sigue enviando");
-        engine.set_replay(0);
+        config.output.replay_secs = 0;
+        engine.set_replay(&config);
         assert!(!engine.replay_ready());
         if std::env::var_os("KEEP_REPLAY").is_none() {
             std::fs::remove_dir_all(&dir).unwrap();

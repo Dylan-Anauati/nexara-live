@@ -941,7 +941,7 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     }
     main.update(&mut cx, |m, cx| {
         assert!(m.engine.is_streaming());
-        assert_eq!(m.engine.stop_record(), Some(recording));
+        assert_eq!(m.engine.stop_record(), vec![recording]);
         m.engine.stop_stream();
         assert!(!m.engine.resync_stream());
         m.stats = m.engine.stats();

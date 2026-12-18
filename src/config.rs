@@ -455,6 +455,28 @@ impl RecordQuality {
     }
 }
 
+/// En qué lienzos se graba o se guarda la repetición.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Formats {
+    Horizontal,
+    Vertical,
+    /// Un archivo por lienzo, a la vez.
+    #[default]
+    Both,
+}
+
+impl Formats {
+    pub const ALL: [Formats; 3] = [Formats::Both, Formats::Horizontal, Formats::Vertical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Formats::Both => tr("Horizontal y vertical", "Horizontal and vertical"),
+            Formats::Horizontal => tr("Sólo horizontal", "Horizontal only"),
+            Formats::Vertical => tr("Sólo vertical", "Vertical only"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordCodec {
     /// HEVC (H.265) por hardware: mejor definición en texto y archivos más pequeños.
@@ -664,6 +686,10 @@ pub struct OutputSettings {
     pub record_codec: RecordCodec,
     /// Segundos que se guardan en memoria para la repetición (0: apagada).
     pub replay_secs: u32,
+    /// Lienzos que se graban (el vertical sólo si está activado).
+    pub record_formats: Formats,
+    /// Lienzos de los que sale la repetición (el vertical sólo si está activado).
+    pub replay_formats: Formats,
     /// Graba también el micrófono, el equipo y la música en pistas aparte.
     pub record_tracks: bool,
     /// Reintentar la conexión automáticamente si un destino se cae.
@@ -698,6 +724,8 @@ impl Default for OutputSettings {
             record_quality: RecordQuality::High,
             record_codec: RecordCodec::Hevc,
             replay_secs: 30,
+            record_formats: Formats::Both,
+            replay_formats: Formats::Both,
             record_tracks: false,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
@@ -3460,6 +3488,13 @@ impl Config {
         }
     }
 
+    /// Qué lienzos se usan de verdad: `(horizontal, vertical)`. Sin el lienzo
+    /// vertical activado sólo queda el horizontal, así que nunca son ninguno.
+    pub fn formats(&self, formats: Formats) -> (bool, bool) {
+        let vertical = self.vertical.enabled && formats != Formats::Horizontal;
+        (formats != Formats::Vertical || !vertical, vertical)
+    }
+
     pub fn ensure_vertical_layouts(&mut self) {
         if !self.vertical.enabled {
             return;
@@ -3495,6 +3530,20 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn formats_never_leave_nothing_to_record() {
+        let mut config = Config::default();
+        assert_eq!(config.output.record_formats, Formats::Both);
+        assert_eq!(config.formats(Formats::Both), (true, false), "sin lienzo vertical, sólo el horizontal");
+        assert_eq!(config.formats(Formats::Vertical), (true, false));
+        config.vertical.enabled = true;
+        assert_eq!(config.formats(Formats::Both), (true, true));
+        assert_eq!(config.formats(Formats::Horizontal), (true, false));
+        assert_eq!(config.formats(Formats::Vertical), (false, true));
+        let old: OutputSettings = serde_json::from_str(r#"{"replay_secs": 60}"#).unwrap();
+        assert_eq!((old.replay_secs, old.replay_formats), (60, Formats::Both), "los ajustes de antes siguen valiendo");
+    }
 
     #[test]
     fn platforms_with_requirements_say_so() {

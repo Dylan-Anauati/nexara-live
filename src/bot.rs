@@ -328,8 +328,8 @@ impl Brain {
             // No sale en !comandos: es para quien pregunta con qué se transmite.
             "nexara" => Some(
                 tr(
-                    "Este directo sale con NEXARA LIVE: transmite a varias plataformas a la vez, gratis. nexara.lat",
-                    "This stream runs on NEXARA LIVE: stream to several platforms at once, for free. nexara.lat",
+                    "Este directo sale con NEXARA LIVE: transmite a varias plataformas a la vez, gratis. nexara.lat/live",
+                    "This stream runs on NEXARA LIVE: stream to several platforms at once, for free. nexara.lat/live",
                 )
                 .into(),
             ),
