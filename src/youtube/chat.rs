@@ -110,6 +110,8 @@ pub struct Message {
     pub text: String,
     /// Super Chat / Super Sticker: importe ya formateado («5,00 €»).
     pub amount: Option<String>,
+    /// El mismo, en número y con su moneda.
+    pub money: Option<(f64, String)>,
     /// Nivel del importe (de 1 a 11): decide su color.
     pub tier: u64,
     pub owner: bool,
@@ -128,7 +130,7 @@ pub enum Event {
     Message(Message),
     Notice(String),
     /// Miembro nuevo del canal o, con `gift`, membresías regaladas.
-    Member { name: String, text: String, gift: bool },
+    Member { name: String, text: String, gift: bool, count: u32 },
     /// Se ha suscrito (gratis) al canal.
     Subscriber(String),
     /// Un usuario ha sido baneado: se borran sus mensajes.
@@ -546,15 +548,25 @@ pub fn parse_item(item: &Value) -> Option<Event> {
     let author = &item["authorDetails"];
     let name = text(&author["displayName"]);
     let display = text(&snippet["displayMessage"]);
-    let paid = |details: &Value| Some((text(&details["amountDisplayString"]), details["tier"].as_u64().unwrap_or(1)));
-    let message = |text: String, paid: Option<(String, u64)>| {
-        let (amount, tier) = paid.unzip();
+    type Paid = (String, u64, Option<(f64, String)>);
+    let paid = |details: &Value| -> Option<Paid> {
+        let micros = &details["amountMicros"];
+        let micros = micros.as_f64().or_else(|| micros.as_str()?.parse().ok());
+        let money = micros.map(|n| (n / 1e6, text(&details["currency"]))).filter(|(_, currency)| !currency.is_empty());
+        Some((text(&details["amountDisplayString"]), details["tier"].as_u64().unwrap_or(1), money))
+    };
+    let message = |text: String, paid: Option<Paid>| {
+        let (amount, tier, money) = match paid {
+            Some((amount, tier, money)) => (Some(amount), Some(tier), money),
+            None => (None, None, None),
+        };
         Event::Message(Message {
             id: self::text(&item["id"]),
             channel_id: self::text(&author["channelId"]),
             name: name.clone(),
             text,
             amount,
+            money,
             tier: tier.unwrap_or(0),
             owner: author["isChatOwner"].as_bool().unwrap_or(false),
             moderator: author["isChatModerator"].as_bool().unwrap_or(false),
@@ -583,7 +595,12 @@ pub fn parse_item(item: &Value) -> Option<Event> {
             if comment.is_empty() { Some(Event::Notice(format!("{name}: {display}"))) } else { Some(message(comment, None)) }
         }
         kind @ ("newSponsorEvent" | "membershipGiftingEvent") => {
-            (!display.is_empty()).then(|| Event::Member { name, text: display, gift: kind == "membershipGiftingEvent" })
+            (!display.is_empty()).then(|| Event::Member {
+                name,
+                text: display,
+                gift: kind == "membershipGiftingEvent",
+                count: snippet["membershipGiftingDetails"]["giftMembershipsCount"].as_u64().map_or(1, |n| n as u32),
+            })
         }
         "giftMembershipReceivedEvent" => {
             (!display.is_empty()).then(|| Event::Notice(format!("{name}: {display}")))
@@ -642,9 +659,10 @@ mod tests {
         assert_eq!((m.id.as_str(), m.text.as_str(), m.owner, m.member), ("m1", "hola", true, true));
 
         let item = json!({ "id": "m2", "snippet": { "type": "superChatEvent", "displayMessage": "",
-            "superChatDetails": { "amountDisplayString": "5,00 €", "userComment": "¡Gracias!", "tier": 3 } }, "authorDetails": author(false) });
+            "superChatDetails": { "amountMicros": "5000000", "currency": "EUR", "amountDisplayString": "5,00 €", "userComment": "¡Gracias!", "tier": 3 } }, "authorDetails": author(false) });
         let Some(Event::Message(m)) = parse_item(&item) else { panic!() };
         assert_eq!((m.amount.as_deref(), m.tier, m.text.as_str()), (Some("5,00 €"), 3, "¡Gracias!"));
+        assert_eq!(m.money, Some((5., "EUR".to_string())));
 
         let item = json!({ "snippet": { "type": "userBannedEvent", "userBannedDetails": { "bannedUserDetails": { "channelId": "UCtroll" } } },
             "authorDetails": author(true) });

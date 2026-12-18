@@ -99,7 +99,7 @@ pub fn sample(event: TwitchAlertEvent) -> Entry {
         ),
         TwitchAlertEvent::Raid => (Platform::Twitch, Kind::Raid, "Valentina", tr("Raid con 25 espectadores", "Raid with 25 viewers"), ""),
     };
-    Entry { platform, kind, who: who.into(), what: what.into(), note: note.into() }
+    Entry { platform, kind, who: who.into(), what: what.into(), note: note.into(), count: 1, money: None }
 }
 
 impl AlertsView {

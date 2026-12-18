@@ -176,6 +176,8 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    /// Uno por programa con volumen propio, en el orden de la configuración.
+    app_sliders: Vec<(String, Entity<SliderState>, Subscription)>,
     history: History,
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
@@ -200,6 +202,8 @@ pub struct MainView {
     pub donations: Entity<super::donations::Donations>,
     /// Bot de los chats.
     pub bot: Entity<super::bot::Bot>,
+    /// Historial de directos.
+    pub streams: Entity<super::streams::Streams>,
     /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
     pub values: super::bot::Values,
     /// Modo estudio: la escena que sale, tal como estaba al pasarla al directo.
@@ -333,6 +337,7 @@ impl MainView {
         })
         .detach();
         let bot = cx.new(|cx| super::bot::Bot::new(weak.clone(), chat.clone(), &activity, cx));
+        let streams = cx.new(|cx| super::streams::Streams::new(weak.clone(), &chat, &activity, cx));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -359,6 +364,7 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            app_sliders: Vec::new(),
             history,
             displays_seen: Vec::new(),
             clipboard: None,
@@ -373,6 +379,7 @@ impl MainView {
             tips,
             donations,
             bot,
+            streams,
             values: Default::default(),
             on_air: None,
             control: None,
@@ -399,6 +406,7 @@ impl MainView {
             this.on_air = Some(this.config.active_scene().clone());
             this.show_scene();
         }
+        this.sync_app_sliders(cx);
         this.apply_mouse_buttons(cx);
         this.apply_control();
         if this.config.ui.simple {
@@ -1189,6 +1197,7 @@ impl MainView {
     }
 
     pub fn audio_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_app_sliders(cx);
         self.engine.apply_audio(&self.config.audio);
         self.dirty = true;
         cx.notify();
@@ -1205,10 +1214,43 @@ impl MainView {
         let volumes = &mut self.config.audio.app_volumes;
         match (volumes.iter_mut().find(|v| v.app.eq_ignore_ascii_case(app)), volume) {
             (Some(v), Some(volume)) => v.volume = volume,
-            (None, Some(volume)) => volumes.push(AppVolume { app: app.to_string(), volume }),
+            (None, Some(volume)) => volumes.push(AppVolume { app: app.to_string(), volume, muted: false }),
             (_, None) => volumes.retain(|v| !v.app.eq_ignore_ascii_case(app)),
         }
         self.audio_changed(cx);
+    }
+
+    pub fn toggle_app_mute(&mut self, app: &str, cx: &mut Context<Self>) {
+        if let Some(v) = self.config.audio.app_volumes.iter_mut().find(|v| v.app == app) {
+            v.muted = !v.muted;
+        }
+        self.audio_changed(cx);
+    }
+
+    /// Un deslizador por programa, donde diga la configuración (también se
+    /// cambia en Ajustes). El que se arrastra ya coincide y no se rehace.
+    fn sync_app_sliders(&mut self, cx: &mut Context<Self>) {
+        let mut old = std::mem::take(&mut self.app_sliders);
+        for v in &self.config.audio.app_volumes {
+            let kept = old.iter().position(|(app, slider, _)| *app == v.app && slider.read(cx).value().start() == v.volume);
+            if let Some(ix) = kept {
+                self.app_sliders.push(old.swap_remove(ix));
+                continue;
+            }
+            let slider = cx.new(|_| SliderState::new().min(0.).max(2.).step(0.01).default_value(v.volume));
+            let app = v.app.clone();
+            let sub = cx.subscribe(&slider, move |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = ev;
+                if let Some(v) = this.config.audio.app_volumes.iter_mut().find(|v| v.app == app) {
+                    v.volume = value.start();
+                }
+                match ev {
+                    SliderEvent::Change(_) => this.audio_volume_dragging(cx),
+                    SliderEvent::Release(_) => this.audio_changed(cx),
+                }
+            });
+            self.app_sliders.push((v.app.clone(), slider, sub));
+        }
     }
 
     fn audio_volume_dragging(&mut self, cx: &mut Context<Self>) {
@@ -1437,6 +1479,11 @@ impl MainView {
     pub fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.check_updates = on;
         self.updater.update(cx, |u, cx| u.set_auto(on, cx));
+        self.settings_changed(cx);
+    }
+
+    pub fn set_stream_summary(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.stream_summary = on;
         self.settings_changed(cx);
     }
 
@@ -2015,7 +2062,7 @@ impl MainView {
     /// atajo con un juego delante), el aviso sale en la principal.
     pub fn save_replay(&mut self, cx: &mut Context<Self>) {
         let job = self.engine.take_replay(&self.config.output.record_dir);
-        let home = self.window;
+        let (home, streams) = (self.window, self.streams.clone());
         cx.spawn(async move |_, cx| {
             let result = match job {
                 Ok(write) => cx.background_executor().spawn(async move { write() }).await,
@@ -2024,6 +2071,9 @@ impl MainView {
             match &result {
                 Ok(paths) => paths.iter().for_each(|path| log::info!("Repetición guardada: {}", path.display())),
                 Err(e) => log::warn!("No se pudo guardar la repetición: {e:#}"),
+            }
+            if result.is_ok() {
+                let _ = streams.update(cx, |s, _| s.clip_saved());
             }
             let Some(home) = home else { return };
             let _ = home.update(cx, |_, window, cx| {
@@ -4994,6 +5044,7 @@ impl Dock {
                 |m| m.config.audio.system_muted = !m.config.audio.system_muted,
                 |m| m.config.audio.system_enabled = true,
             ))
+            .children(self.program_rows(m, cx))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
             .child(
                 v_flex()
@@ -5003,7 +5054,67 @@ impl Dock {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
                     .child(self.meter(4, true, cx)),
             );
-        panel(DockPanel::Mixer, &self.main, div(), body, cx)
+        let add = tool("mixer-add", IconName::Plus, if audio.system_enabled {
+            tr("Agregar un programa con su propio volumen", "Add a program with its own volume")
+        } else {
+            tr("Activa el audio del sistema para agregar programas", "Turn on system audio to add programs")
+        })
+        .disabled(!audio.system_enabled)
+        .dropdown_menu(settings::app_menu(main.downgrade(), audio.app_volumes.clone()));
+        let add = div().debug_selector(|| "mixer-add".into()).child(add);
+        panel(DockPanel::Mixer, &self.main, add, body, cx)
+    }
+
+    /// Los programas con su propio volumen, debajo del audio del sistema.
+    fn program_rows(&self, m: &MainView, cx: &App) -> Vec<Div> {
+        let main = &self.main;
+        let muted_color = cx.theme().muted_foreground;
+        let on_air = m.config.audio.system_enabled;
+        m.config
+            .audio
+            .app_volumes
+            .iter()
+            .zip(&m.app_sliders)
+            .enumerate()
+            .map(|(ix, (v, (_, slider, _)))| {
+                let volume = if v.volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * v.volume.log10()) };
+                let (mute, remove) = (v.app.clone(), v.app.clone());
+                v_flex()
+                    .debug_selector(move || format!("mixer-app-{ix}"))
+                    .gap_1()
+                    .pl_6()
+                    .pr_3()
+                    .pb_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(settings::app_name(&v.app)))
+                            .child(div().text_xs().text_color(muted_color).child(volume))
+                            .child(
+                                Button::new(("mixer-app-remove", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip(tr("Quitar: vuelve a sonar como los demás", "Remove: it sounds like the rest again"))
+                                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.set_app_volume(&remove, None, cx))),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("mixer-app-mute", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if v.muted { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
+                                    .when(v.muted, |b| b.text_color(palette::live()))
+                                    .tooltip(if v.muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar en el directo", "Mute on stream") })
+                                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.toggle_app_mute(&mute, cx))),
+                            )
+                            .child(div().flex_1().child(Slider::new(slider).disabled(!on_air))),
+                    )
+            })
+            .collect()
     }
 
     fn destination_row(&self, ix: usize, dest: &Destination, m: &MainView, cx: &App) -> Stateful<Div> {

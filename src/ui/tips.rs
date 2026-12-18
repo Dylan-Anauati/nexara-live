@@ -70,6 +70,8 @@ impl Tips {
                 let entry = Entry {
                     platform: Platform::Custom,
                     kind: Kind::Money,
+                    count: 1,
+                    money: tip.money(),
                     who: if tip.name.is_empty() { tr("Anónimo", "Anonymous").into() } else { tip.name },
                     what: trf!("Donación · {}", "Donation · {}", tip.amount),
                     note: tip.message,

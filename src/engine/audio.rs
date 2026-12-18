@@ -913,7 +913,7 @@ impl Mixer {
             let Some(input) = app.input.upgrade() else { return false };
             let own = app.exe.as_ref().and_then(|exe| apart.volumes.iter().find(|v| v.app.eq_ignore_ascii_case(exe)));
             input.set_volume(volume * own.map_or(1.0, |v| v.volume));
-            input.set_muted(muted);
+            input.set_muted(muted || own.is_some_and(|v| v.muted));
             let is_music = app.exe.as_ref().is_some_and(|exe| exe.eq_ignore_ascii_case(&apart.music));
             input.mix_into(if is_music { &mut music } else { &mut apps }, block_time);
             true
@@ -1422,7 +1422,7 @@ mod tests {
         }
         let audio = AudioSettings {
             music_app: "spotify.exe".into(),
-            app_volumes: vec![AppVolume { app: "discord.exe".into(), volume: 0.25 }],
+            app_volumes: vec![AppVolume { app: "discord.exe".into(), volume: 0.25, muted: false }],
             ..Default::default()
         };
         let stems = [Bus::Mic, Bus::Desktop, Bus::Music];

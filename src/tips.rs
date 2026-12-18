@@ -34,6 +34,14 @@ pub struct Tip {
     pub message: String,
 }
 
+impl Tip {
+    /// Importe y moneda por separado.
+    pub fn money(&self) -> Option<(f64, String)> {
+        let (amount, currency) = self.amount.split_once(' ')?;
+        Some((amount.parse().ok()?, currency.trim().to_uppercase()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Status(Status),

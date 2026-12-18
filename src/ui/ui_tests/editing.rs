@@ -3,7 +3,7 @@
 use super::{frame, open, test_config};
 use crate::config::{MouseAction, MouseBinding, Platform, SourceKind};
 use crate::ui::main_view::Shell;
-use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size};
 
 #[gpui_kit::test]
 fn undo_and_redo_canvas_scene_and_source_edits(cx: &mut TestAppContext) {
@@ -256,7 +256,7 @@ fn frame_of(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn programs_get_their_own_volume(cx: &mut TestAppContext) {
-    let (_, main) = open(cx);
+    let (handle, main) = open(cx);
     main.update(cx, |m, cx| {
         m.set_app_volume("Discord.exe", Some(1.0), cx);
         m.set_app_volume("discord.exe", Some(0.3), cx);
@@ -264,7 +264,17 @@ fn programs_get_their_own_volume(cx: &mut TestAppContext) {
         assert_eq!(m.config.audio.app_volumes.len(), 1);
         assert_eq!(m.config.audio.app_volumes[0].volume, 0.3);
         assert_eq!(m.config.audio.apart(), ["Spotify.exe", "Discord.exe"]);
-        m.set_app_volume("Discord.exe", None, cx);
+        m.toggle_app_mute("Discord.exe", cx);
+        assert!(m.config.audio.app_volumes[0].muted);
+    });
+    // En el mezclador, con su fila y el botón para agregar otro.
+    frame_of(handle, cx);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    assert!(cx.debug_bounds("mixer-add").is_some() && cx.debug_bounds("mixer-app-0").is_some());
+    main.update(&mut cx, |m, cx| m.set_app_volume("Discord.exe", None, cx));
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("mixer-app-0").is_none());
+    main.update(&mut cx, |m, _| {
         assert!(m.config.audio.app_volumes.is_empty());
         m.engine.shutdown();
     });
@@ -392,4 +402,55 @@ fn donations_reach_the_activity_once(cx: &mut TestAppContext) {
         });
         m.engine.shutdown();
     });
+}
+
+/// Un directo queda en el historial, con su resumen a la vista; una prueba o uno muy corto, no.
+#[gpui_kit::test]
+fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
+    use super::super::activity::Entry;
+    use super::super::chat::{Badge, Line, Message};
+    // El hilo puede haber hecho antes otra prueba con el mismo perfil.
+    test_config();
+    let _ = std::fs::remove_file(crate::streams::path());
+    let (handle, main) = open(cx);
+    let (streams, chat, activity) = main.update(cx, |m, _| {
+        m.window = Some(handle);
+        (m.streams.clone(), m.chat.clone(), m.activity.clone())
+    });
+    let message = |author: &str, badges: Vec<Badge>| {
+        Line::Message(Message {
+            platform: Platform::Kick,
+            id: author.into(),
+            author: author.into(),
+            name: author.into(),
+            color: None,
+            text: "hola".into(),
+            action: false,
+            badges,
+            label: None,
+            super_chat: None,
+            emotes: Vec::new(),
+            avatar: None,
+        })
+    };
+    let saved = || crate::streams::load(&crate::streams::path()).unwrap();
+    streams.update(cx, |s, cx| s.test_follow(Some(1), false, &[("Kick", Some(3))], cx));
+    chat.update(cx, |c, cx| c.push_batch([message("ana", vec![]), message("canal", vec![Badge::Owner])], cx));
+    activity.update(cx, |a, cx| a.push([Entry { count: 4, ..Entry::follow(Platform::Kick, String::new()) }], cx));
+    streams.update(cx, |s, cx| s.test_follow(Some(61), false, &[("Kick", Some(9))], cx));
+    assert_eq!(saved()[0].secs, 61, "se guarda también en marcha");
+    // Parar y seguir con otro sin que pase un segundo entre medias.
+    streams.update(cx, |s, cx| s.test_follow(Some(0), false, &[], cx));
+    streams.update(cx, |s, cx| s.test_follow(None, false, &[], cx));
+    streams.update(cx, |s, cx| s.test_follow(Some(90), true, &[], cx));
+    streams.update(cx, |s, cx| s.test_follow(None, true, &[], cx));
+    cx.run_until_parked();
+    let all = streams.read_with(cx, |s, _| s.all().to_vec());
+    assert_eq!(saved(), all);
+    assert_eq!(all.len(), 1, "ni el de 0 segundos ni la prueba");
+    assert_eq!((all[0].messages, all[0].people, all[0].followers, all[0].peak), (1, 1, 4, 9));
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    assert!(cx.debug_bounds("stream-summary").is_some(), "el resumen sale solo");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
 }
