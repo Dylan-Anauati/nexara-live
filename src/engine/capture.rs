@@ -65,6 +65,34 @@ impl CaptureKey {
 /// Frames con PTS futuro que se retienen como mucho por captura.
 const MAX_SCHEDULED: usize = 12;
 
+/// Lo que entrega de verdad una cámara en uso.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraRate {
+    pub width: u32,
+    pub height: u32,
+    /// Fotogramas por segundo contados.
+    pub fps: f64,
+    /// Los que anunció la cámara al abrirse.
+    pub announced: f64,
+}
+
+impl CameraRate {
+    /// Los fps redondeados, para enseñarlos.
+    pub fn shown(&self) -> u32 {
+        self.fps.round() as u32
+    }
+
+    /// Llegan bastantes menos de los que anunció (poca luz o un equipo cargado).
+    pub fn drops(&self) -> bool {
+        self.fps < self.announced * 0.8
+    }
+
+    /// Va por debajo de un vídeo a `fps`.
+    pub fn below(&self, fps: u32) -> bool {
+        self.fps < f64::from(fps) * 0.9
+    }
+}
+
 /// Último frame de una captura. La generación permite saltarse la
 /// composición cuando nada ha cambiado.
 #[derive(Default)]
@@ -172,6 +200,15 @@ impl MaskedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_camera_rate_says_why_it_is_low() {
+        let rate = |fps, announced| CameraRate { width: 1920, height: 1080, fps, announced };
+        assert!(!rate(59.4, 60.).below(60) && !rate(59.4, 60.).drops());
+        assert!(rate(29.9, 30.).below(60) && !rate(29.9, 30.).drops() && !rate(29.9, 30.).below(30));
+        assert!(rate(15., 30.).drops());
+        assert_eq!(rate(29.97, 30.).shown(), 30);
+    }
 
     #[test]
     fn displays_are_found_again_by_uuid_after_their_id_changes() {

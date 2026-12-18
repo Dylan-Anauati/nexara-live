@@ -91,6 +91,9 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
 
 /// Abre Ajustes → Emisión con el destino `id` desplegado (para ponerle la clave).
 pub fn open_destination(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
+    // La señal vertical de YouTube se ajusta dentro de YouTube.
+    let second = m.config.youtube_vertical().is_some_and(|d| d.id == id);
+    let id = if second { m.config.primary_destination(Platform::YouTube).map_or(id, |d| d.id) } else { id };
     open_with(m, 0, Some(id), window, cx);
 }
 
@@ -322,7 +325,9 @@ impl Render for SettingsNav {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view.read(cx);
         let selected = view.tab;
-        let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
+        let config = &view.main.read(cx).config;
+        let second = config.youtube_vertical().map(|d| d.id);
+        let active = config.destinations.iter().filter(|d| d.enabled && Some(d.id) != second).count();
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -640,10 +645,18 @@ impl SettingsView {
                 let value = state.read(cx).value().trim().to_string();
                 this.main.update(cx, |m, cx| {
                     if let Some(dest) = m.config.destinations.iter_mut().find(|d| d.id == id) {
+                        let was_ready = dest.is_configured();
                         set(dest, value);
+                        let now_ready = !was_ready && dest.is_configured();
                         // Un destino sin clave o servidor no puede quedar activo.
                         if !dest.is_configured() {
                             dest.enabled = false;
+                        }
+                        // Al ponerle la clave, el vertical de YouTube se activa con YouTube.
+                        let second = m.config.youtube_vertical().is_some_and(|d| d.id == id);
+                        let youtube_on = m.config.primary_destination(Platform::YouTube).is_some_and(|d| d.enabled);
+                        if now_ready && second && youtube_on && !m.engine.is_streaming() {
+                            m.config.destinations.iter_mut().filter(|d| d.id == id).for_each(|d| d.enabled = true);
                         }
                         m.settings_changed(cx);
                     }
@@ -717,17 +730,6 @@ impl SettingsView {
     fn toggle_dest(&mut self, id: u64, cx: &mut Context<Self>) {
         self.expanded = if self.expanded == Some(id) { None } else { Some(id) };
         cx.notify();
-    }
-
-    fn add_vertical(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
-        let dest = self.main.update(cx, |m, cx| {
-            let dest = m.config.add_vertical_destination(platform);
-            m.settings_changed(cx);
-            dest
-        });
-        self.add_dest_inputs(&dest, window, cx);
-        // Recién añadido: desplegado, para ponerle la clave.
-        self.expanded = Some(dest.id);
     }
 
     fn add_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -898,9 +900,10 @@ fn tag(text: &'static str, color: Hsla) -> Div {
 }
 
 /// Lienzo que recibe un destino, con su icono.
-fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
+fn canvas_chip(canvas: Canvas, both: bool, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     let icon = match canvas {
+        _ if both => AppIcon::Layers.icon(),
         Canvas::Main => AppIcon::Monitor.icon(),
         Canvas::Vertical => AppIcon::Smartphone.icon(),
     };
@@ -914,7 +917,11 @@ fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
         .text_xs()
         .text_color(muted)
         .child(icon.size(px(12.)).text_color(muted))
-        .child(canvas.label())
+        .child(if both { both_label() } else { canvas.label() })
+}
+
+fn both_label() -> &'static str {
+    tr("Horizontal y vertical", "Horizontal and vertical")
 }
 
 #[derive(Clone, Copy)]
@@ -1090,28 +1097,19 @@ impl SettingsView {
         let m = main.read(cx);
         let auto_reconnect = m.config.output.auto_reconnect;
         let dests: Vec<Destination> = m.config.destinations.clone();
-        let first_youtube = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
-        let has_youtube_vertical = dests.iter().any(|d| d.platform == Platform::YouTube && Some(d.id) != first_youtube);
-        let active = dests.iter().filter(|d| d.enabled).count();
-        let last = dests.len().saturating_sub(1);
+        // La señal vertical de YouTube va dentro de YouTube, no en una fila propia.
+        let second = m.config.youtube_vertical().map(|d| d.id);
+        let shown: Vec<(usize, &Destination)> = dests.iter().enumerate().filter(|(_, d)| Some(d.id) != second).collect();
+        let (active, total) = (shown.iter().filter(|(_, d)| d.enabled).count(), shown.len());
+        let last = shown.last().map_or(0, |(ix, _)| *ix);
         let rows: Vec<AnyElement> =
-            dests.iter().enumerate().filter_map(|(ix, dest)| self.dest_row(ix, ix == 0, ix == last, dest, cx)).collect();
+            shown.into_iter().filter_map(|(ix, dest)| self.dest_row(ix, ix == 0, ix == last, dest, cx)).collect();
         let add_custom = Button::new("add-custom")
             .outline()
             .small()
             .icon(IconName::Plus)
             .label(tr("Añadir RTMP personalizado", "Add custom RTMP"))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_custom(window, cx)));
-        let add_youtube_vertical = Button::new("add-youtube-vertical")
-            .outline()
-            .small()
-            .icon(IconName::Plus)
-            .label(tr("Añadir YouTube vertical", "Add YouTube vertical"))
-            .tooltip(tr(
-                "Un segundo directo en YouTube, con otra clave, que recibe el lienzo vertical",
-                "A second YouTube stream, with its own key, that gets the vertical canvas",
-            ))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_vertical(Platform::YouTube, window, cx)));
         let tips = main.read(cx).tips.read(cx);
         let muted = cx.theme().muted_foreground;
         let (tips_text, tips_color) = match &tips.status {
@@ -1137,10 +1135,10 @@ impl SettingsView {
                         h_flex()
                             .child(group_title(tr("Destinos", "Destinations"), cx))
                             .child(div().flex_1())
-                            .child(footnote(trf!("{active} de {} activos", "{active} of {} on", dests.len()), cx)),
+                            .child(footnote(trf!("{active} de {total} activos", "{active} of {total} on"), cx)),
                     )
                     .child(card(rows, cx))
-                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
+                    .child(h_flex().gap_2().pt_1().child(add_custom)),
             )
             .child(self.donations.clone())
             .child(
@@ -1232,6 +1230,12 @@ impl SettingsView {
         // En YouTube la clave elige el directo programado: se puede cambiar siempre.
         let key_from_account = linked && m.config.twitch.is_some();
         let vertical_on = m.config.vertical.enabled;
+        // YouTube en los dos lienzos: la segunda señal, con su clave.
+        let second = m.config.youtube_vertical().filter(|_| linked_youtube).cloned();
+        let second_key = second.as_ref().and_then(|s| self.dests.iter().find(|d| d.id == s.id)).map(|d| d.key.clone());
+        let both = second.is_some() || (vertical_on && dest.both_canvases());
+        let offers_both = twitch_options || linked_youtube;
+        let second_live = m.engine.is_streaming() && second.as_ref().is_some_and(|s| s.enabled);
         let twitch = m.twitch.clone();
         let youtube = m.youtube.clone();
         let kick_account = m.kick_account.clone();
@@ -1245,7 +1249,11 @@ impl SettingsView {
             None
         };
         let title = if named { dest.name.clone() } else { dest.platform.label().to_string() };
-        let (status, status_color) = dest_status(dest, cx);
+        let (status, status_color) = if configured && second.as_ref().is_some_and(|s| !s.is_configured()) {
+            (tr("Falta la clave del vertical", "Missing vertical key"), palette::warn())
+        } else {
+            dest_status(dest, cx)
+        };
         // Las esquinas de la tarjeta (radio menos su borde) recortan el fondo al pasar el ratón.
         let radius = theme.radius_lg - px(1.);
         let header = h_flex()
@@ -1268,7 +1276,7 @@ impl SettingsView {
                         h_flex()
                             .gap_2()
                             .child(div().min_w_0().text_sm().font_medium().truncate().child(title))
-                            .child(canvas_chip(dest.canvas, cx)),
+                            .child(canvas_chip(dest.canvas, both, cx)),
                     )
                     .when_some(account, |el, name| {
                         el.child(div().text_xs().text_color(muted).truncate().child(trf!("Conectado como {name}", "Connected as {name}")))
@@ -1369,8 +1377,8 @@ impl SettingsView {
                                 .child(dest.platform.hint()),
                         )
                 })
-                .when(vertical_on, |el| {
-                    let current = dest.canvas;
+                .when(vertical_on || offers_both, |el| {
+                    let current = if both { None } else { Some(dest.canvas) };
                     let weak = main.downgrade();
                     el.child(labeled(
                         tr("Lienzo", "Canvas"),
@@ -1378,18 +1386,17 @@ impl SettingsView {
                             Button::new(("settings-dest-canvas", ix))
                                 .outline()
                                 .small()
-                                .label(current.label())
+                                .label(current.map_or_else(both_label, Canvas::label))
+                                // Quitar la segunda señal en pleno directo la dejaría sin control.
+                                .disabled(second_live)
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu, _, _| {
-                                    for canvas in Canvas::ALL {
+                                    for canvas in Canvas::ALL.map(Some).into_iter().chain(offers_both.then_some(None)) {
                                         let weak = weak.clone();
-                                        menu = menu.item(PopupMenuItem::new(canvas.label()).checked(canvas == current).on_click(
+                                        menu = menu.item(PopupMenuItem::new(canvas.map_or_else(both_label, Canvas::label)).checked(canvas == current).on_click(
                                             move |_, _, cx| {
                                                 weak.update(cx, |m, cx| {
-                                                    if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
-                                                        d.canvas = canvas;
-                                                        m.settings_changed(cx);
-                                                    }
+                                                    m.choose_canvas(id, canvas, cx);
                                                 })
                                                 .ok();
                                             },
@@ -1400,6 +1407,46 @@ impl SettingsView {
                         ),
                         cx,
                     ))
+                })
+                .when_some(second.zip(second_key), |el, (second, key)| {
+                    let second_id = second.id;
+                    let ready = second.is_configured();
+                    el.child(labeled(
+                        tr("Clave del vertical", "Vertical stream key"),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .debug_selector(|| "youtube-vertical-key".into())
+                                            .child(Input::new(&key).small().mask_toggle()),
+                                    )
+                                    .child(Switch::new("youtube-vertical-on").small().checked(second.enabled).disabled(!ready).on_change(
+                                        on(&main, move |m, on: &bool, window, cx| m.set_destination_enabled(second_id, *on, window, cx)),
+                                    )),
+                            )
+                            .child(div().text_xs().text_color(if ready { muted } else { palette::warn() }).child(tr(
+                                "Es otra clave, distinta de la de arriba: en YouTube Studio activa «Transmisión doble», elige «Codificador» para el vertical y copia la suya. Si usas la misma, no funciona.",
+                                "It's a different key from the one above: in YouTube Studio turn on “Dual stream”, choose “Encoder” for the vertical one and copy its key. Using the same key won't work.",
+                            ))),
+                        cx,
+                    ))
+                })
+                .when(vertical_on && dest.both_canvases(), |el| {
+                    el.child(div().text_xs().text_color(muted).child(if dest.no_music {
+                        tr(
+                            "Este destino va sin música y así Twitch sólo recibe el horizontal. Para enviar los dos, activa «Se oye en Twitch» en Ajustes → Audio.",
+                            "This destination has no music, so Twitch only gets the horizontal one. To send both, turn on “Heard on Twitch” in Settings → Audio.",
+                        )
+                    } else {
+                        tr(
+                            "En el móvil se ve el vertical y en el ordenador, el horizontal. Pide más internet de subida y más trabajo a la tarjeta gráfica; si Twitch no lo acepta, sale sólo el horizontal.",
+                            "Mobile viewers see the vertical one and desktop viewers, the horizontal one. It needs more upload speed and more work from your graphics card; if Twitch doesn't accept it, only the horizontal one goes out.",
+                        )
+                    }))
                 })
                 .when(dest.needs_vertical() && !vertical_on, |el| {
                     el.child(div().text_xs().text_color(muted).child(tr(

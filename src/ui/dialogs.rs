@@ -758,17 +758,20 @@ impl SourceEditor {
                 this.update_effects(|fx| *value(fx) = v, cx);
             }));
         }
-        let ticker = countdown.is_some().then(|| {
+        // La cuenta atrás y los fps de la cámara cambian solos.
+        let camera = matches!(source.kind, SourceKind::Camera { .. });
+        let ticker = (countdown.is_some() || camera).then(|| {
+            let every = Duration::from_millis(if camera { 1000 } else { 250 });
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    cx.background_executor().timer(every).await;
                     let alive = this.update(cx, |this, cx| {
                         let running = this
                             .main
                             .upgrade()
                             .and_then(|m| m.read(cx).source(this.source_id))
                             .is_some_and(|s| matches!(&s.kind, SourceKind::Countdown(c) if c.is_running(now_ms())));
-                        if running {
+                        if running || camera {
                             cx.notify();
                         }
                     });
@@ -1812,6 +1815,43 @@ impl SourceEditor {
             }), cx)
     }
 
+    /// Los fps que llegan de verdad de la cámara y, si son menos que los del
+    /// vídeo, por qué puede ser.
+    fn camera_rate_row(&self, device_id: &str, cx: &Context<Self>) -> Option<Div> {
+        let canvas = self.main.upgrade()?.read(cx).config.video.fps;
+        let rate = devices::camera_rate(device_id);
+        let muted = cx.theme().muted_foreground;
+        let (text, tip) = match rate {
+            None => (tr("Midiendo…", "Measuring…").to_string(), None),
+            Some(rate) => (
+                format!("{}×{} · {} fps", rate.width, rate.height, rate.shown()),
+                if rate.drops() {
+                    let announced = rate.announced.round() as u32;
+                    Some(trf!(
+                        "La cámara ofrece {announced} fps, pero llegan menos. Suele ser por poca luz: prueba con más luz o desactiva la exposición automática.",
+                        "The camera offers {announced} fps, but fewer arrive. It's usually low light: try more light or turn off auto exposure."
+                    ))
+                } else if rate.below(canvas) {
+                    Some(trf!(
+                        "Tu vídeo va a {canvas} fps. Es normal: muchas cámaras no pasan de 30 en alta resolución. Con NVIDIA Broadcast y una RTX 40 o superior, su efecto «RTX Video Frame Generation» puede subirlos a 60.",
+                        "Your video runs at {canvas} fps. That's normal: many cameras top out at 30 in high resolution. With NVIDIA Broadcast and an RTX 40 or newer, its “RTX Video Frame Generation” effect can raise it to 60."
+                    ))
+                } else {
+                    None
+                },
+            ),
+        };
+        Some(row(
+            tr("Llega a", "Arrives at"),
+            v_flex()
+                .gap_1()
+                .debug_selector(|| "camera-rate".into())
+                .child(div().text_sm().child(text))
+                .when_some(tip, |el, tip| el.child(div().text_xs().text_color(muted).child(tip))),
+            cx,
+        ))
+    }
+
     /// Selector de pantalla y cursor de una captura de pantalla.
     fn screen_row(&self, display_id: u32, uuid: Option<&str>, cursor: bool, cx: &Context<Self>) -> Div {
         let app: &App = cx;
@@ -2203,7 +2243,10 @@ impl Render for SourceEditor {
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
-            Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
+            Some(SourceKind::Camera { device_id }) => {
+                let rate = if cfg!(windows) { self.camera_rate_row(device_id, cx) } else { None };
+                Some(v_flex().gap_2().child(self.camera_row(device_id, cx)).children(rate))
+            }
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
             }

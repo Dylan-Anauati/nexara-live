@@ -322,6 +322,23 @@ impl Destination {
         self.platform == Platform::Twitch && self.enhanced && !self.no_music && config.dest_canvas(self) == Canvas::Main
     }
 
+    /// Twitch en horizontal y vertical a la vez (Dual Format).
+    pub fn both_canvases(&self) -> bool {
+        self.platform == Platform::Twitch && self.canvas == Canvas::Main && self.enhanced && self.enhanced_vertical
+    }
+
+    /// Elige los dos lienzos a la vez o, con `Some`, uno solo. Al volver a uno
+    /// se apaga Enhanced Broadcasting, salvo que se use también para 1440p.
+    pub fn choose_canvas(&mut self, only: Option<Canvas>) {
+        let had_both = self.both_canvases();
+        self.canvas = only.unwrap_or_default();
+        match only {
+            None => (self.enhanced, self.enhanced_vertical) = (true, true),
+            Some(_) if had_both => (self.enhanced, self.enhanced_vertical) = (self.enhanced_qhd, false),
+            Some(_) => {}
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
         !self.server.trim().is_empty() && !self.key.trim().is_empty()
     }
@@ -3411,7 +3428,6 @@ impl Config {
         of_platform.find(|d| d.canvas == Canvas::Main).or(first)
     }
 
-    /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
     /// Separa la música de `app` (vacío: deja de separarla). De entrada sólo
     /// YouTube se queda sin ella: puede cortar un directo por la música.
     pub fn set_music_app(&mut self, app: String) {
@@ -3426,6 +3442,13 @@ impl Config {
         }
     }
 
+    /// La segunda señal de YouTube, la del vertical, que va con su propia clave.
+    pub fn youtube_vertical(&self) -> Option<&Destination> {
+        let primary = self.primary_destination(Platform::YouTube)?.id;
+        self.destinations.iter().find(|d| d.platform == Platform::YouTube && d.id != primary && d.canvas == Canvas::Vertical)
+    }
+
+    /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
     pub fn add_vertical_destination(&mut self, platform: Platform) -> Destination {
         let mut dest = Destination::new(platform);
         dest.name = format!("{} vertical", platform.label());

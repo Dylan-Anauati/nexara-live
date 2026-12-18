@@ -1294,3 +1294,70 @@ fn records_the_version_that_opened_the_profile(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| assert!(!window.has_active_dialog(cx))).unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
+
+/// Twitch puede recibir los dos lienzos: se enciende lo que hace falta y, al
+/// volver a uno, se apaga.
+#[gpui_kit::test]
+fn twitch_takes_both_canvases(cx: &mut TestAppContext) {
+    use crate::config::Canvas;
+    let (_, main) = open(cx);
+    main.update(cx, |m, cx| {
+        m.set_vertical_enabled(false, cx);
+        let ix = m.config.destinations.iter().position(|d| d.platform == Platform::Twitch).unwrap();
+        let id = m.config.destinations[ix].id;
+        m.choose_canvas(id, None, cx);
+        let dest = &m.config.destinations[ix];
+        assert!(m.config.vertical.enabled && dest.both_canvases() && dest.uses_enhanced(&m.config));
+        m.choose_canvas(id, Some(Canvas::Main), cx);
+        let dest = &m.config.destinations[ix];
+        assert!(!dest.enhanced && !dest.enhanced_vertical && dest.canvas == Canvas::Main);
+        // Quien usa 1440p conserva Enhanced Broadcasting.
+        m.config.destinations[ix].enhanced_qhd = true;
+        m.choose_canvas(id, None, cx);
+        m.choose_canvas(id, Some(Canvas::Vertical), cx);
+        let dest = &m.config.destinations[ix];
+        assert!(dest.enhanced && !dest.enhanced_vertical && dest.canvas == Canvas::Vertical);
+        m.engine.shutdown();
+    });
+}
+
+/// YouTube en los dos lienzos: la segunda señal se ajusta dentro de YouTube, se
+/// activa al ponerle la clave y desaparece al volver a uno solo.
+#[gpui_kit::test]
+fn youtube_takes_both_canvases(cx: &mut TestAppContext) {
+    use crate::config::Canvas;
+    let (handle, main) = open(cx);
+    let (youtube, ix) = main.update(cx, |m, cx| {
+        let ix = m.config.destinations.iter().position(|d| d.platform == Platform::YouTube).unwrap();
+        m.config.destinations[ix].key = "horizontal".into();
+        m.config.destinations[ix].enabled = true;
+        let id = m.config.destinations[ix].id;
+        m.choose_canvas(id, None, cx);
+        m.choose_canvas(id, None, cx);
+        assert_eq!(m.config.destinations.iter().filter(|d| d.platform == Platform::YouTube).count(), 2);
+        assert!(m.config.vertical.enabled);
+        (id, ix)
+    });
+    let second = main.read_with(cx, |m, _| m.config.youtube_vertical().unwrap().id);
+    // Pedir los ajustes de la segunda señal abre los de YouTube.
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_destination(m, second, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let handle = settings_window(cx, &main);
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds(format!("settings-dest-{}", ix + 1).leak()).is_none(), "sin fila propia");
+    let input = cx.debug_bounds("youtube-vertical-key").expect("campo de la segunda clave");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("vertical");
+    main.update(&mut cx, |m, cx| {
+        let dest = m.config.youtube_vertical().unwrap();
+        assert!(dest.enabled && dest.key == "vertical" && dest.canvas == Canvas::Vertical);
+        m.choose_canvas(youtube, Some(Canvas::Main), cx);
+        assert!(m.config.youtube_vertical().is_none());
+        assert_eq!(m.config.primary_destination(Platform::YouTube).map(|d| d.key.as_str()), Some("horizontal"));
+        m.engine.shutdown();
+    });
+}

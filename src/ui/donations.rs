@@ -189,8 +189,8 @@ impl Render for DonationsForm {
             }
             (_, false) => (
                 tr(
-                    "Cobra con Mercado Pago o PayPal en tu propia página. Sigue la guía para crearla y pega aquí el código que te da. No lo enseñes en el directo.",
-                    "Get paid through Mercado Pago or PayPal on your own page. Follow the guide to create it and paste here the code it gives you. Don't show it on stream.",
+                    "El dinero va directo a tu cuenta de Mercado Pago o PayPal. No enseñes el código en el directo.",
+                    "The money goes straight to your Mercado Pago or PayPal account. Don't show the code on stream.",
                 )
                 .into(),
                 muted,
@@ -199,7 +199,38 @@ impl Render for DonationsForm {
             (Status::Connected, _) => (tr("Conectada. !donar enseña el enlace si el bot está activado.", "Connected. !donate shows the link if the bot is on.").into(), super::palette::ok()),
             (Status::Error(error), _) => (error.clone(), super::palette::warn()),
         };
-        let mut rows = vec![
+        // A la vista también con la página puesta: sirve para cambiar las claves o rehacerla.
+        let guide = row(
+            tr("Cómo crear tu página", "How to create your page"),
+            Some(tr("Se hace una sola vez y es gratis. La guía lo explica paso a paso.", "You do it once, for free. The guide explains it step by step.")),
+            div().debug_selector(|| "donations-guide".into()).child(
+                Button::new("donations-guide")
+                    .outline()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .label(tr("Ver la guía", "See the guide"))
+                    .on_click(|_, _, cx| cx.open_url("https://www.nexara.lat/live/donaciones")),
+            ),
+            cx,
+        );
+        let mut rows = vec![guide];
+        if url.is_none() {
+            let steps = [
+                tr("1. Descarga el paquete desde la guía y extráelo en una carpeta.", "1. Download the package from the guide and extract it into a folder."),
+                tr(
+                    "2. Consigue tu clave de Mercado Pago o de PayPal. La guía dice dónde está cada una.",
+                    "2. Get your Mercado Pago or PayPal key. The guide says where to find each one.",
+                ),
+                tr(
+                    "3. Abre «publicar.cmd» y sigue lo que pide: crea la página en tu cuenta gratuita de Cloudflare.",
+                    "3. Open “publicar.cmd” and follow the prompts: it creates the page in your free Cloudflare account.",
+                ),
+                tr("4. Al terminar, el código queda copiado: pégalo aquí abajo.", "4. When it's done, the code is already copied: paste it below."),
+            ];
+            let steps = steps.into_iter().map(|step| div().text_xs().text_color(muted).child(step));
+            rows.push(v_flex().px_4().py_3().gap_1p5().children(steps).into_any_element());
+        }
+        rows.push(
             row_stacked(
                 tr("Código de tu página", "Your page's code"),
                 None,
@@ -207,20 +238,7 @@ impl Render for DonationsForm {
                 cx,
             )
             .into_any_element(),
-        ];
-        if url.is_none() {
-            rows.push(row(
-                tr("¿No tienes página?", "No page yet?"),
-                Some(tr("Se crea una vez y es gratis.", "You create it once, for free.")),
-                Button::new("donations-guide")
-                    .outline()
-                    .small()
-                    .icon(IconName::ExternalLink)
-                    .label(tr("Ver la guía", "See the guide"))
-                    .on_click(|_, _, cx| cx.open_url("https://www.nexara.lat/live/donaciones")),
-                cx,
-            ));
-        }
+        );
         if let Some(url) = url {
             let (copy, open) = (url.clone(), url.clone());
             let buttons = h_flex()

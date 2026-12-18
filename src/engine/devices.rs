@@ -395,6 +395,11 @@ pub fn camera_silent(_id: &str) -> bool {
     false
 }
 
+/// Sólo en Windows se miden los fps de la cámara.
+pub fn camera_rate(_id: &str) -> Option<crate::engine::capture::CameraRate> {
+    None
+}
+
 pub fn list_cameras() -> Vec<DeviceInfo> {
     platform::capture::list_devices(true).into_iter().map(to_info).collect()
 }
