@@ -21,6 +21,7 @@ mod donations;
 mod followers;
 mod kick;
 mod logging;
+mod backup;
 mod obs_import;
 mod report;
 mod sealed;
@@ -102,6 +103,7 @@ fn main() {
         #[allow(unreachable_code)]
         return;
     }
+    backup::wait_for_previous(&args);
     // macOS keeps one instance through LaunchServices; on Windows a second
     // launch brings the open window forward and exits.
     // A separate profile (development) counts as a separate program.
@@ -114,6 +116,7 @@ fn main() {
         logging::flush();
         return;
     };
+    backup::apply_pending();
     ui::run();
 }
 

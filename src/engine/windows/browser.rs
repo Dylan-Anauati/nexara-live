@@ -139,6 +139,7 @@ fn open(source: &BrowserSource, url: &str) -> Result<Open, String> {
     let (width, height) = (source.width.clamp(16, 4096), source.height.clamp(16, 4096));
     let script = (!source.css.trim().is_empty()).then(|| css_script(&source.css));
     let page = WebPage::open(width, height, &data_dir(), script.as_deref(), OPEN_TIMEOUT)?;
+    page.set_muted(!source.sound);
     page.navigate(url)?;
     let session = page.capture()?;
     Ok(Open {
@@ -310,6 +311,29 @@ mod tests {
             };
             assert_eq!((frame.width() as u32, frame.height() as u32), size);
         }
+    }
+
+    /// Plays a faint 19 kHz tone: run it on its own.
+    #[test]
+    #[ignore = "plays a sound and captures it"]
+    fn the_sound_of_a_page_reaches_the_mix() {
+        use super::super::audio::AudioInput;
+        use super::super::devices::PageAudio;
+        let url = "data:text/html,<body><script>const c=new AudioContext(),o=c.createOscillator(),g=c.createGain();\
+                   g.gain.value=0.02;o.frequency.value=19000;o.connect(g).connect(c.destination);o.start()</script>";
+        let peak = |sound: bool| {
+            let source = BrowserSource { url: url.into(), width: 320, height: 180, sound, ..Default::default() };
+            let mixer = super::super::audio::Mixer::start();
+            let _audio = PageAudio::start(&mixer);
+            let _page = BrowserCapture::start(&source, Arc::new(FrameSlot::default()), Arc::new(AtomicBool::new(true)));
+            std::thread::sleep(Duration::from_secs(5));
+            mixer.take_master_peak();
+            std::thread::sleep(Duration::from_secs(1));
+            mixer.take_master_peak().0
+        };
+        let _ = AudioInput::default();
+        let (on, off) = (peak(true), peak(false));
+        assert!(on > 0.005 && off < 0.001, "on {on}, muted {off}");
     }
 
     /// The engine starts asleep until the preview shows: the page must wake up.

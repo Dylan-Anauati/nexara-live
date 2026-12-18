@@ -1166,8 +1166,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 palette::warn(),
                 trf!("Conectado como {}", "Connected as {}", user.display_name),
                 tr(
-                    "Vuelve a conectar para conceder los permisos de los comandos del chat (/ban, /slow, /raid…).",
-                    "Reconnect to grant the permissions for chat commands (/ban, /slow, /raid…).",
+                    "Vuelve a conectar una vez para usar los clips, las encuestas, las predicciones, los canjes y el aviso de anuncios.",
+                    "Reconnect once to use clips, polls, predictions, rewards and the ad warning.",
                 ),
             )
         } else {

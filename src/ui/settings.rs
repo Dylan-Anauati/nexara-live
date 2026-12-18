@@ -2013,7 +2013,7 @@ impl SettingsView {
                 )],
                 cx,
             ))
-            .when(cfg!(windows), |el| el.child(self.music_group(cx)).child(self.volumes_group(cx)))
+            .when(cfg!(windows), |el| el.child(self.music_group(cx)).child(self.duck_group(cx)).child(self.volumes_group(cx)))
     }
 
     /// Qué programa es la música y en qué destinos se oye.
@@ -2091,6 +2091,80 @@ impl SettingsView {
             }
         }
         group(tr("Música", "Music"), rows, cx).into_any_element()
+    }
+
+    /// Lo que baja solo mientras hablas.
+    fn duck_group(&self, cx: &App) -> AnyElement {
+        use crate::config::DUCK_ALL;
+        let main = &self.main;
+        let audio = &main.read(cx).config.audio;
+        let system_on = audio.system_enabled;
+        let current = audio.duck_app.clone();
+        let name = |exe: &str| match exe {
+            "" => tr("Nada", "Nothing").to_string(),
+            DUCK_ALL => tr("Todo el sonido del equipo", "All computer sound").to_string(),
+            exe => app_name(exe),
+        };
+        let music = if audio.music_app.is_empty() { "Spotify.exe".to_string() } else { audio.music_app.clone() };
+        let weak = main.downgrade();
+        let picker = Button::new("duck-app").outline().small().label(name(&current)).dropdown_caret(true).disabled(!system_on).dropdown_menu({
+            let current = current.clone();
+            move |mut menu, _, _| {
+                let mut apps = vec![String::new(), DUCK_ALL.to_string(), music.clone()];
+                for exe in crate::engine::list_audio_apps().into_iter().chain([current.clone()]) {
+                    if !apps.iter().any(|a| a.eq_ignore_ascii_case(&exe)) {
+                        apps.push(exe);
+                    }
+                }
+                for exe in apps {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(name(&exe)).checked(exe.eq_ignore_ascii_case(&current)).on_click(move |_, _, cx| {
+                        weak.update(cx, |m, cx| {
+                            m.config.audio.duck_app.clone_from(&exe);
+                            m.audio_changed(cx);
+                        })
+                        .ok();
+                    }));
+                }
+                menu
+            }
+        });
+        let mut rows = vec![row(
+            tr("Bajar cuando hablas", "Lower while you talk"),
+            Some(if system_on {
+                tr(
+                    "Baja solo mientras se oye tu micrófono y vuelve al callarte. No cambia lo que oyes tú.",
+                    "Goes down by itself while your microphone is heard and comes back after. Doesn't change what you hear.",
+                )
+            } else {
+                tr("Activa el audio del sistema para usarlo.", "Turn on system audio to use this.")
+            }),
+            picker,
+            cx,
+        )];
+        if !current.is_empty() {
+            rows.push(row(
+                tr("Cuánto baja", "How much"),
+                None,
+                choice(
+                    "duck-to",
+                    main,
+                    vec![
+                        (tr("Un poco", "A little").to_string(), 50u32),
+                        (tr("Bastante", "Quite a bit").into(), 25),
+                        (tr("Casi del todo", "Almost all").into(), 10),
+                    ],
+                    (audio.duck_to * 100.0).round() as u32,
+                    !system_on,
+                    |m, percent, cx| {
+                        m.config.audio.duck_to = percent as f32 / 100.0;
+                        m.audio_changed(cx);
+                    },
+                ),
+                cx,
+            ));
+        }
+        group(tr("Tu voz por encima", "Your voice on top"), rows, cx).into_any_element()
     }
 
     /// Programas con su propio volumen.
@@ -2596,6 +2670,7 @@ impl SettingsView {
             )
             .child(control_group(main, m, &scenes, cx))
             .child(streams_group(main, m, cx))
+            .child(super::backup::settings_group(main, cx))
             .child(help_group(main, cx))
     }
 }
@@ -2639,32 +2714,56 @@ fn help_group(main: &Entity<MainView>, cx: &App) -> Div {
     use crate::report;
     group(
         tr("Ayuda", "Help"),
-        [row(
-            tr("Informar un problema", "Report a problem"),
-            Some(tr(
-                "Crea un archivo en el escritorio con los datos de tu equipo y el registro de la app, sin tus claves. No se envía solo: revísalo y adjúntalo en un correo a soporte@nexara.lat.",
-                "Creates a file on your desktop with your PC's details and the app's log, without your keys. It isn't sent on its own: look it over and attach it to an email to soporte@nexara.lat.",
-            )),
-            h_flex()
-                .gap_2()
-                .child(div().debug_selector(|| "report-create".into()).child(
-                    Button::new("report-create").outline().small().label(tr("Crear informe", "Create report")).on_click(on(
-                        main,
-                        |m, _: &ClickEvent, window, cx| m.create_report(window, cx),
-                    )),
-                ))
-                .child(
-                    Button::new("report-mail")
-                        .outline()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .label(tr("Escribir correo", "Write email"))
-                        .on_click(|_, _, cx| {
-                            cx.open_url(&format!("mailto:{}?subject=NEXARA%20LIVE%20{}", report::EMAIL, env!("CARGO_PKG_VERSION")))
-                        }),
+        [
+            row(
+                tr("Guía de inicio", "Getting started guide"),
+                Some(tr("Los pasos para preparar un directo, uno a uno.", "The steps to set up a stream, one by one.")),
+                div().debug_selector(|| "guide-open".into()).child(
+                    Button::new("guide-open").outline().small().label(tr("Abrir la guía", "Open the guide")).on_click({
+                        let main = main.clone();
+                        move |_, window, cx| {
+                            // Sale en la ventana principal: Ajustes la taparía.
+                            let Some(home) = main.read(cx).window else { return };
+                            let main = main.clone();
+                            window.remove_window();
+                            cx.defer(move |cx| {
+                                let _ = home.update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    super::guide::open(&main, window, cx);
+                                });
+                            });
+                        }
+                    }),
                 ),
-            cx,
-        )],
+                cx,
+            ),
+            row(
+                tr("Informar un problema", "Report a problem"),
+                Some(tr(
+                    "Crea un archivo en el escritorio con los datos de tu equipo y el registro de la app, sin tus claves. No se envía solo: revísalo y adjúntalo en un correo a soporte@nexara.lat.",
+                    "Creates a file on your desktop with your PC's details and the app's log, without your keys. It isn't sent on its own: look it over and attach it to an email to soporte@nexara.lat.",
+                )),
+                h_flex()
+                    .gap_2()
+                    .child(div().debug_selector(|| "report-create".into()).child(
+                        Button::new("report-create").outline().small().label(tr("Crear informe", "Create report")).on_click(on(
+                            main,
+                            |m, _: &ClickEvent, window, cx| m.create_report(window, cx),
+                        )),
+                    ))
+                    .child(
+                        Button::new("report-mail")
+                            .outline()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label(tr("Escribir correo", "Write email"))
+                            .on_click(|_, _, cx| {
+                                cx.open_url(&format!("mailto:{}?subject=NEXARA%20LIVE%20{}", report::EMAIL, env!("CARGO_PKG_VERSION")))
+                            }),
+                    ),
+                cx,
+            ),
+        ],
         cx,
     )
 }
@@ -2691,6 +2790,7 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
             Order::System => tr("Silenciar o activar el audio del sistema", "Mute or unmute system audio"),
             Order::Countdowns => tr("Iniciar o pausar las cuentas atrás", "Start or pause the countdowns"),
             Order::Replay => tr("Guardar la repetición", "Save the replay"),
+            Order::TwitchClip => tr("Crear un clip en Twitch", "Create a Twitch clip"),
             Order::Record(true) => tr("Empezar a grabar", "Start recording"),
             Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
             Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
@@ -2790,7 +2890,7 @@ fn mouse_button_name(button: i64) -> String {
 
 /// Lo que puede hacer un botón del ratón. Emitir y grabar se quedan fuera: un
 /// clic sin querer no debe cortar un directo.
-fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
+pub(super) fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
     let mut out = vec![
         (tr("Escena siguiente", "Next scene").to_string(), MouseAction::NextScene),
         (tr("Escena anterior", "Previous scene").into(), MouseAction::PreviousScene),
@@ -2806,6 +2906,7 @@ fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
         ),
         (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), MouseAction::ClearChatHighlight),
         (tr("Guardar la repetición", "Save the replay").into(), MouseAction::SaveReplay),
+        (tr("Crear un clip en Twitch", "Create a Twitch clip").into(), MouseAction::TwitchClip),
         (tr("Pasar la escena al directo (modo estudio)", "Put the scene on air (studio mode)").into(), MouseAction::GoOnAir),
     ]);
     out

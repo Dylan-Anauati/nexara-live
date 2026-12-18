@@ -30,8 +30,9 @@ pub(super) struct AlertQueue {
     _timer: Option<Task<()>>,
 }
 
-fn event_of(entry: &Entry) -> TwitchAlertEvent {
-    match entry.kind {
+/// Los canjes no tienen alerta: cada uno hace lo que se haya elegido.
+fn event_of(entry: &Entry) -> Option<TwitchAlertEvent> {
+    Some(match entry.kind {
         Kind::Follow => TwitchAlertEvent::Follow,
         Kind::Subscription => TwitchAlertEvent::Subscription,
         Kind::Resubscription => TwitchAlertEvent::Resubscription,
@@ -43,14 +44,15 @@ fn event_of(entry: &Entry) -> TwitchAlertEvent {
             _ => TwitchAlertEvent::Money,
         },
         Kind::Raid => TwitchAlertEvent::Raid,
-    }
+        Kind::Reward => return None,
+    })
 }
 
 /// La alerta de algo que ha llegado a «Actividad», con los textos de `style`.
 pub fn activity_alert(style: &TwitchAlertStyle, entry: &Entry, key: u64) -> TwitchAlert {
     /// Una imagen mayor no es para una alerta.
     const MAX_IMAGE: u64 = 20 * 1024 * 1024;
-    let event = event_of(entry);
+    let event = event_of(entry).unwrap_or(TwitchAlertEvent::Follow);
     let look = style.look(event);
     // Una donación no viene de ninguna plataforma.
     let platform = if entry.platform == Platform::Custom { "" } else { entry.platform.label() };
@@ -107,7 +109,7 @@ impl Chat {
     fn queue_activity(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
         let styles = self.alert_styles(cx);
         for entry in entries {
-            let event = event_of(entry);
+            let Some(event) = event_of(entry) else { continue };
             let Some(style) = styles.iter().find(|style| style.everywhere && style.shows(event)) else { continue };
             if self.twitch_alerts.pending.len() >= MAX_QUEUED {
                 break;

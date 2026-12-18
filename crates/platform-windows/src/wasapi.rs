@@ -117,6 +117,13 @@ pub fn audio_apps() -> Result<Vec<String>> {
     Ok(names.into_iter().collect())
 }
 
+/// Processes this one started whose executable is `exe`.
+pub fn own_children(exe: &str) -> Result<Vec<u32>> {
+    let own = unsafe { GetCurrentProcessId() };
+    let is_child = |p: &Process| p.parent == own && p.exe.eq_ignore_ascii_case(exe);
+    Ok(processes()?.iter().filter(|(_, p)| is_child(p)).map(|(pid, _)| *pid).collect())
+}
+
 /// Launchers: what they start is another program, not part of them.
 const LAUNCHERS: [&str; 8] = [
     "steam.exe",

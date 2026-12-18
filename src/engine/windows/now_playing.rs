@@ -259,7 +259,7 @@ fn bar_height(bar: usize, step: u32) -> f32 {
     0.2 + 0.8 * (wave * 0.5 + 0.5)
 }
 
-fn font(design: CountdownFont, size: f32, weight: i32) -> Font {
+pub(super) fn font(design: CountdownFont, size: f32, weight: i32) -> Font {
     let family = match design {
         CountdownFont::System => "Segoe UI",
         CountdownFont::Rounded => "Segoe UI Variable Display",
@@ -271,7 +271,7 @@ fn font(design: CountdownFont, size: f32, weight: i32) -> Font {
 }
 
 /// `text`, acortado con «…» si no cabe.
-fn fitted(text: &str, font: &Font, rgb: u32, max: f32) -> Option<Block> {
+pub(super) fn fitted(text: &str, font: &Font, rgb: u32, max: f32) -> Option<Block> {
     let whole = block(text, font, rgb)?;
     if whole.w <= max {
         return Some(whole);
@@ -293,7 +293,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     })
 }
 
-fn raster(image: Image) -> Arc<Raster> {
+pub(super) fn raster(image: Image) -> Arc<Raster> {
     Arc::new(Raster { width: image.width as usize, height: image.height as usize, data: image.data })
 }
 

@@ -49,6 +49,8 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 - **Test mode**: Twitch receives the stream (Enhanced Broadcasting included) but doesn't publish it or notify followers. Check the result in Twitch Inspector.
 - Chat moderation commands (`/ban`, `/slow`, `/raid`…) autocomplete as you type.
 
+Once reconnected with the new permissions, **Polls, rewards…** (Controls) opens the Twitch tools: polls, predictions, channel point rewards (each one can read its message aloud or run an app action), clips with the link copied, and the next ads with a 5-minute snooze. Polls, predictions and rewards need a Twitch Affiliate or Partner channel.
+
 ## YouTube
 
 **Connect to YouTube** (Settings → Stream → YouTube) signs in with your Google account, fills in the server and key, and adds the live chat to the side panel while a stream is live.
@@ -63,7 +65,8 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 - **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
-- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured.
+- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Its sound goes to the stream and the recordings; turn it off per source (Windows).
+- **Goal**: a bar that fills with followers, subs or donations.
 - **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General. Windows can't keep its notifications out of a capture, so there the same row opens the Do not disturb settings: turn it on before you go live.
 
 ## Recording
@@ -77,6 +80,10 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 - **Pre-flight checks** warn about a muted or silent mic, a black source or a destination without a key.
 - **Controls → Resync audio and video** flushes the send queues and restarts from a keyframe.
 - The status bar shows GPU usage and whether compositing and encoding really run on the GPU and hardware. Click it for details and one-click fixes.
+
+## Backup (Windows)
+
+**Settings → General → Backup** saves scenes, images, alerts, transitions, the bot, points and history to one `.nexaralive` file, without keys or accounts, and restores it here or on another PC. The same place imports your OBS Studio setup.
 
 ## Importing from OBS
 

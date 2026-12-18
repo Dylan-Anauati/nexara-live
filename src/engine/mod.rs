@@ -103,6 +103,16 @@ pub fn start_app_audio(apart: &[String], mixer: &Arc<audio::Mixer>) -> Option<Ar
     None
 }
 
+/// Lo que suena en las páginas web de las escenas.
+pub fn start_page_audio(mixer: &Arc<audio::Mixer>) -> Option<Arc<dyn Any + Send + Sync>> {
+    #[cfg(windows)]
+    if !cfg!(test) {
+        return Some(Arc::new(devices::PageAudio::start(mixer)));
+    }
+    let _ = mixer;
+    None
+}
+
 /// Programas que suenan (o están en pausa), para elegir el de la música.
 pub fn list_audio_apps() -> Vec<String> {
     #[cfg(windows)]

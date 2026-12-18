@@ -1,7 +1,7 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
-use crate::config::{AppVolume, AudioSettings, MicEffects};
+use crate::config::{AppVolume, AudioSettings, DUCK_ALL, MicEffects};
 use super::mic_effects::MicChain;
 use super::voice::{ClipDetector, Denoiser, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
@@ -692,6 +692,74 @@ struct Apart {
     on: bool,
     music: String,
     volumes: Vec<AppVolume>,
+    /// Lo que baja al hablar (ver `AudioSettings::duck_app`) y a cuánto.
+    duck: String,
+    duck_to: f32,
+}
+
+impl Apart {
+    fn ducks(&self, exe: Option<&str>) -> bool {
+        self.duck == DUCK_ALL || (!self.duck.is_empty() && exe.is_some_and(|exe| exe.eq_ignore_ascii_case(&self.duck)))
+    }
+
+    /// ¿Se oyen los programas uno a uno?
+    fn split(&self) -> bool {
+        self.on && (!self.volumes.is_empty() || (!self.duck.is_empty() && self.duck != DUCK_ALL))
+    }
+}
+
+/// Nivel (RMS) con el que el micrófono cuenta como voz: -40 dBFS.
+const TALKING: f32 = 0.01;
+/// Bloques seguidos con voz antes de bajar: una tecla o un clic no bastan.
+const TALKING_BLOCKS: u32 = 3;
+/// Bloques en silencio antes de volver a subir (≈0,8 s): las pausas entre frases.
+const QUIET_BLOCKS: u32 = 38;
+
+/// Baja la música mientras se habla y la devuelve después, sin saltos.
+struct Ducker {
+    gain: f32,
+    talking: u32,
+    hold: u32,
+}
+
+impl Default for Ducker {
+    fn default() -> Self {
+        Self { gain: 1.0, talking: 0, hold: 0 }
+    }
+}
+
+impl Ducker {
+    /// El volumen al empezar y al acabar este bloque, con lo que trae el micrófono.
+    fn next(&mut self, mic: &[f32], to: f32) -> (f32, f32) {
+        let energy: f32 = mic.iter().map(|s| s * s).sum();
+        if (energy / mic.len().max(1) as f32).sqrt() >= TALKING {
+            self.talking += 1;
+        } else {
+            self.talking = 0;
+        }
+        if self.talking >= TALKING_BLOCKS {
+            self.hold = QUIET_BLOCKS;
+        } else {
+            self.hold = self.hold.saturating_sub(1);
+        }
+        let from = self.gain;
+        // Baja en unos 0,15 s y sube en cerca de 1 s.
+        let (target, step) = if self.hold > 0 { (to, 0.35) } else { (1.0, 0.07) };
+        self.gain += (target - self.gain) * step;
+        if (self.gain - target).abs() < 0.002 {
+            self.gain = target;
+        }
+        (from, self.gain)
+    }
+}
+
+/// Suma `part` a `out` con el volumen pasando de `from` a `to`.
+fn add_faded(out: &mut [f32], part: &[f32], (from, to): (f32, f32)) {
+    let frames = (part.len() / CHANNELS).max(1) as f32;
+    for (i, (out, part)) in out.chunks_exact_mut(CHANNELS).zip(part.chunks_exact(CHANNELS)).enumerate() {
+        let gain = from + (to - from) * (i + 1) as f32 / frames;
+        out.iter_mut().zip(part).for_each(|(o, s)| *o += s * gain);
+    }
 }
 
 struct Encoding {
@@ -812,6 +880,7 @@ pub struct Mixer {
     /// Los programas del equipo, uno por entrada, mientras haga falta separarlos.
     apps: Mutex<Vec<AppInput>>,
     apart: Mutex<Apart>,
+    ducker: Mutex<Ducker>,
     /// A 48 kHz (la primera) y, si algún destino lo pide, a otra frecuencia o
     /// sin la música.
     encodings: Mutex<Vec<Encoding>>,
@@ -832,6 +901,7 @@ impl Mixer {
             media: Mutex::default(),
             apps: Mutex::default(),
             apart: Mutex::default(),
+            ducker: Mutex::default(),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             other_limiters: Default::default(),
@@ -906,8 +976,24 @@ impl Mixer {
         });
         // Siempre, aunque suenen los programas por separado: da su nivel y está
         // listo para volver a él sin cortes.
-        self.system.mix_into(&mut system, block_time);
         let apart = self.apart.lock();
+        let fade = if apart.duck.is_empty() {
+            *self.ducker.lock() = Ducker::default();
+            (1.0, 1.0)
+        } else {
+            self.ducker.lock().next(&mic, apart.duck_to)
+        };
+        let mut part = silence();
+        let mut add = |input: &AudioInput, out: &mut [f32], ducks: bool| {
+            if ducks && fade != (1.0, 1.0) {
+                part.fill(0.0);
+                input.mix_into(&mut part, block_time);
+                add_faded(out, &part, fade);
+            } else {
+                input.mix_into(out, block_time);
+            }
+        };
+        add(&self.system, &mut system, apart.ducks(None));
         let (volume, muted) = (load_f32(&self.system.volume), self.system.muted.load(Ordering::Relaxed));
         self.apps.lock().retain(|app| {
             let Some(input) = app.input.upgrade() else { return false };
@@ -915,7 +1001,7 @@ impl Mixer {
             input.set_volume(volume * own.map_or(1.0, |v| v.volume));
             input.set_muted(muted || own.is_some_and(|v| v.muted));
             let is_music = app.exe.as_ref().is_some_and(|exe| exe.eq_ignore_ascii_case(&apart.music));
-            input.mix_into(if is_music { &mut music } else { &mut apps }, block_time);
+            add(&input, if is_music { &mut music } else { &mut apps }, apart.ducks(app.exe.as_deref()));
             true
         });
         let sum = |out: &mut [f32], parts: &[&[f32]]| {
@@ -924,8 +1010,7 @@ impl Mixer {
                 out.iter_mut().zip(*part).for_each(|(o, s)| *o += s);
             }
         };
-        let own_volumes = apart.on && !apart.volumes.is_empty();
-        if own_volumes {
+        if apart.split() {
             sum(mix, &[&mic, &media, &apps, &music]);
         } else {
             sum(mix, &[&mic, &media, &system]);
@@ -987,7 +1072,13 @@ impl Mixer {
 
     /// `on`: los programas se están capturando por separado.
     pub fn set_apart(&self, on: bool, audio: &AudioSettings) {
-        *self.apart.lock() = Apart { on, music: audio.music_app.clone(), volumes: audio.app_volumes.clone() };
+        *self.apart.lock() = Apart {
+            on,
+            music: audio.music_app.clone(),
+            volumes: audio.app_volumes.clone(),
+            duck: audio.duck_app.clone(),
+            duck_to: audio.duck_to,
+        };
     }
 
     /// ¿Alguna mezcla en marcha necesita la música aparte?
@@ -1093,6 +1184,60 @@ mod tests {
         let high = if cfg!(windows) { 440..600 } else { 520..800 };
         assert!((180..330).contains(&avg_low), "96 kbps → {avg_low} bytes");
         assert!(high.contains(&avg_high), "256 kbps → {avg_high} bytes");
+    }
+
+    #[test]
+    fn the_music_goes_down_while_you_talk_and_comes_back() {
+        let (voice, quiet) = (vec![0.1; BLOCK_FRAMES * CHANNELS], vec![0.0005; BLOCK_FRAMES * CHANNELS]);
+        let mut ducker = Ducker::default();
+        // Una tecla: un solo bloque.
+        ducker.next(&voice, 0.2);
+        assert_eq!(ducker.next(&quiet, 0.2), (1.0, 1.0));
+        let mut last = 1.0;
+        for _ in 0..30 {
+            let (from, to) = ducker.next(&voice, 0.2);
+            assert!(from == last && to <= from, "sin saltos");
+            last = to;
+        }
+        assert_eq!(last, 0.2);
+        // Una pausa corta no la sube; una larga, sí.
+        for _ in 0..20 {
+            assert_eq!(ducker.next(&quiet, 0.2).1, 0.2);
+        }
+        for _ in 0..150 {
+            last = ducker.next(&quiet, 0.2).1;
+        }
+        assert_eq!(last, 1.0);
+        let mut out = vec![1.0; 8];
+        add_faded(&mut out, &[1.0; 8], (1.0, 0.0));
+        assert_eq!(out, [1.75, 1.75, 1.5, 1.5, 1.25, 1.25, 1.0, 1.0]);
+    }
+
+    /// Sólo baja el programa elegido, también en la mezcla principal.
+    #[test]
+    fn only_the_chosen_program_goes_down() {
+        let heard = |duck: &str| {
+            let mixer = Mixer::idle(AudioInput::default());
+            let audio = AudioSettings { duck_app: duck.into(), duck_to: 0.0, ..AudioSettings::default() };
+            mixer.set_apart(duck != DUCK_ALL, &audio);
+            let (song, game) = (Arc::new(AudioInput::default()), Arc::new(AudioInput::default()));
+            mixer.add_app(&song, Some("Spotify.exe".into()));
+            mixer.add_app(&game, None);
+            let start = Instant::now();
+            let mut mix = vec![0.0; BLOCK_FRAMES * CHANNELS];
+            for i in 0..60u64 {
+                let at = start + sample_duration(i as usize * BLOCK_FRAMES);
+                // Voz en el izquierdo y programas en el derecho, para separarlos al medir.
+                for (input, level) in [(&*mixer.mic, [0.1, 0.0]), (&*song, [0.0, 0.2]), (&*game, [0.0, 0.05]), (&*mixer.system, [0.0, 0.25])] {
+                    let block: Vec<f32> = (0..BLOCK_FRAMES).flat_map(|_| level).collect();
+                    input.push_interleaved(&block, CHANNELS, Some(at));
+                }
+                mixer.compose(&mut mix, &[], at, false);
+            }
+            mix[mix.len() - 1]
+        };
+        assert!((heard("spotify.exe") - 0.05).abs() < 0.005, "{}", heard("spotify.exe"));
+        assert!(heard(DUCK_ALL).abs() < 0.005);
     }
 
     #[test]

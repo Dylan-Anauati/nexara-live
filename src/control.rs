@@ -28,6 +28,7 @@ pub enum Order {
     System,
     Countdowns,
     Replay,
+    TwitchClip,
     Record(bool),
     Stream(bool),
     /// Sólo contesta cómo está todo.
@@ -39,7 +40,7 @@ pub type Request = (Order, SyncSender<Option<String>>);
 
 impl Order {
     /// Las que no dependen de las escenas, con su dirección.
-    pub const PATHS: [(&str, Order); 12] = [
+    pub const PATHS: [(&str, Order); 13] = [
         ("escena-siguiente", Order::NextScene),
         ("escena-anterior", Order::PreviousScene),
         ("al-aire", Order::OnAir),
@@ -47,6 +48,7 @@ impl Order {
         ("sonido", Order::System),
         ("cuentas-atras", Order::Countdowns),
         ("repeticion", Order::Replay),
+        ("clip", Order::TwitchClip),
         ("grabar/iniciar", Order::Record(true)),
         ("grabar/detener", Order::Record(false)),
         ("directo/iniciar", Order::Stream(true)),

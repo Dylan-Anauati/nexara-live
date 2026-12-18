@@ -181,6 +181,7 @@ fn add(stream: &mut Stream, entry: &Entry) {
         Kind::Subscription | Kind::Resubscription => stream.subs += count,
         Kind::Gift => stream.gifts += count,
         Kind::Raid => stream.raids += count,
+        Kind::Reward => {}
         Kind::Money => {
             if let Some((amount, currency)) = &entry.money {
                 stream.paid(*amount, currency);

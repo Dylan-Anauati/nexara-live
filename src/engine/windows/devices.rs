@@ -344,6 +344,54 @@ impl Drop for AppAudio {
     }
 }
 
+/// What the browser sources play. They run in this program's own WebView2
+/// process, which the system audio leaves out, so nothing is heard twice.
+pub struct PageAudio {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PageAudio {
+    pub fn start(mixer: &Arc<Mixer>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let mixer = mixer.clone();
+        let spawned = std::thread::Builder::new().name("nexara-page-audio".into()).spawn(move || {
+            let mut running: HashMap<u32, AppCapture> = HashMap::new();
+            while !flag.load(Ordering::Relaxed) {
+                // The process starts with the first page and can be replaced.
+                let wanted = wasapi::own_children("msedgewebview2.exe").unwrap_or_default();
+                running.retain(|pid, _| wanted.contains(pid));
+                for pid in wanted {
+                    if running.contains_key(&pid) {
+                        continue;
+                    }
+                    let (input, stop) = (Arc::new(AudioInput::default()), Arc::new(AtomicBool::new(false)));
+                    mixer.add_input(&input);
+                    let cancel = stop.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("nexara-page-audio".into())
+                        .spawn(move || run_loopback("Web page audio", || Stream::process(pid), input, cancel));
+                    match spawned {
+                        Ok(_) => drop(running.insert(pid, AppCapture(stop))),
+                        Err(e) => log::error!("Could not start a page audio thread: {e}"),
+                    }
+                }
+                sleep_unless(&flag, APPS_POLL);
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("Could not start the page audio thread: {e}");
+        }
+        Self { cancelled }
+    }
+}
+
+impl Drop for PageAudio {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Stops a program's capture when it is no longer wanted.
 struct AppCapture(Arc<AtomicBool>);
 
