@@ -368,7 +368,7 @@ fn bind_keys(cx: &mut App) {
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     // Sin forma de instalar versiones nuevas, «Buscar actualizaciones» siempre diría que no hay.
-    let check_updates = crate::update::updates_itself()
+    let check_updates = crate::update::announces()
         .then(|| MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates));
     cx.set_menus([
         Menu::new("NEXARA LIVE").items(

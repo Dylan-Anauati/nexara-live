@@ -1401,6 +1401,18 @@ impl MainView {
     }
 
     /// Ajustes → General: buscar versiones nuevas de la app.
+    /// Guarda el informe para pedir ayuda y lo enseña en su carpeta.
+    pub fn create_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = match crate::report::create(&self.config) {
+            Ok(path) => {
+                cx.reveal_path(&path);
+                Notification::success(tr("El informe está en tu escritorio.", "The report is on your desktop."))
+            }
+            Err(e) => Notification::warning(format!("{e}")).title(tr("No se pudo crear el informe", "Couldn't create the report")),
+        };
+        window.push_notification(note, cx);
+    }
+
     pub fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.check_updates = on;
         self.updater.update(cx, |u, cx| u.set_auto(on, cx));

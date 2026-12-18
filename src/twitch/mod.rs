@@ -23,9 +23,10 @@ pub fn built_in() -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
-/// El Client ID integrado o, si no hay, el pegado en Ajustes.
+/// El Client ID pegado en Ajustes o, si no hay, el integrado. En ese orden: la
+/// sesión de quien ya usaba el suyo sólo vale con él.
 pub fn client_id(saved: &str) -> Option<String> {
-    built_in().or_else(|| Some(saved.trim().to_string()).filter(|id| !id.is_empty()))
+    Some(saved.trim().to_string()).filter(|id| !id.is_empty()).or_else(built_in)
 }
 
 #[cfg(test)]

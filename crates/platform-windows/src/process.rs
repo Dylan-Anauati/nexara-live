@@ -273,6 +273,15 @@ pub fn phys_footprint() -> Option<u64> {
     Some(counters.WorkingSetSize as u64)
 }
 
+/// Whether the app runs from a package (Microsoft Store), which Windows updates.
+pub fn is_packaged() -> bool {
+    use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    let mut length = 0;
+    // SAFETY: without a buffer it only says how long the name is.
+    unsafe { GetCurrentPackageFullName(&mut length, None) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
 /// Text value of a macOS `sysctl` key. Windows equivalents are answered where they exist.
 pub fn sysctl_string(name: &str) -> Option<String> {
     match name {

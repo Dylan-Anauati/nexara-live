@@ -151,7 +151,7 @@ struct GitHubAsset {
 
 /// La última versión publicada, si es más nueva que `current`.
 pub fn check(current: &Version) -> Result<Option<Release>> {
-    if !updates_itself() {
+    if !announces() {
         return Ok(None);
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
@@ -169,6 +169,19 @@ pub fn check(current: &Version) -> Result<Option<Release>> {
 pub fn updates_itself() -> bool {
     cfg!(target_os = "macos") || (cfg!(windows) && !WINDOWS_PUBLISHER.is_empty())
 }
+
+/// Si avisa de que hay una versión nueva, aunque haya que bajarla a mano. La de
+/// la Microsoft Store no: la actualiza Windows.
+pub fn announces() -> bool {
+    #[cfg(windows)]
+    let by_hand = !::platform::process::is_packaged();
+    #[cfg(not(windows))]
+    let by_hand = false;
+    updates_itself() || by_hand
+}
+
+/// La página de donde se baja a mano.
+pub const DOWNLOAD_PAGE: &str = "https://www.nexara.lat/live";
 
 /// El zip de la release para este sistema.
 fn zip_name(version: &Version) -> String {
