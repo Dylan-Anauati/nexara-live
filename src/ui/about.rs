@@ -60,6 +60,8 @@ fn body(cx: &App) -> Div {
                 .gap_1()
                 .flex_wrap()
                 .justify_center()
+                // El código de esta versión: quien la instala de la Store no ve el que va en el paquete.
+                .child(link("about-code", tr("Código fuente", "Source code"), format!("https://github.com/{}", crate::update::REPO)))
                 .child(link("about-source", tr("Proyecto original", "Original project"), REPO.into()))
                 .child(link("about-license", tr("Licencia", "License"), format!("{REPO}/blob/main/LICENSE")))
                 .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{REPO}/blob/main/NOTICE.md")))

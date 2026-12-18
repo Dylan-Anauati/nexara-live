@@ -22,6 +22,7 @@ mod followers;
 mod kick;
 mod logging;
 mod obs_import;
+mod sealed;
 mod selftest;
 mod speech;
 mod tips;

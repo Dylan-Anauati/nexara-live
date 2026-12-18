@@ -21,6 +21,7 @@ pub mod mf;
 pub mod ml;
 pub mod now_playing;
 pub mod process;
+pub mod secret;
 pub mod sound;
 pub mod speech;
 pub mod text;
