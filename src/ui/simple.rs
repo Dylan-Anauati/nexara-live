@@ -113,7 +113,7 @@ fn options(slot: Slot, screens: &[DisplayInfo], cameras: &[DeviceInfo], current:
     }
 }
 
-fn source_menu(main: &Entity<MainView>, m: &MainView, slot: Slot) -> impl IntoElement {
+pub(super) fn source_menu(main: &Entity<MainView>, m: &MainView, slot: Slot) -> impl IntoElement {
     let current = slot.find(m.config.active_scene()).map(|s| s.kind.clone());
     let options = options(slot, &m.screens, &m.cameras, current.as_ref());
     let label = match (&current, options.iter().find(|(_, _, chosen)| *chosen)) {
@@ -145,7 +145,7 @@ fn source_menu(main: &Entity<MainView>, m: &MainView, slot: Slot) -> impl IntoEl
     )
 }
 
-fn row(icon: Icon, name: &'static str, control: impl IntoElement, cx: &App) -> Div {
+pub(super) fn row(icon: Icon, name: &'static str, control: impl IntoElement, cx: &App) -> Div {
     h_flex()
         .flex_none()
         .min_h(px(34.))

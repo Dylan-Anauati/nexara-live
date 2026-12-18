@@ -206,6 +206,7 @@ pub struct MainView {
     pub streams: Entity<super::streams::Streams>,
     /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
     pub values: super::bot::Values,
+    pub twitch_live: Entity<super::twitch_live::TwitchLive>,
     /// Modo estudio: la escena que sale, tal como estaba al pasarla al directo.
     pub on_air: Option<Scene>,
     /// Control externo: el servidor, si está activado, y por dónde llegan sus órdenes.
@@ -317,6 +318,7 @@ impl MainView {
         let activity = cx.new(|_| Activity::new());
         chat.update(cx, |c, cx| c.watch_activity(&activity, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone(), activity.clone()));
+        let twitch_live = cx.new(|cx| super::twitch_live::TwitchLive::new(weak.clone(), activity.clone(), cx));
         let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone(), activity.clone()));
         let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
         let kick_account = cx.new(|_| KickAccount::new(weak.clone()));
@@ -373,6 +375,7 @@ impl MainView {
             chat,
             activity,
             twitch,
+            twitch_live,
             youtube,
             kick,
             kick_account,
@@ -995,8 +998,10 @@ impl MainView {
         let filled = |scene: &Scene| {
             let mut scene = scene.clone();
             for source in &mut scene.sources {
-                if let SourceKind::Text { text, .. } = &mut source.kind {
-                    *text = self.values.fill(text);
+                match &mut source.kind {
+                    SourceKind::Text { text, .. } => *text = self.values.fill(text),
+                    SourceKind::Goal(style) => style.now = self.values.goal(style),
+                    _ => {}
                 }
             }
             scene
@@ -1053,10 +1058,38 @@ impl MainView {
 
     pub fn set_values(&mut self, values: super::bot::Values, cx: &mut Context<Self>) {
         self.values = values;
-        let shown = |s: &Source| matches!(&s.kind, SourceKind::Text { text, .. } if text.contains('{'));
+        let shown = |s: &Source| match &s.kind {
+            SourceKind::Text { text, .. } => text.contains('{'),
+            SourceKind::Goal(_) => true,
+            _ => false,
+        };
         if self.config.active_scene().sources.iter().chain(self.on_air.iter().flat_map(|s| &s.sources)).any(shown) {
             self.show_scene();
         }
+        cx.notify();
+    }
+
+    /// Suma lo que llega a las metas que siguen de un directo a otro. No es una
+    /// edición: no deja paso de deshacer, ni deshacer lo descuenta.
+    pub fn add_to_goals(&mut self, entries: &[super::activity::Entry], cx: &mut Context<Self>) {
+        let add = |source: &mut Source| match &mut source.kind {
+            SourceKind::Goal(style) => {
+                let amount = entries.iter().map(|e| super::bot::counts_for(style, e)).sum();
+                style.add(amount)
+            }
+            _ => false,
+        };
+        let changed = self.config.scenes.iter_mut().flat_map(|s| &mut s.sources).fold(false, |changed, s| add(s) | changed);
+        if !changed {
+            return;
+        }
+        if let Some(on_air) = &mut self.on_air {
+            on_air.sources.iter_mut().for_each(|s| _ = add(s));
+        }
+        self.history.patch(add);
+        self.engine.set_scenes(&self.config.scenes);
+        self.show_scene();
+        self.dirty = true;
         cx.notify();
     }
 
@@ -1415,6 +1448,7 @@ impl MainView {
             }
             MouseAction::ToggleCountdowns => self.toggle_countdowns(cx),
             MouseAction::SaveReplay => self.save_replay(cx),
+            MouseAction::TwitchClip => self.twitch_live.clone().update(cx, |t, cx| t.clip(cx)),
             MouseAction::GoOnAir => self.go_on_air(cx),
             MouseAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
@@ -2158,6 +2192,7 @@ impl MainView {
             Order::System => self.run_mouse_action(MouseAction::ToggleSystemAudio, cx),
             Order::Countdowns => self.run_mouse_action(MouseAction::ToggleCountdowns, cx),
             Order::Replay => self.run_mouse_action(MouseAction::SaveReplay, cx),
+            Order::TwitchClip => self.run_mouse_action(MouseAction::TwitchClip, cx),
             Order::Record(on) => {
                 if on != self.engine.is_recording() {
                     self.toggle_record(window, cx);
@@ -2371,11 +2406,19 @@ impl Shell {
         App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), None, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
-        main.update(cx, |m, _| m.window = Some(handle));
+        main.update(cx, |m, _| {
+            m.window = Some(handle);
+            // Los textos y las metas se rellenan aquí: el motor los recibió sin hacer.
+            m.show_scene();
+        });
         // Los paneles que quedaron fuera la última vez, cuando ya exista esta ventana.
         let shell = cx.weak_entity();
+        let guide = main.read(cx).config.ui.guide.then(|| main.clone());
         cx.defer(move |cx| {
             shell.update(cx, |s, cx| s.sync_floats(cx)).ok();
+            if let Some(main) = guide {
+                let _ = handle.update(cx, |_, window, cx| super::guide::open(&main, window, cx));
+            }
         });
         let _subs = vec![
             cx.observe(&main, |this: &mut Self, main, cx| {
@@ -4578,6 +4621,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::TwitchAlerts(style) if style.everywhere => AppIcon::Sparkles.icon(),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
         SourceKind::NowPlaying(_) => Icon::default().path("midulive/music.svg"),
+        SourceKind::Goal(_) => AppIcon::Target.icon(),
     }
 }
 
@@ -4671,7 +4715,9 @@ impl Dock {
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
-                    .when(cfg!(windows), |menu| menu.item(song))
+                    .when(cfg!(windows), |menu| {
+                        menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal))
+                    })
                     .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );
@@ -5499,6 +5545,47 @@ impl Dock {
                             })),
                     )
             )
+            .when(m.twitch.read(cx).user.is_some(), |body| {
+                let live = m.twitch_live.read(cx);
+                let tools = Button::new("twitch-tools")
+                    .outline()
+                    .small()
+                    .w_full()
+                    .icon(super::twitch_glyph())
+                    .label(tr("Encuestas, canjes…", "Polls, rewards…"))
+                    .tooltip(tr("Encuestas, predicciones, canjes, clips y anuncios de Twitch", "Twitch polls, predictions, rewards, clips and ads"))
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| super::twitch_live::open(m, window, cx)));
+                let clip = Button::new("clip-now").outline().small().label("Clip").tooltip(tr(
+                    "Crea un clip en Twitch y copia su enlace",
+                    "Creates a Twitch clip and copies its link",
+                ));
+                let ad = live.next_ad().filter(|_| streaming).map(|left| {
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(if left <= 60 { palette::warn() } else { theme.muted_foreground })
+                        .child(div().flex_1().child(trf!("Anuncios en {}:{:02}", "Ads in {}:{:02}", left / 60, left % 60)))
+                        .child(
+                            Button::new("ad-snooze")
+                                .ghost()
+                                .xsmall()
+                                .disabled(!live.can_snooze())
+                                .label(tr("Posponer", "Snooze"))
+                                .on_click(on(main, |m, _: &ClickEvent, _, cx| m.twitch_live.clone().update(cx, |t, cx| t.snooze(cx)))),
+                        )
+                });
+                body.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().debug_selector(|| "twitch-tools-open".into()).child(tools))
+                        .when(streaming, |el| {
+                            el.child(clip.on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::TwitchClip, cx))))
+                        }),
+                )
+                .children(ad)
+            })
             .when(m.config.output.replay_secs > 0 && (streaming || recording), |body| {
                 let replay = Button::new("save-replay")
                     .w_full()

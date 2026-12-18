@@ -147,6 +147,28 @@ fn wide_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
+/// The display whose monitor has this device interface name
+/// (`\\?\DISPLAY#SAM0F9C#...`), the id OBS and others save.
+pub fn display_of_monitor(interface: &str) -> Option<Display> {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    /// `EDD_GET_DEVICE_INTERFACE_NAME`.
+    const INTERFACE_NAME: u32 = 1;
+    displays().into_iter().find(|display| {
+        let adapter: Vec<u16> = display.name.encode_utf16().chain(Some(0)).collect();
+        (0..8).any(|ix| {
+            let mut device = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `adapter` is NUL-terminated and `device` has its size set.
+            let found = unsafe {
+                EnumDisplayDevicesW(windows::core::PCWSTR(adapter.as_ptr()), ix, &mut device, INTERFACE_NAME)
+            };
+            found.as_bool() && wide_to_string(&device.DeviceID).eq_ignore_ascii_case(interface)
+        })
+    })
+}
+
 pub fn displays() -> Vec<Display> {
     monitors().into_iter().map(|(_, display)| display).collect()
 }

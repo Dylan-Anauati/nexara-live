@@ -18,7 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2CompositionController, ICoreWebView2Controller,
+    ICoreWebView2, ICoreWebView2_8, ICoreWebView2CompositionController, ICoreWebView2Controller,
     ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Environment,
     ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions,
 };
@@ -45,10 +45,11 @@ use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
 use crate::capture::Session;
 
-/// Chromium flags that keep an invisible page drawing at full rate.
+/// Chromium flags that keep an invisible page drawing at full rate, and let it
+/// play sound without a click (nobody can click on an overlay).
 const BROWSER_ARGUMENTS: &str = "--disable-features=CalculateNativeWinOcclusion \
     --disable-background-timer-throttling --disable-renderer-backgrounding \
-    --disable-backgrounding-occluded-windows";
+    --disable-backgrounding-occluded-windows --autoplay-policy=no-user-gesture-required";
 
 const NAVIGATING: u8 = 0;
 const LOADED: u8 = 1;
@@ -263,6 +264,16 @@ impl WebPage {
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = self.controller.SetIsVisible(visible);
+        }
+    }
+
+    /// Silences the page, or lets it sound.
+    pub fn set_muted(&self, muted: bool) {
+        match self.webview.cast::<ICoreWebView2_8>() {
+            Ok(webview) => unsafe {
+                let _ = webview.SetIsMuted(muted);
+            },
+            Err(e) => log::warn!("This WebView2 can't mute pages: {e}"),
         }
     }
 

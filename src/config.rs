@@ -780,7 +780,14 @@ pub struct AudioSettings {
     pub music_app: String,
     /// Programas con su propio volumen. Vacío: todos al del sistema.
     pub app_volumes: Vec<AppVolume>,
+    /// Lo que baja solo mientras hablas: un ejecutable o `DUCK_ALL`. Vacío: nada.
+    pub duck_app: String,
+    /// A qué parte de su volumen baja (0-1).
+    pub duck_to: f32,
 }
+
+/// «Todo el sonido del equipo» en `AudioSettings::duck_app`.
+pub const DUCK_ALL: &str = "*";
 
 /// Efectos del micrófono; de fábrica, ninguno.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -869,10 +876,21 @@ pub struct AppVolume {
 }
 
 impl AudioSettings {
+    /// ¿Baja un solo programa al hablar?
+    pub fn ducks_one(&self) -> bool {
+        !self.duck_app.is_empty() && self.duck_app != DUCK_ALL
+    }
+
+    /// ¿Hace falta separar los programas para oírlos como se pide?
+    pub fn splits_apps(&self) -> bool {
+        !self.app_volumes.is_empty() || self.ducks_one()
+    }
+
     /// Los programas que hay que capturar por separado.
     pub fn apart(&self) -> Vec<String> {
         let mut apps: Vec<String> = Vec::new();
-        for app in std::iter::once(&self.music_app).chain(self.app_volumes.iter().map(|v| &v.app)) {
+        let ducked = self.ducks_one().then_some(&self.duck_app);
+        for app in std::iter::once(&self.music_app).chain(self.app_volumes.iter().map(|v| &v.app)).chain(ducked) {
             if !app.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
                 apps.push(app.clone());
             }
@@ -899,6 +917,8 @@ impl Default for AudioSettings {
             system_muted: false,
             music_app: String::new(),
             app_volumes: Vec::new(),
+            duck_app: String::new(),
+            duck_to: 0.25,
         }
     }
 }
@@ -1201,6 +1221,8 @@ pub enum SourceKind {
     TwitchAlerts(TwitchAlertStyle),
     /// «Canción»: lo que suena en el equipo.
     NowPlaying(SongStyle),
+    /// «Meta»: una barra que avanza con los seguidores, los subs o las donaciones.
+    Goal(GoalStyle),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1215,6 +1237,8 @@ pub struct BrowserSource {
     pub fps: u32,
     /// CSS que se inyecta en la página (fondo transparente por defecto).
     pub css: String,
+    /// Lo que suena en la página se oye en el directo y en las grabaciones.
+    pub sound: bool,
 }
 
 pub const BROWSER_DEFAULT_CSS: &str = "body { background-color: rgba(0, 0, 0, 0); margin: 0 auto; overflow: hidden; }";
@@ -1222,7 +1246,7 @@ pub const BROWSER_FPS: [u32; 5] = [10, 15, 24, 30, 60];
 
 impl Default for BrowserSource {
     fn default() -> Self {
-        Self { url: String::new(), width: 1920, height: 1080, fps: 30, css: BROWSER_DEFAULT_CSS.into() }
+        Self { url: String::new(), width: 1920, height: 1080, fps: 30, css: BROWSER_DEFAULT_CSS.into(), sound: true }
     }
 }
 
@@ -2071,6 +2095,150 @@ impl SongStyle {
     }
 }
 
+/// Qué cuenta una meta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalKind {
+    #[default]
+    Followers,
+    /// Suscripciones, también las regaladas.
+    Subs,
+    /// Las donaciones en [`GoalStyle::currency`].
+    Money,
+}
+
+impl GoalKind {
+    pub const ALL: [Self; 3] = [Self::Followers, Self::Subs, Self::Money];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Followers => tr("Seguidores", "Followers"),
+            Self::Subs => tr("Suscripciones", "Subscriptions"),
+            Self::Money => tr("Donaciones", "Donations"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalLook {
+    /// El texto encima de una barra fina.
+    #[default]
+    Card,
+    /// El texto dentro de la barra.
+    Bar,
+}
+
+impl GoalLook {
+    pub const ALL: [Self; 2] = [Self::Card, Self::Bar];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Card => tr("Tarjeta", "Card"),
+            Self::Bar => tr("Barra", "Bar"),
+        }
+    }
+}
+
+/// Fuente «Meta». Las medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalStyle {
+    pub counts: GoalKind,
+    pub look: GoalLook,
+    /// Vacío, el nombre de lo que cuenta.
+    pub label: String,
+    /// Lo que pone al llegar; vacío, sigue el título.
+    pub done: String,
+    pub goal: f64,
+    /// Lo que ya se llevaba: se suma a lo que llega.
+    pub reached: f64,
+    /// Cada directo empieza otra vez en `reached`. Si no, lo que llega se va
+    /// sumando a `reached` y la meta sigue de un directo a otro.
+    pub per_stream: bool,
+    pub currency: String,
+    pub size: f32,
+    pub font: CountdownFont,
+    pub rgb: u32,
+    pub accent: u32,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+    pub radius: f32,
+    /// Por dónde va ahora; lo pone la ventana al pasar la escena al motor.
+    #[serde(skip)]
+    pub now: f64,
+}
+
+impl Default for GoalStyle {
+    fn default() -> Self {
+        Self {
+            counts: GoalKind::Followers,
+            look: GoalLook::Card,
+            label: String::new(),
+            done: tr("¡Meta cumplida!", "Goal reached!").into(),
+            goal: 50.0,
+            reached: 0.0,
+            per_stream: true,
+            currency: "ARS".into(),
+            size: 30.0,
+            font: CountdownFont::System,
+            rgb: 0xFFFFFF,
+            accent: 0x378ADD,
+            bg_rgb: 0x14141C,
+            bg_opacity: 0.86,
+            radius: 18.0,
+            now: 0.0,
+        }
+    }
+}
+
+impl GoalStyle {
+    pub const MAX: f64 = 1_000_000_000.0;
+
+    /// La caja en la que cabe.
+    pub fn box_size(&self) -> (f32, f32) {
+        let (w, h) = match self.look {
+            GoalLook::Card => (18.0, 2.9),
+            GoalLook::Bar => (18.0, 2.0),
+        };
+        ((w * self.size).round(), (h * self.size).round())
+    }
+
+    /// De 0 a 1.
+    pub fn part(&self) -> f32 {
+        if self.goal > 0.0 { (self.now / self.goal).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+
+    /// Lo de la izquierda y lo de la derecha.
+    pub fn texts(&self) -> (String, String) {
+        let label = match self.label.trim() {
+            "" => self.counts.label(),
+            own => own,
+        };
+        let title = if self.now >= self.goal && !self.done.trim().is_empty() { self.done.trim() } else { label };
+        let number = |v: f64| if v.fract().abs() < 0.005 { format!("{v:.0}") } else { format!("{v:.2}") };
+        let unit = if self.counts == GoalKind::Money { format!(" {}", self.currency) } else { String::new() };
+        (title.into(), trf!("{} de {}{unit}", "{} of {}{unit}", number(self.now), number(self.goal)))
+    }
+
+    /// Suma lo que acaba de llegar, si la meta sigue de un directo a otro.
+    pub fn add(&mut self, amount: f64) -> bool {
+        let adds = !self.per_stream && amount > 0.0;
+        if adds {
+            self.reached = (self.reached + amount).min(Self::MAX);
+        }
+        adds
+    }
+
+    fn normalize(&mut self) {
+        let default = Self::default();
+        let clamp = |v: f32, default: f32, min: f32, max: f32| if v.is_finite() { v.clamp(min, max) } else { default };
+        self.size = clamp(self.size, default.size, 8.0, 200.0);
+        self.bg_opacity = clamp(self.bg_opacity, default.bg_opacity, 0.0, 1.0);
+        self.radius = clamp(self.radius, default.radius, 0.0, 400.0);
+        self.goal = if self.goal.is_finite() { self.goal.clamp(1.0, Self::MAX) } else { default.goal };
+        self.reached = if self.reached.is_finite() { self.reached.clamp(0.0, Self::MAX) } else { 0.0 };
+    }
+}
+
 /// Fuente «Alertas»: lo que llega a «Actividad» de todas las plataformas, en
 /// todas las salidas ([`Self::everywhere`]); o «Alertas de Twitch»: sus
 /// suscripciones y regalos, sólo en la emisión de Twitch. Las medidas van en
@@ -2269,6 +2437,7 @@ impl SourceKind {
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::NowPlaying(_)
+                | SourceKind::Goal(_)
         )
     }
 
@@ -2306,6 +2475,7 @@ impl SourceKind {
             SourceKind::TwitchAlerts(style) if style.everywhere => tr("Alertas", "Alerts"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::NowPlaying(_) => tr("Canción", "Song"),
+            SourceKind::Goal(_) => tr("Meta", "Goal"),
         }
     }
 }
@@ -2380,6 +2550,13 @@ fn song_rect(style: &SongStyle, cw: f32, ch: f32) -> Rect {
     } else {
         ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
     }
+}
+
+/// Caja por defecto de la fuente «Meta»: arriba, centrada.
+fn goal_rect(style: &GoalStyle, cw: f32, ch: f32) -> Rect {
+    let (w, h) = style.box_size();
+    let w = w.min((cw * 0.9).round());
+    (((cw - w) / 2.0).round(), (ch * if ch > cw { 0.12 } else { 0.04 }).round(), w, h)
 }
 
 /// La caja que se le daba antes en cualquier lienzo: un tercio del ancho, abajo
@@ -2610,6 +2787,7 @@ impl Source {
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
             SourceKind::NowPlaying(style) => song_rect(style, cw, ch),
+            SourceKind::Goal(style) => goal_rect(style, cw, ch),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -2708,6 +2886,8 @@ pub struct Config {
     pub alerts: TwitchAlertStyle,
     /// Bot de los chats (ver `crate::bot`).
     pub bot: BotSettings,
+    /// Los canjes de Twitch que hacen algo más que avisar.
+    pub twitch_rewards: Vec<TwitchReward>,
     /// Control externo (ver `crate::control`).
     pub control: ControlSettings,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
@@ -2860,6 +3040,25 @@ pub enum MouseAction {
     SaveReplay,
     /// Modo estudio: pasa al directo la escena que se está preparando.
     GoOnAir,
+    /// Crea un clip en Twitch y copia su enlace.
+    TwitchClip,
+}
+
+/// Lo que hace un canje de puntos del canal de Twitch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardAction {
+    /// Lee en voz alta quién lo canjea y lo que escribió.
+    Speak,
+    Do(MouseAction),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TwitchReward {
+    /// El que le da Twitch.
+    pub id: String,
+    pub title: String,
+    pub action: RewardAction,
 }
 
 /// Duraciones de la repetición que se ofrecen (s).
@@ -2971,6 +3170,8 @@ pub struct UiSettings {
     /// Modo simple: pantalla, cámara, micro, destinos y el botón de emitir (ver
     /// `ui::simple`). Los perfiles nuevos empiezan en él (ver [`Config::load`]).
     pub simple: bool,
+    /// Falta enseñar la guía de la primera vez (ver `ui::guide`).
+    pub guide: bool,
     /// La ventana de la app no sale en las capturas de pantalla, ni en las suyas
     /// ni en las de otros programas (sólo Windows).
     pub hide_window: bool,
@@ -3116,6 +3317,7 @@ impl Default for Config {
             kick_client: KickClient::default(),
             kick: None,
             streamelements_token: String::new(),
+            twitch_rewards: Vec::new(),
             donations: DonationSettings::default(),
             alerts: TwitchAlertStyle::everywhere(),
             bot: BotSettings::default(),
@@ -3174,6 +3376,7 @@ impl Config {
     fn first_run() -> Self {
         let mut config = Config::default();
         config.ui.simple = true;
+        config.ui.guide = true;
         config
     }
 
@@ -3246,6 +3449,7 @@ impl Config {
         for v in &mut self.audio.app_volumes {
             v.volume = if v.volume.is_finite() { v.volume.clamp(0.0, 2.0) } else { 1.0 };
         }
+        self.audio.duck_to = finite_clamp(self.audio.duck_to, 0.25, 0.0, 1.0);
         if !AUDIO_BITRATES.contains(&self.output.audio_bitrate_kbps) {
             self.output.audio_bitrate_kbps = 160;
         }
@@ -3337,6 +3541,7 @@ impl Config {
                         style.normalize();
                     }
                     SourceKind::NowPlaying(style) => style.normalize(),
+                    SourceKind::Goal(style) => style.normalize(),
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
                         c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
@@ -3675,7 +3880,8 @@ mod tests {
 
     #[test]
     fn only_new_profiles_start_in_simple_mode() {
-        assert!(Config::first_run().ui.simple);
+        assert!(Config::first_run().ui.simple && Config::first_run().ui.guide);
+        assert!(!Config::default().ui.guide);
         let saved: Config = serde_json::from_str(r#"{"ui":{"chat_zoom":1}}"#).unwrap();
         assert!(!saved.ui.simple, "un perfil anterior conserva la interfaz completa");
     }

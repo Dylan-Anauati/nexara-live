@@ -1361,3 +1361,90 @@ fn youtube_takes_both_canvases(cx: &mut TestAppContext) {
         m.engine.shutdown();
     });
 }
+
+/// Las herramientas de Twitch: sin permisos piden reconectar; con ellos, se
+/// pintan las cuatro pestañas, y un canje hace lo elegido.
+#[gpui_kit::test]
+fn twitch_tools_open_and_rewards_run_their_action(cx: &mut TestAppContext) {
+    use super::twitch_live::Tools;
+    use crate::config::{MouseAction, RewardAction, TwitchReward};
+    use crate::twitch::{events::Event, live::Redemption};
+    let (handle, main) = open(cx);
+    let window = handle;
+    cx.update_window(window, |_, window, cx| main.update(cx, |m, cx| super::twitch_live::open(m, window, cx))).unwrap();
+    cx.update_window(window, |_, window, cx| frame(window, cx)).unwrap();
+
+    let live = main.read_with(cx, |m, _| m.twitch_live.clone());
+    cx.update(|cx| live.update(cx, |live, cx| live.sample(cx)));
+    let tools = cx
+        .update_window(window, |_, window, cx| cx.new(|cx| Tools::new(live.clone(), main.clone(), window, cx)))
+        .unwrap();
+    // Como los botones y los atajos: desde dentro de la ventana principal.
+    cx.update(|cx| {
+        main.update(cx, |m, cx| {
+            m.run_mouse_action(MouseAction::TwitchClip, cx);
+            m.twitch_live.clone().update(cx, |t, cx| t.snooze(cx));
+        })
+    });
+    cx.run_until_parked();
+    for tab in 0..4 {
+        let tools = tools.clone();
+        cx.update_window(window, move |_, window, cx| {
+            tools.update(cx, |t, _| t.tab = tab);
+            window.open_dialog(cx, move |dialog, _, _| gpui_kit::ParentElement::child(dialog, tools.clone()));
+            frame(window, cx);
+            window.close_dialog(cx);
+        })
+        .unwrap();
+    }
+
+    let muted = cx.update(|cx| {
+        main.update(cx, |m, _| {
+            let action = RewardAction::Do(MouseAction::ToggleMic);
+            m.config.twitch_rewards = vec![TwitchReward { id: "r1".into(), title: "Silencio".into(), action }];
+            m.config.audio.mic_muted
+        })
+    });
+    let redemption = |id: &str| Event::Redeemed(Redemption {
+        reward: id.into(),
+        title: "Silencio".into(),
+        cost: 100,
+        who: "Ana".into(),
+        text: String::new(),
+    });
+    cx.update(|cx| live.update(cx, |live, cx| live.on_event(redemption("otro"), cx)));
+    main.read_with(cx, |m, _| assert_eq!(m.config.audio.mic_muted, muted));
+    cx.update(|cx| live.update(cx, |live, cx| live.on_event(redemption("r1"), cx)));
+    main.read_with(cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted));
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// La guía sale sola la primera vez, se pintan sus pasos y no vuelve al cerrarla.
+#[gpui_kit::test]
+fn the_first_run_guide_shows_once(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.ui.guide = true;
+    let (window, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.has_active_dialog(cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let guide = cx.update(|cx| cx.new(|cx| super::guide::Guide::new(main.clone(), cx)));
+    for step in 0..4 {
+        let guide = guide.clone();
+        cx.update_window(window, move |_, window, cx| {
+            guide.update(cx, |g, cx| g.go(step, cx));
+            window.open_dialog(cx, move |dialog, _, _| gpui_kit::ParentElement::child(dialog, guide.clone()));
+            frame(window, cx);
+            window.close_dialog(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window, |_, window, cx| guide.update(cx, |g, cx| g.finish(window, cx))).unwrap();
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| assert!(!m.config.ui.guide));
+    main.update(cx, |m, _| m.engine.shutdown());
+}

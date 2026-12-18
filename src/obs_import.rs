@@ -45,6 +45,14 @@ pub trait Machine {
     fn displays(&self) -> Vec<ObsDisplay>;
     fn microphones(&self) -> Vec<String>;
     fn cameras(&self) -> Vec<String>;
+    /// El id aquí de una cámara que OBS para Windows llama «nombre:ruta».
+    fn camera_from_obs(&self, _name: &str, _path: &str) -> Option<String> {
+        None
+    }
+    /// La pantalla que OBS para Windows guarda por su monitor.
+    fn display_of_monitor(&self, _monitor: &str) -> Option<String> {
+        None
+    }
     fn image_size(&self, path: &str) -> Option<(f32, f32)>;
     /// Tamaño de la imagen de un vídeo, ya girado según su orientación.
     fn video_size(&self, path: &str) -> Option<(f32, f32)>;
@@ -64,6 +72,18 @@ impl Machine for System {
     }
     fn cameras(&self) -> Vec<String> {
         crate::engine::devices::list_cameras().into_iter().map(|d| d.id).collect()
+    }
+    #[cfg(windows)]
+    fn camera_from_obs(&self, name: &str, path: &str) -> Option<String> {
+        // La misma cámara cambia de final según quién la abra: «#{guid}\global».
+        let device = |id: &str| id.split("#{").next().unwrap_or_default().to_lowercase();
+        let cameras = crate::engine::devices::list_cameras();
+        let same = cameras.iter().find(|c| !path.is_empty() && device(&c.id) == device(path));
+        same.or_else(|| cameras.iter().find(|c| c.name == name)).map(|c| c.id.clone())
+    }
+    #[cfg(windows)]
+    fn display_of_monitor(&self, monitor: &str) -> Option<String> {
+        platform::capture::display_of_monitor(monitor).map(|d| d.name)
     }
     fn image_size(&self, path: &str) -> Option<(f32, f32)> {
         crate::engine::compositor::image_size(path)
@@ -234,6 +254,17 @@ fn obs_color(v: &Value) -> Option<(u32, f32)> {
     let c = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))? as u32;
     let (r, g, b, a) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, c >> 24);
     Some(((r << 16) | (g << 8) | b, a as f32 / 255.0))
+}
+
+/// OBS guarda «:» como «#3A» y «#» como «#22» dentro de sus ids.
+fn obs_text(text: &str) -> String {
+    text.replace("#3A", ":").replace("#22", "#")
+}
+
+/// «Nombre:ruta» de una cámara, separado.
+fn obs_camera(id: &str) -> (String, String) {
+    let (name, path) = id.split_once(':').unwrap_or((id, ""));
+    (obs_text(name), obs_text(path))
 }
 
 /// "fff", "#ffffff"…
@@ -695,9 +726,32 @@ impl Importer<'_> {
         let unsupported = |what: &str| Mapped::Unsupported(format!("«{name}» ({what})"));
         let visual = |kind, native, crop_factor, opacity| Mapped::Visual { kind, native, crop_factor, opacity };
         match id {
-            "coreaudio_input_capture" => Mapped::Mic,
-            "coreaudio_output_capture" | "sck_audio_capture" => Mapped::SystemAudio,
+            "coreaudio_input_capture" | "wasapi_input_capture" => Mapped::Mic,
+            "coreaudio_output_capture" | "sck_audio_capture" | "wasapi_output_capture" => Mapped::SystemAudio,
+            "monitor_capture" => {
+                let show_cursor = s["capture_cursor"].as_bool().unwrap_or(true);
+                let uuid = s["monitor_id"].as_str().and_then(|id| self.machine.display_of_monitor(id));
+                let Some(display) = self.display(name, uuid.as_deref()) else {
+                    return unsupported("no hay pantallas");
+                };
+                let pixels = (display.pixels.0 as f32, display.pixels.1 as f32);
+                let opacity = self.opacity(source);
+                let uuid = (!display.uuid.is_empty()).then(|| display.uuid.clone());
+                visual(SourceKind::Display { display_id: display.id, show_cursor, uuid }, Some(pixels), (1.0, 1.0), opacity)
+            }
+            "dshow_input" => {
+                let (camera, path) = obs_camera(s["video_device_id"].as_str().unwrap_or(""));
+                let Some(device_id) = self.machine.camera_from_obs(&camera, &path) else {
+                    return unsupported(&format!("la cámara {camera} no está conectada"));
+                };
+                let native = s["resolution"].as_str().and_then(parse_size).unwrap_or((1920.0, 1080.0));
+                let opacity = self.opacity(source);
+                visual(SourceKind::Camera { device_id }, Some(native), (1.0, 1.0), opacity)
+            }
+            "game_capture" => unsupported("captura de juego: usa una fuente de Pantalla o de Ventana"),
             "screen_capture" | "display_capture" | "window_capture" => {
+                // Windows la guarda como «título:clase:programa.exe».
+                let window = s["window"].as_str().map(|w| obs_text(w.split(':').next().unwrap_or_default()));
                 let show_cursor = s["show_cursor"].as_bool().unwrap_or(true);
                 let kind = if id == "window_capture" { 1 } else if id == "display_capture" { 0 } else { s["type"].as_u64().unwrap_or(0) };
                 match kind {
@@ -714,7 +768,7 @@ impl Importer<'_> {
                     }
                     1 => {
                         let window_id = s["window"].as_u64().unwrap_or(0) as u32;
-                        let title = s["window_name"].as_str().unwrap_or("").to_string();
+                        let title = window.or_else(|| s["window_name"].as_str().map(str::to_string)).unwrap_or_default();
                         self.note(format!("«{name}»: captura de ventana importada; vuelve a elegir la ventana (los ids cambian al reiniciar las apps)"));
                         let opacity = self.opacity(source);
                         visual(SourceKind::Window { window_id, title }, None, (1.0, 1.0), opacity)
@@ -756,15 +810,15 @@ impl Importer<'_> {
                 let opacity = self.opacity(source) * alpha;
                 visual(SourceKind::Color { rgb }, Some(native), (1.0, 1.0), opacity)
             }
-            "text_ft2_source" | "text_ft2_source_v2" => {
-                let from_file = s["from_file"].as_bool() == Some(true);
+            "text_ft2_source" | "text_ft2_source_v2" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" => {
+                let from_file = s["from_file"].as_bool().or(s["read_from_file"].as_bool()) == Some(true);
                 let text = if from_file {
-                    s["text_file"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+                    s["text_file"].as_str().or(s["file"].as_str()).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
                 } else {
                     s["text"].as_str().unwrap_or("").to_string()
                 };
                 let size = f32_of(&s["font"]["size"]).unwrap_or(32.0);
-                let (rgb, _) = obs_color(&s["color1"]).unwrap_or((0xFFFFFF, 1.0));
+                let (rgb, _) = obs_color(&s["color1"]).or_else(|| obs_color(&s["color"])).unwrap_or((0xFFFFFF, 1.0));
                 if let Some(face) = s["font"]["face"].as_str() {
                     self.note(format!("«{name}»: la tipografía {face} no se importa (se usa la del sistema)"));
                 }
@@ -800,8 +854,8 @@ impl Importer<'_> {
                             height: page.1.round().clamp(16.0, 4096.0) as u32,
                             fps: fps.clamp(1, 60) as u32,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
+                            sound: source["muted"].as_bool() != Some(true),
                         };
-                        self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
                         let opacity = self.opacity(source);
                         visual(SourceKind::Browser(browser), Some(page), (1.0, 1.0), opacity)
                     }
@@ -1265,6 +1319,13 @@ mod tests {
 
     struct Fake;
 
+    #[test]
+    fn obs_for_windows_ids_are_decoded() {
+        let id = r"c922 Pro#3A HD:\\?\usb#22vid_046d&mi_00#227&38&0#22{65e8}\global";
+        assert_eq!(obs_camera(id), ("c922 Pro: HD".into(), r"\\?\usb#vid_046d&mi_00#7&38&0#{65e8}\global".into()));
+        assert_eq!(obs_camera("NVIDIA Broadcast"), ("NVIDIA Broadcast".into(), String::new()));
+    }
+
     impl Machine for Fake {
         fn displays(&self) -> Vec<ObsDisplay> {
             vec![
@@ -1446,7 +1507,7 @@ mod tests {
         assert!((cx - 439.0).abs() <= 1.0 && (cy - 538.0).abs() <= 1.0, "centro ({cx}, {cy})");
 
         let notes = result.notes.join("\n");
-        for expected in ["Chat", "Limitador", "Escena vertical", "29.97", "fragmented_mov"] {
+        for expected in ["Limitador", "Escena vertical", "29.97", "fragmented_mov"] {
             assert!(notes.contains(expected), "falta «{expected}» en las notas:\n{notes}");
         }
         std::fs::remove_dir_all(dir).ok();

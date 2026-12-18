@@ -12,6 +12,8 @@ mod chat;
 mod chat_feed;
 #[path = "compose_gpu.rs"]
 mod compose_gpu;
+#[path = "goal.rs"]
+mod goal;
 #[path = "now_playing.rs"]
 mod now_playing;
 #[path = "twitch_alerts.rs"]
@@ -231,6 +233,7 @@ pub struct Compositor {
     /// What this computer plays, and the "Song" sources by id.
     songs: Arc<Vec<crate::engine::now_playing::Song>>,
     players: HashMap<u64, now_playing::Player>,
+    goals: HashMap<u64, goal::Bar>,
     /// Layers of the "Twitch alerts" sources, kept out of the shared output.
     twitch_layers: Vec<Layer>,
     /// Only test alerts among them: they go to the preview, not the stream.
@@ -276,6 +279,7 @@ impl Compositor {
             alerts: HashMap::new(),
             songs: Arc::default(),
             players: HashMap::new(),
+            goals: HashMap::new(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
@@ -315,6 +319,7 @@ impl Compositor {
         if !program && !preview {
             self.feeds.clear();
             self.players.clear();
+            self.goals.clear();
         }
     }
 
@@ -340,6 +345,7 @@ impl Compositor {
         self.chats.retain(|id, _| keep.get(id) == Some(&true));
         self.feeds.retain(|id, _| keep.get(id) == Some(&true));
         self.players.retain(|id, _| keep.get(id) == Some(&true));
+        self.goals.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
         // A new message comes in once the previous one has gone away; the same
         // message with new details (its picture arrived) just redraws.
@@ -386,6 +392,7 @@ impl Compositor {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 self.feeds.remove(&source.id);
                 self.players.remove(&source.id);
+                self.goals.remove(&source.id);
                 continue;
             }
             let content = match &source.kind {
@@ -449,6 +456,10 @@ impl Compositor {
                 }
                 SourceKind::NowPlaying(style) => {
                     self.compose_song(source, style, &mut layers);
+                    continue;
+                }
+                SourceKind::Goal(style) => {
+                    self.compose_goal(source, style, &mut layers);
                     continue;
                 }
             };

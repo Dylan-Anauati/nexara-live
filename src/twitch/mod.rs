@@ -4,7 +4,9 @@
 pub mod api;
 pub mod chat;
 pub mod commands;
+pub mod events;
 pub mod http;
+pub mod live;
 
 /// Client ID de la aplicación registrada en <https://dev.twitch.tv/console/apps>
 /// (tipo de cliente «Público», categoría «Broadcasting Suite»). No es secreto,

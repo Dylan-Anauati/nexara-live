@@ -23,6 +23,8 @@ pub enum Kind {
     /// Donaciones, bits, Super Chats, Kicks.
     Money,
     Raid,
+    /// Un canje de puntos del canal.
+    Reward,
 }
 
 impl Kind {
@@ -33,6 +35,7 @@ impl Kind {
             Kind::Gift => AppIcon::Gift,
             Kind::Money => AppIcon::Sparkles,
             Kind::Raid => AppIcon::Users,
+            Kind::Reward => AppIcon::Gift,
         }
     }
 
@@ -43,6 +46,7 @@ impl Kind {
             Kind::Gift => 0xFF7EB6,
             Kind::Money => 0xFFCA28,
             Kind::Raid => 0x4CD9A0,
+            Kind::Reward => 0x9146FF,
         })
         .into()
     }

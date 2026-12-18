@@ -446,6 +446,8 @@ struct Inner {
     standby: Mutex<Vec<CaptureKey>>,
     capture_slots: Mutex<Arc<CaptureSlots>>,
     audio_sessions: Mutex<AudioSessions>,
+    /// Mientras haya alguna página web con sonido.
+    page_audio: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// Último preview de cada lienzo.
     preview: Mutex<[Option<PixelBuffer>; 2]>,
     /// Tamaño en pantalla del preview de cada lienzo.
@@ -570,6 +572,16 @@ impl Inner {
 
     /// Arranca las capturas que necesitan la escena (y la saliente, durante una
     /// transición) y suelta las demás. Lo mismo con la segmentación de personas.
+    /// Lo que suena en las páginas web, mientras haya alguna con sonido.
+    fn sync_page_audio(&self, wanted: bool) {
+        let mut audio = self.page_audio.lock();
+        if !wanted {
+            *audio = None;
+        } else if audio.is_none() {
+            *audio = super::start_page_audio(&self.mixer);
+        }
+    }
+
     fn sync_captures(&self) {
         let scene = self.scene.lock().clone();
         let from = self.active_transition.lock().as_ref().map(|t| t.from.clone());
@@ -600,6 +612,8 @@ impl Inner {
                 *blur = blur.max(source.effects.background_blur);
             }
         }
+        let sounds = needed.iter().any(|key| matches!(key, CaptureKey::Browser(source) if source.sound));
+        self.sync_page_audio(sounds);
         let mut captures = self.captures.lock();
         let unused: Vec<CaptureKey> = captures.keys().filter(|key| !needed.contains(key)).cloned().collect();
         let removed: Vec<CaptureEntry> = unused.iter().filter_map(|key| captures.remove(key)).collect();
@@ -726,6 +740,7 @@ impl Engine {
             standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             capture_slots: Mutex::default(),
             audio_sessions: Mutex::new(AudioSessions::default()),
+            page_audio: Mutex::default(),
             preview: Mutex::new([None, None]),
             preview_size: Mutex::new([(960, 540), (540, 960)]),
             chat_highlight: Mutex::new(None),
@@ -1135,7 +1150,7 @@ impl Engine {
         let mixer = &self.inner.mixer;
         let mut sessions = self.inner.audio_sessions.lock();
         let audio = sessions.settings.clone();
-        let needed = !audio.app_volumes.is_empty() || (!audio.music_app.is_empty() && mixer.needs_music_apart());
+        let needed = audio.splits_apps() || (!audio.music_app.is_empty() && mixer.needs_music_apart());
         let want = (audio.system_enabled && needed).then(|| audio.apart());
         if want.as_ref() != sessions.apps.as_ref().map(|(apps, _)| apps) {
             sessions.apps = want.and_then(|apps| {
@@ -2474,7 +2489,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
-                    | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_));
+                    | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_) | SourceKind::Goal(_));
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
@@ -2494,6 +2509,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let mut changed = feeds_changed;
             for (comp, changed) in comps.iter_mut().zip(&mut changed) {
                 *changed |= comp.update_songs(&songs, any_live);
+                *changed |= comp.goals_moving();
             }
             changed
         };

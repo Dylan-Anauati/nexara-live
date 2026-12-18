@@ -14,11 +14,14 @@ const AUTH: &str = "https://id.twitch.tv/oauth2";
 const HELIX: &str = "https://api.twitch.tv/helix";
 
 /// Permisos: clave de emisión, título/categoría/etiquetas, chat y los comandos
-/// de moderación del chat (Twitch los quitó del IRC y ahora van por la API).
+/// de moderación del chat (Twitch los quitó del IRC y ahora van por la API). En
+/// la última fila, los de `live`: a quien conectó antes de la 0.6.0 le faltan.
 pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:read chat:edit \
     moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:chat_settings \
     moderator:manage:announcements moderator:manage:shoutouts channel:manage:raids \
-    channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers";
+    channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers \
+    clips:edit channel:read:ads channel:manage:ads channel:manage:redemptions channel:manage:polls \
+    channel:manage:predictions";
 
 /// Permisos de `SCOPES` que no concede el token.
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
@@ -269,7 +272,7 @@ impl Client {
         Ok(resp.json::<Validation>()?.scopes)
     }
 
-    fn helix(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<Response> {
+    pub(super) fn helix(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<Response> {
         let url = format!("{HELIX}{path}");
         let resp = self.authed(|token| {
             let auth = format!("Bearer {token}");

@@ -7,7 +7,7 @@ use super::chat::{Badge, Chat, Incoming, Line, Message};
 use super::main_view::MainView;
 use super::settings::{footnote, group, row};
 use crate::bot::{Action, Brain, CHATS, Viewer, fill};
-use crate::config::{BotCommand, BotReward, BotSettings, BotTimer, Config, Platform};
+use crate::config::{BotCommand, BotReward, BotSettings, BotTimer, Config, GoalKind, GoalStyle, Platform};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -28,6 +28,10 @@ pub struct Values {
     last: HashMap<&'static str, String>,
     followers: u64,
     subs: u64,
+    /// Suscripciones regaladas.
+    gifts: u64,
+    /// Lo donado, por moneda.
+    money: HashMap<String, f64>,
     viewers: u64,
     /// Dirección de la página de donaciones.
     donate: Option<String>,
@@ -44,13 +48,33 @@ impl Values {
                 self.subs += 1;
                 "ultimo_sub"
             }
-            Kind::Gift => "ultimo_regalo",
-            Kind::Money => "ultima_donacion",
+            Kind::Gift => {
+                self.gifts += u64::from(entry.count);
+                "ultimo_regalo"
+            }
+            Kind::Money => {
+                if let Some((amount, currency)) = &entry.money {
+                    *self.money.entry(currency.to_uppercase()).or_default() += amount;
+                }
+                "ultima_donacion"
+            }
             Kind::Raid => "ultima_raid",
+            Kind::Reward => return,
         };
         if !entry.who.is_empty() {
             self.last.insert(name, entry.who.clone());
         }
+    }
+
+    /// Por dónde va una meta.
+    pub fn goal(&self, style: &GoalStyle) -> f64 {
+        let now = match style.counts {
+            _ if !style.per_stream => 0.0,
+            GoalKind::Followers => self.followers as f64,
+            GoalKind::Subs => (self.subs + self.gifts) as f64,
+            GoalKind::Money => self.money.get(&style.currency.trim().to_uppercase()).copied().unwrap_or(0.0),
+        };
+        style.reached + now
     }
 
     /// El valor de `{nombre}`, o `None` si no es uno de los conocidos.
@@ -93,6 +117,13 @@ fn duration(secs: u64) -> String {
     }
 }
 
+/// Cuánto suma `entry` a una meta.
+pub fn counts_for(style: &GoalStyle, entry: &Entry) -> f64 {
+    let mut values = Values::default();
+    values.add(entry);
+    values.goal(&GoalStyle { per_stream: true, reached: 0.0, ..style.clone() })
+}
+
 pub struct Bot {
     main: WeakEntity<MainView>,
     chat: Entity<Chat>,
@@ -132,6 +163,10 @@ impl Bot {
         let subs = [
             cx.subscribe(&chat, |this: &mut Self, _, ev: &Incoming, cx| this.on_messages(&ev.0, cx)),
             cx.subscribe(activity, |this: &mut Self, _, entries: &Vec<Entry>, cx| {
+                // Primero las que se guardan: luego se repintan todas juntas.
+                if let Some(main) = this.main.upgrade() {
+                    main.update(cx, |m, cx| m.add_to_goals(entries, cx));
+                }
                 this.update_values(cx, |values| entries.iter().for_each(|e| values.add(e)));
             }),
             // Al cerrar, lo ganado desde el último guardado.
@@ -215,7 +250,8 @@ impl Bot {
         self.was_live = live;
         self.update_values(cx, |values| {
             if fresh {
-                (values.followers, values.subs) = (0, 0);
+                (values.followers, values.subs, values.gifts) = (0, 0, 0);
+                values.money.clear();
             }
             values.viewers = viewers;
             values.donate = donate;
@@ -744,9 +780,9 @@ impl Render for BotForm {
 #[cfg(test)]
 mod tests {
     // Sin `super::*`: traería el `#[test]` de GPUI.
-    use super::{Entry, Values, add_command, add_reward, add_timer, load_points, save_points};
+    use super::{Entry, Kind, Values, add_command, add_reward, add_timer, counts_for, load_points, save_points};
     use crate::bot::Viewer;
-    use crate::config::{BotCommand, BotSettings, Platform};
+    use crate::config::{BotCommand, BotSettings, GoalKind, GoalStyle, Platform};
     use std::collections::HashMap;
 
     #[test]
@@ -758,6 +794,35 @@ mod tests {
         }
         assert_eq!(values.fill("Faltan {faltan_seguidores:12} · {ultimo_seguidor}"), "Faltan 10 · luis");
         assert_eq!(values.fill("{faltan_seguidores: 1} {faltan_subs:x} {nada}"), "0 {faltan_subs:x} {nada}");
+    }
+
+    #[test]
+    fn goals_count_followers_gifts_and_one_currency() {
+        let entry = |kind, count, money: Option<(f64, &str)>| Entry {
+            kind,
+            count,
+            money: money.map(|(n, c)| (n, c.to_string())),
+            ..Entry::follow(Platform::Twitch, "ana".into())
+        };
+        let mut values = Values::default();
+        for e in [
+            entry(Kind::Follow, 3, None),
+            entry(Kind::Subscription, 1, None),
+            entry(Kind::Gift, 5, None),
+            entry(Kind::Money, 1, Some((1500.5, "ARS"))),
+            entry(Kind::Money, 1, Some((100.0, "Bits"))),
+        ] {
+            values.add(&e);
+        }
+        let style = |counts, currency: &str| GoalStyle { counts, currency: currency.into(), reached: 10.0, ..GoalStyle::default() };
+        assert_eq!(values.goal(&style(GoalKind::Followers, "")), 13.0);
+        assert_eq!(values.goal(&style(GoalKind::Subs, "")), 16.0);
+        assert_eq!(values.goal(&style(GoalKind::Money, "ars")), 1510.5);
+        assert_eq!(values.goal(&style(GoalKind::Money, "bits")), 110.0);
+        assert_eq!(values.goal(&style(GoalKind::Money, "USD")), 10.0);
+        let kept = GoalStyle { per_stream: false, ..style(GoalKind::Subs, "") };
+        assert_eq!(values.goal(&kept), 10.0, "la que sigue ya lo lleva sumado");
+        assert_eq!(counts_for(&kept, &entry(Kind::Gift, 5, None)), 5.0);
     }
 
     #[test]
