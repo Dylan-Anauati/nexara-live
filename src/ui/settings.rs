@@ -2491,11 +2491,11 @@ impl SettingsView {
                             .on_click(|_, _, cx| cx.open_url("ms-settings:notifications")),
                         cx,
                     )),
-                    crate::update::updates_itself().then(|| row(
+                    crate::update::announces().then(|| row(
                         tr("Buscar actualizaciones", "Check for updates"),
                         Some(tr(
-                            "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón para instalarla arriba a la derecha; nunca se instala sola.",
-                            "When the app opens and every 6 hours. If there's a new version, a button to install it shows up at the top right; it never installs on its own.",
+                            "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón arriba a la derecha; nunca se instala sola.",
+                            "When the app opens and every 6 hours. If there's a new version, a button shows up at the top right; it never installs on its own.",
                         )),
                         Switch::new("check-updates")
                             .checked(check_updates)
@@ -2566,7 +2566,43 @@ impl SettingsView {
                     }),
             )
             .child(control_group(main, m, &scenes, cx))
+            .child(help_group(main, cx))
     }
+}
+
+/// Ajustes → General → Ayuda: el informe para pedir ayuda y a quién enviarlo.
+fn help_group(main: &Entity<MainView>, cx: &App) -> Div {
+    use crate::report;
+    group(
+        tr("Ayuda", "Help"),
+        [row(
+            tr("Informar un problema", "Report a problem"),
+            Some(tr(
+                "Crea un archivo en el escritorio con los datos de tu equipo y el registro de la app, sin tus claves. No se envía solo: revísalo y adjúntalo en un correo a soporte@nexara.lat.",
+                "Creates a file on your desktop with your PC's details and the app's log, without your keys. It isn't sent on its own: look it over and attach it to an email to soporte@nexara.lat.",
+            )),
+            h_flex()
+                .gap_2()
+                .child(div().debug_selector(|| "report-create".into()).child(
+                    Button::new("report-create").outline().small().label(tr("Crear informe", "Create report")).on_click(on(
+                        main,
+                        |m, _: &ClickEvent, window, cx| m.create_report(window, cx),
+                    )),
+                ))
+                .child(
+                    Button::new("report-mail")
+                        .outline()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label(tr("Escribir correo", "Write email"))
+                        .on_click(|_, _, cx| {
+                            cx.open_url(&format!("mailto:{}?subject=NEXARA%20LIVE%20{}", report::EMAIL, env!("CARGO_PKG_VERSION")))
+                        }),
+                ),
+            cx,
+        )],
+        cx,
+    )
 }
 
 /// Ajustes → General → Control externo, y las direcciones para copiar.

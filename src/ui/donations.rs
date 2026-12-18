@@ -189,8 +189,8 @@ impl Render for DonationsForm {
             }
             (_, false) => (
                 tr(
-                    "Publica tu página con «publicar.cmd», en la carpeta «donaciones» de NEXARA, y pega aquí el código que te deja copiado. No lo enseñes en el directo.",
-                    "Publish your page with “publicar.cmd”, in NEXARA's “donaciones” folder, and paste here the code it copies for you. Don't show it on stream.",
+                    "Cobra con Mercado Pago o PayPal en tu propia página. Sigue la guía para crearla y pega aquí el código que te da. No lo enseñes en el directo.",
+                    "Get paid through Mercado Pago or PayPal on your own page. Follow the guide to create it and paste here the code it gives you. Don't show it on stream.",
                 )
                 .into(),
                 muted,
@@ -208,6 +208,19 @@ impl Render for DonationsForm {
             )
             .into_any_element(),
         ];
+        if url.is_none() {
+            rows.push(row(
+                tr("¿No tienes página?", "No page yet?"),
+                Some(tr("Se crea una vez y es gratis.", "You create it once, for free.")),
+                Button::new("donations-guide")
+                    .outline()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .label(tr("Ver la guía", "See the guide"))
+                    .on_click(|_, _, cx| cx.open_url("https://www.nexara.lat/live/donaciones")),
+                cx,
+            ));
+        }
         if let Some(url) = url {
             let (copy, open) = (url.clone(), url.clone());
             let buttons = h_flex()

@@ -415,7 +415,8 @@ impl Twitch {
     // ----- inicio de sesión -----
 
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
-        let Some(client_id) = self.client_id(cx) else {
+        // Las sesiones nuevas, con el integrado: `finish_login` olvida el pegado.
+        let Some(client_id) = twitch::built_in().or_else(|| self.client_id(cx)) else {
             self.login = Login::Failed(
                 tr("Falta el Client ID de Twitch: pégalo arriba.", "Twitch Client ID missing: paste it above.").into(),
             );
@@ -464,6 +465,9 @@ impl Twitch {
         // La clave se configura sola y se abren los paneles de Twitch.
         self.update_main(cx, move |m| {
             m.config.twitch = Some(account);
+            if twitch::built_in().is_some() {
+                m.config.twitch_client.clear();
+            }
             m.config.ui.twitch_panel = true;
             apply_stream_key(m, key, true);
             true

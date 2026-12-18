@@ -64,7 +64,11 @@ enum Download {
 impl Updater {
     pub fn new(auto: bool, main: WeakEntity<MainView>) -> Self {
         let app = update::running_app();
-        let blocker = update::install_blocker(app.as_deref());
+        let blocker = if update::updates_itself() {
+            update::install_blocker(app.as_deref())
+        } else {
+            Some(tr("Tus ajustes se conservan.", "Your settings are kept."))
+        };
         Self { release: None, phase: Phase::Idle, auto, checking: false, app, blocker, main, window: None }
     }
 
@@ -73,11 +77,15 @@ impl Updater {
     pub fn start(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         self.whats_new(cx);
-        let Some(app) = self.app.clone() else { return };
+        if !self.watches() {
+            return;
+        }
         if let Some(error) = update::take_failure() {
             self.toast(Notification::warning(error).title(tr("No se pudo actualizar", "Couldn't update")), cx);
         }
-        cx.background_spawn(async move { update::clean_leftovers(&app) }).detach();
+        if let Some(app) = self.app.clone() {
+            cx.background_spawn(async move { update::clean_leftovers(&app) }).detach();
+        }
         cx.spawn(async move |this, cx| {
             let mut wait = FIRST_CHECK;
             loop {
@@ -96,9 +104,14 @@ impl Updater {
         .detach();
     }
 
+    /// Si busca sola: desde la app instalada o, si se actualiza a mano, siempre.
+    fn watches(&self) -> bool {
+        !cfg!(test) && update::announces() && (self.app.is_some() || !update::updates_itself())
+    }
+
     pub fn set_auto(&mut self, on: bool, cx: &mut Context<Self>) {
         self.auto = on;
-        if on && self.release.is_none() && self.app.is_some() {
+        if on && self.release.is_none() && self.watches() {
             self.check(false, cx);
         }
     }
@@ -172,7 +185,7 @@ impl Updater {
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(release) = self.release.clone() else { return };
         if self.blocker.is_some() {
-            cx.open_url(&release.page);
+            cx.open_url(if cfg!(windows) { update::DOWNLOAD_PAGE } else { &release.page });
             return;
         }
         if self.is_live(cx) {

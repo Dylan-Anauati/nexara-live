@@ -1,0 +1,17 @@
+﻿PÁGINA DE DONACIONES DE NEXARA LIVE
+===================================
+
+Guía con todos los pasos: https://www.nexara.lat/live/donaciones
+
+1. Extrae todo el .zip en una carpeta.
+2. Abre publicar.cmd con doble clic y sigue lo que pide.
+3. Al terminar, el código queda copiado: pégalo en NEXARA LIVE, en
+   Ajustes > Emisión > Donaciones.
+
+El dinero va directo a tu cuenta de Mercado Pago o PayPal. Nexara no cobra
+comisión ni recibe tus claves: se guardan en tu cuenta de Cloudflare.
+
+Guarda esta carpeta: con ella puedes actualizar tu página o cambiar las claves.
+
+Software libre (GPL-3.0). Parte de NEXARA LIVE:
+https://github.com/Dylan-Anauati/nexara-live

@@ -27,8 +27,13 @@ Muchas cámaras funcionan en un solo programa a la vez: cierra los demás que la
 estén usando.
 
 ACTUALIZACIONES
-No se actualiza solo. Para pasar a una versión nueva, reemplaza esta carpeta:
-tus ajustes se guardan aparte, en %APPDATA%\NexaraLive.
+Cuando hay una versión nueva, la app te avisa con un botón arriba a la derecha.
+Bájala y reemplaza esta carpeta: tus ajustes se guardan aparte, en
+%APPDATA%\NexaraLive.
+
+SI ALGO FALLA
+En Ajustes > General > Ayuda, «Crear informe» deja un archivo en tu escritorio.
+Revísalo y envíalo a soporte@nexara.lat contando qué pasó.
 
 LICENCIA
 Based on Midulive by midudev (https://github.com/midudev/midulive)

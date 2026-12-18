@@ -42,4 +42,10 @@ No account is needed to test: open the app, add a source with "+" in the Sources
 Tips: the app has no purchases. Streamers may optionally link their own donation page; viewers pay in their browser through Mercado Pago or PayPal, and nothing in the app is unlocked by paying.
 
 ## Capturas
-Hacen falta capturas reales de la app, sin nombres de espectadores, claves ni juegos con arte de terceros.
+En `resources/store/capturas`, en este orden. Hechas con la 0.4.2 y un perfil de demostración: nombres, chat y juego son inventados.
+
+1. `1-principal.png`: Transmite a varias plataformas a la vez, en horizontal y en vertical.
+2. `2-simple.png`: Modo simple: elige qué mostrar, adónde va y empieza.
+3. `3-alertas.png`: Alertas de seguidores, suscripciones y donaciones a tu gusto.
+4. `4-bot.png`: Bot con comandos, mensajes automáticos, puntos y filtro de spam.
+5. `5-inicio.png`: Cuenta atrás y chat en pantalla mientras llega tu público.
