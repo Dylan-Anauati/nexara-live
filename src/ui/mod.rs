@@ -153,6 +153,23 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "picture-in-picture-2", "music", "audio-lines",
 ];
 
+/// Isotipo de NEXARA con el núcleo rojo de «en vivo».
+pub const ISOTIPO: &str = "nexara/isotipo.svg";
+
+/// Familia de los títulos, según el manual de marca de NEXARA (los textos van en Inter).
+pub const HEADING_FONT: &str = "Montserrat";
+
+/// Fuentes de la marca, incrustadas en el programa (SIL OFL 1.1).
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../../resources/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../resources/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../resources/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../../resources/fonts/Inter-Bold.ttf"),
+    include_bytes!("../../resources/fonts/Montserrat-SemiBold.ttf"),
+    include_bytes!("../../resources/fonts/Montserrat-Bold.ttf"),
+    include_bytes!("../../resources/fonts/Montserrat-ExtraBold.ttf"),
+];
+
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
 /// respeta los colores del SVG; `svg()` sólo admite un color.
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
@@ -163,6 +180,7 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
     ("midulive/platforms/facebook.svg", include_bytes!("../../resources/platforms/facebook.svg")),
+    (ISOTIPO, include_bytes!("../../resources/brand/isotipo.svg")),
 ];
 
 /// Morado de Twitch.
@@ -218,7 +236,9 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// Colores propios que no forman parte del tema de componentes.
+/// Colores propios que no forman parte del tema de componentes: los del manual
+/// de marca de NEXARA (azul #378ADD, verde #1D9E75, navy #042C53) sobre fondos
+/// oscuros con tinte navy. El rojo de «en vivo» es también el núcleo del isotipo.
 pub mod palette {
     use gpui_kit::{Hsla, rgb};
 
@@ -226,60 +246,69 @@ pub mod palette {
         rgb(0xFF3B4E).into()
     }
     pub fn ok() -> Hsla {
-        rgb(0x34D399).into()
+        rgb(0x3CC497).into()
     }
     pub fn warn() -> Hsla {
         rgb(0xFBBF24).into()
     }
     pub fn panel() -> Hsla {
-        rgb(0x15171C).into()
+        rgb(0x101A26).into()
     }
     #[allow(dead_code)]
     pub fn panel_header() -> Hsla {
-        rgb(0x1A1D23).into()
+        rgb(0x13202E).into()
     }
     pub fn row_hover() -> Hsla {
-        rgb(0x1F232B).into()
+        rgb(0x16273A).into()
     }
     pub fn row_selected() -> Hsla {
-        rgb(0x2A2550).into()
+        rgb(0x14304D).into()
     }
     pub fn stage() -> Hsla {
-        rgb(0x08090B).into()
+        rgb(0x070C12).into()
     }
     pub fn accent() -> Hsla {
-        rgb(0x7C6CFF).into()
+        rgb(0x378ADD).into()
+    }
+    /// Verde de la marca, el otro extremo del degradado.
+    pub fn brand_green() -> Hsla {
+        rgb(0x1D9E75).into()
     }
 }
 
 fn apply_theme(cx: &mut App) {
+    if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect()) {
+        log::warn!("No se pudieron cargar las fuentes de la marca: {error:#}");
+    }
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
-        t.background = rgb(0x0E0F13).into();
-        t.foreground = rgb(0xE6E8EE).into();
-        t.border = rgb(0x24272F).into();
-        t.input = rgb(0x2C303A).into();
-        t.muted = rgb(0x1C1F26).into();
-        t.muted_foreground = rgb(0x8B93A7).into();
+        t.font_family = "Inter".into();
+        t.background = rgb(0x0B1219).into();
+        t.foreground = rgb(0xE8EEF5).into();
+        t.border = rgb(0x1E2B3B).into();
+        t.input = rgb(0x22344A).into();
+        t.muted = rgb(0x13202E).into();
+        t.muted_foreground = rgb(0x8FA3BA).into();
         t.primary = palette::accent();
-        t.primary_hover = rgb(0x8F81FF).into();
-        t.primary_active = rgb(0x6A5AF0).into();
+        t.primary_hover = rgb(0x4E9AE6).into();
+        t.primary_active = rgb(0x2E80C8).into();
         t.primary_foreground = rgb(0xFFFFFF).into();
         t.ring = palette::accent();
-        t.button_primary = palette::accent();
-        t.button_primary_hover = rgb(0x8F81FF).into();
-        t.button_primary_active = rgb(0x6A5AF0).into();
+        // Un azul algo más oscuro que el de la marca: el texto blanco se lee mejor.
+        t.button_primary = rgb(0x2A72B8).into();
+        t.button_primary_hover = rgb(0x3381CF).into();
+        t.button_primary_active = rgb(0x2468A8).into();
         t.button_primary_foreground = rgb(0xFFFFFF).into();
         t.button_danger = palette::live();
         t.button_danger_hover = rgb(0xFF5A6A).into();
         t.button_danger_active = rgb(0xE5303F).into();
         t.button_danger_foreground = rgb(0xFFFFFF).into();
-        t.secondary = rgb(0x1F232B).into();
-        t.secondary_hover = rgb(0x272C36).into();
-        t.secondary_active = rgb(0x2E3440).into();
-        t.popover = rgb(0x181B21).into();
-        t.title_bar = rgb(0x111318).into();
-        t.title_bar_border = rgb(0x24272F).into();
+        t.secondary = rgb(0x16273A).into();
+        t.secondary_hover = rgb(0x1C3048).into();
+        t.secondary_active = rgb(0x22384F).into();
+        t.popover = rgb(0x111C29).into();
+        t.title_bar = rgb(0x0E1620).into();
+        t.title_bar_border = rgb(0x1E2B3B).into();
         t.danger = palette::live();
         t.danger_hover = rgb(0xFF5A6A).into();
         t.danger_active = rgb(0xE5303F).into();

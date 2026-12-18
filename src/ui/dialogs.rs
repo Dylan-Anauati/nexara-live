@@ -61,7 +61,7 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             edit_source(m, id, window, cx);
         }
         NewSource::Color => {
-            let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x7C6CFF }, cx);
+            let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x378ADD }, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Countdown => {

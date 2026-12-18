@@ -3000,7 +3000,8 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("NEXARA LIVE"))
+                    .child(img(super::ISOTIPO).flex_none().h(px(18.)).w(px(19.)))
+                    .child(div().font_family(super::HEADING_FONT).font_bold().text_sm().child("NEXARA LIVE"))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -4231,6 +4232,7 @@ fn panel(
                             .truncate()
                             .cursor_grab()
                             .text_xs()
+                            .font_family(super::HEADING_FONT)
                             .font_semibold()
                             .text_color(theme.muted_foreground)
                             .child(tr(title, title_en).to_uppercase())
@@ -5096,6 +5098,8 @@ impl Dock {
             if streaming { Icon::new(IconName::Square) } else { AppIcon::Radio.icon() },
             if streaming { tr("Detener transmisión", "Stop streaming") } else { tr("Iniciar transmisión", "Start streaming") },
             if streaming { palette::live() } else { palette::accent() },
+            // Sin transmitir, el degradado de la marca.
+            (!streaming).then(palette::brand_green),
             hold,
             dock,
         );
@@ -5357,9 +5361,17 @@ fn hold_button(
     icon: Icon,
     label: &'static str,
     color: Hsla,
+    // Segundo color: si lo hay, el botón y su relleno van en degradado.
+    to: Option<Hsla>,
     progress: f32,
     dock: WeakEntity<Dock>,
 ) -> Stateful<Div> {
+    let paint = move |opacity: f32| -> Background {
+        match to {
+            Some(to) => linear_gradient(90., linear_color_stop(color.opacity(opacity), 0.), linear_color_stop(to.opacity(opacity), 1.)),
+            None => color.opacity(opacity).into(),
+        }
+    };
     let press = {
         let dock = dock.clone();
         move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
@@ -5380,8 +5392,8 @@ fn hold_button(
         .rounded(px(6.))
         .border_1()
         .border_color(color.opacity(0.6))
-        .bg(color.opacity(0.18))
-        .hover(|el| el.bg(color.opacity(0.26)))
+        .bg(paint(0.18))
+        .hover(move |el| el.bg(paint(0.26)))
         .text_base()
         .text_color(gpui_kit::white())
         // GPUI recorta en rectángulo: el relleno redondea sus propias esquinas (por dentro del borde).
@@ -5394,7 +5406,7 @@ fn hold_button(
                 .w(relative(progress))
                 .rounded_l(px(5.))
                 .when(progress >= 1., |el| el.rounded_r(px(5.)))
-                .bg(color),
+                .bg(paint(1.)),
         )
         .child(
             h_flex()

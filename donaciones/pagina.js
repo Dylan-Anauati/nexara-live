@@ -15,14 +15,15 @@ function sobre(color) {
 }
 
 const estilo = (marca) => `
-@font-face{font-family:Plano;font-weight:500;src:url(/fuente-500.woff2) format("woff2");font-display:swap}
-@font-face{font-family:Plano;font-weight:700;src:url(/fuente-700.woff2) format("woff2");font-display:swap}
-:root{color-scheme:dark;--fondo:#0d1318;--caja:#0a0f15;--linea:#2b3f4e;--texto:#f2f6f8;--suave:#a3b4c0;--marca:${marca};--sobre:${sobre(marca)}}
+@font-face{font-family:Inter;font-weight:500;src:url(/fuente-500.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Montserrat;font-weight:700;src:url(/fuente-700.woff2) format("woff2");font-display:swap}
+:root{color-scheme:dark;--fondo:#0b1219;--caja:#101a26;--linea:#22344a;--texto:#e8eef5;--suave:#9fb2c8;--marca:${marca};--sobre:${sobre(marca)}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100dvh;background:var(--fondo);color:var(--texto);font:500 18px/1.45 Plano,Bahnschrift,"Arial Narrow",sans-serif;overflow-x:hidden}
+body{margin:0;min-height:100dvh;background:var(--fondo);color:var(--texto);font:500 17px/1.5 Inter,"Segoe UI",sans-serif;overflow-x:hidden}
 .plano{position:fixed;inset:0;width:100%;height:100%;z-index:-1;fill:none;stroke:var(--marca);opacity:.34;mask-image:linear-gradient(90deg,#0003 25%,#000 70%)}
 main{width:100%;max-width:1120px;min-height:100dvh;margin:auto;padding:40px 20px;display:grid;grid-template-columns:minmax(0,1fr);gap:36px;align-content:center}
-h1{font-size:clamp(46px,9vw,92px);line-height:.95;text-transform:uppercase;margin:0;text-wrap:balance;overflow-wrap:anywhere}
+h1,button,.fila span,.alerta strong{font-family:Montserrat,"Segoe UI",sans-serif}
+h1{font-size:clamp(40px,7vw,76px);line-height:1.02;letter-spacing:-.02em;margin:0;text-wrap:balance;overflow-wrap:anywhere}
 p{margin:0;overflow-wrap:anywhere}
 .texto{color:var(--suave);font-size:21px;margin-top:16px;max-width:32ch}
 .canales{display:flex;flex-wrap:wrap;gap:10px 26px;margin:28px 0 0;padding:0;list-style:none}
@@ -60,6 +61,8 @@ small{color:var(--suave);font-size:15px;line-height:1.35}
 .alerta p:last-child:not(:empty){margin-top:6px}
 .volver{color:var(--marca);display:inline-block;margin-top:24px}
 [hidden]{display:none!important}
+.pie{display:flex;justify-content:center;align-items:center;gap:8px;padding:18px 20px 26px;color:var(--suave);font-size:14px}
+.pie a{color:var(--texto);font-weight:500;text-decoration:none}.pie a:hover{text-decoration:underline}.pie svg{width:18px;height:17px}
 @media(min-width:900px){main.dos{grid-template-columns:minmax(0,1fr) 440px;gap:72px;align-items:center}form{padding:30px 28px}}
 @media(max-width:899px){.plano{opacity:.16}.alerta{margin-top:28px}}`;
 
@@ -67,6 +70,9 @@ const PLANO = `<svg class="plano" viewBox="0 0 1280 720" preserveAspectRatio="xM
 <path stroke-width="5" d="M330 95H1400M330 95V800M330 520H520M700 95v190M700 360v155M590 520h230M820 520v110M1080 95v215M1080 380v250M900 520h500M820 700h600"/>
 <path stroke-width="1.2" d="M410 160h130v80H410zM430 180h90v40h-90zM420 600h60v110h-60zM700 285a75 75 0 0 1 75 75M590 520a95 95 0 0 0-95-95M1080 310a72 72 0 0 0-72 72M820 630a75 75 0 0 0-75 75M1080 630a75 75 0 0 1 75 75M690 88h90M690 102h90M324 420v90M338 420v90"/>
 <g stroke-width="2"><circle cx="770" cy="610" r="75"/><circle cx="770" cy="610" r="150" opacity=".6"/><circle cx="770" cy="610" r="228" opacity=".35"/></g></g></svg>`;
+
+// Pie con el isotipo de NEXARA: cada página cuenta con qué se hizo.
+const PIE = `<footer class="pie"><svg viewBox="0 0 542 512" aria-hidden="true"><defs><linearGradient id="nx" gradientUnits="userSpaceOnUse" x1="433" y1="0" x2="81" y2="512"><stop offset="0" stop-color="#4593E0"/><stop offset=".55" stop-color="#378ADD"/><stop offset="1" stop-color="#1D9E75"/></linearGradient></defs><path fill="url(#nx)" fill-rule="evenodd" d="M 118.89 203.26 L 118.89 352.04 L 164.75 306.18 L 164.75 249.12 Z M 423.55 162.33 L 377.85 208.02 L 377.85 265.25 L 423.55 310.94 Z M 13.71 14.82 L 13.71 497.97 L 194.04 497.97 L 194.04 386.55 L 241.87 338.72 L 300.77 338.72 L 459.07 497.01 L 528.21 497.01 L 528.21 13.71 L 347.26 13.71 L 347.26 129.21 L 299.45 177.01 L 243.31 177.01 L 81.12 14.82 Z M 71.70 89.20 L 197.28 214.78 L 197.28 300.14 L 135.42 362.00 L 135.42 439.98 L 71.70 439.98 Z M 406.27 72.35 L 470.73 72.35 L 470.73 425.26 L 345.01 299.55 L 345.01 213.63 L 406.27 152.37 Z"/><circle cx="270.9" cy="258.1" r="93.7" fill="url(#nx)"/><circle cx="270.9" cy="258.1" r="51.9" fill="#FF3B4E"/></svg><span>Hecho con <a href="https://nexara.lat" rel="noopener">NEXARA LIVE</a></span></footer>`;
 
 const GUION = `
 const f=document.querySelector("form"),boton=f.querySelector("button"),error=document.querySelector("#error"),otro=f.otro,ver=id=>document.getElementById(id);
@@ -90,8 +96,8 @@ addEventListener("pageshow",()=>{boton.disabled=false;montos()});montos();`;
 function html(p, titulo, clase, cuerpo, guion = "") {
   const nonce = crypto.randomUUID();
   const documento = `<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapar(titulo)}</title><meta property="og:title" content="${escapar(titulo)}"><meta name="theme-color" content="#0d1318">
-<style nonce="${nonce}">${estilo(p.color)}</style>${PLANO}<main class="${clase}">${cuerpo}</main>${guion && `<script nonce="${nonce}">${guion}</script>`}</html>`;
+<title>${escapar(titulo)}</title><meta property="og:title" content="${escapar(titulo)}"><meta name="theme-color" content="#0b1219">
+<style nonce="${nonce}">${estilo(p.color)}</style>${PLANO}<main class="${clase}">${cuerpo}</main>${PIE}${guion && `<script nonce="${nonce}">${guion}</script>`}</html>`;
   return new Response(documento, {
     headers: {
       "content-type": "text/html; charset=utf-8",
