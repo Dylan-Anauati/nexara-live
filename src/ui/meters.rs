@@ -337,7 +337,7 @@ mod tests {
         let low = segments(-30.);
         assert_eq!(low.len(), 1);
         // Pasar por RGB para mezclar redondea el último decimal.
-        let same = |a: Hsla, b: Hsla| {
+        let same = |a: gpui_kit::Hsla, b: gpui_kit::Hsla| {
             let (a, b) = (a.to_rgb(), b.to_rgb());
             (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs()) < 1e-4
         };
