@@ -73,6 +73,8 @@ struct Hidden {
 pub struct Cut {
     signal: Signal,
     hidden: Option<Hidden>,
+    /// En este directo ya llegó imagen: lo perdido antes de empezar no es un corte.
+    arrived: bool,
     /// Alguien cambió de escena: hasta que vuelva la señal, no se toca nada.
     hands_off: bool,
 }
@@ -88,12 +90,14 @@ impl Cut {
         if !gone {
             self.hands_off = false;
         }
-        if !seen.streaming || seen.studio || seen.left_on_purpose || seen.last_image.is_none() {
+        let fresh = seen.last_image.is_some_and(|last| now.saturating_duration_since(last) < GAP);
+        self.arrived = seen.streaming && (self.arrived || fresh);
+        if !seen.streaming || seen.studio || seen.last_image.is_none() {
             self.hidden = None;
             return None;
         }
         let Some(hidden) = &mut self.hidden else {
-            if !gone || self.hands_off || !seen.on_air {
+            if !gone || self.hands_off || !seen.on_air || seen.left_on_purpose || !self.arrived {
                 return None;
             }
             let showing = seen.cut_scene.unwrap_or(seen.scene);
@@ -109,6 +113,11 @@ impl Cut {
             let (back, showing) = (hidden.back, hidden.showing);
             self.hidden = None;
             return (back != showing).then_some(Action::Return { scene: back });
+        }
+        if seen.left_on_purpose {
+            // Se fue a propósito: no termina el directo, pero si vuelve, se le ve.
+            hidden.since = now;
+            return None;
         }
         if !hidden.ended && seen.end_after.is_some_and(|after| now.saturating_duration_since(hidden.since) >= after) {
             hidden.ended = true;
@@ -266,6 +275,40 @@ mod tests {
         (live.image, live.seen.cut_scene) = (false, None);
         live.run(5.0);
         live.seen.on_air = false;
+        assert_eq!(live.run(3600.0), []);
+    }
+
+    #[test]
+    fn reconnecting_by_hand_also_returns() {
+        let mut live = Live::new();
+        live.image = false;
+        assert_eq!(live.run(5.0).len(), 1);
+        // Toca «Desconectar» y, un rato después, «Conectar».
+        live.seen.left_on_purpose = true;
+        assert_eq!(live.run(3600.0), [], "si se fue a propósito, no termina");
+        live.seen.left_on_purpose = false;
+        assert_eq!(live.run(5.0), []);
+        live.image = true;
+        assert_eq!(live.run(10.0).last().unwrap().1, Action::Return { scene: PHONE });
+        assert_eq!(live.seen.scene, PHONE);
+    }
+
+    #[test]
+    fn a_phone_lost_before_the_stream_ends_nothing() {
+        let mut live = Live::new();
+        (live.seen.streaming, live.image) = (false, false);
+        live.run(600.0);
+        live.seen.streaming = true;
+        assert_eq!(live.run(3600.0), [], "no se cortó en este directo");
+        // Cuando vuelve, los cortes cuentan.
+        live.image = true;
+        live.run(10.0);
+        live.image = false;
+        assert_eq!(live.run(5.0).len(), 1);
+        // Y el directo siguiente empieza de cero.
+        live.seen.streaming = false;
+        live.run(1.0);
+        (live.seen.streaming, live.seen.scene, live.seen.on_air) = (true, PHONE, true);
         assert_eq!(live.run(3600.0), []);
     }
 

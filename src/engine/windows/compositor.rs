@@ -486,6 +486,7 @@ impl Compositor {
             if iw < 1.0 || ih < 1.0 {
                 continue;
             }
+            let (iw, ih) = source.kind.native_size((iw, ih));
             // The uncropped size is the reference for the crop.
             self.note_size(source.id, (iw, ih));
             let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));

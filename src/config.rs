@@ -2531,6 +2531,20 @@ impl SourceKind {
 
     /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
     /// imagen y la cuenta atrás cambia de tamaño según el texto que muestra.
+    /// El tamaño con el que cuenta una imagen suya para encajarla y recortarla. El
+    /// celular baja de tamaño con mala señal: cuenta siempre como si fuera grande,
+    /// para que el recorte no cambie el encuadre.
+    pub fn native_size(&self, (w, h): (f32, f32)) -> (f32, f32) {
+        if !matches!(self, Self::Phone) || w < 1.0 || h < 1.0 {
+            return (w, h);
+        }
+        const LONG: f32 = 1920.0;
+        // 854 x 480 no es 16:9 exacto.
+        let short = LONG * w.min(h) / w.max(h);
+        let short = if (short - 1080.0).abs() < 8.0 { 1080.0 } else { short.round() };
+        if w >= h { (LONG, short) } else { (short, LONG) }
+    }
+
     pub fn supports_crop(&self) -> bool {
         !matches!(
             self,
@@ -4408,6 +4422,21 @@ mod tests {
         let crop = Crop { left: -5.0, top: 10.4, right: 5000.0, bottom: 1200.0 }.clamped(FULL_HD);
         assert_eq!(crop, Crop { left: 0.0, top: 10.0, right: 1912.0, bottom: 1062.0 });
         assert_eq!(crop.visible(FULL_HD), (MIN_VISIBLE, MIN_VISIBLE));
+    }
+
+    #[test]
+    fn the_phone_keeps_its_framing_when_it_lowers_the_quality() {
+        let crop = Crop { left: 400.0, top: 100.0, right: 0.0, bottom: 0.0 };
+        let seen = |size| {
+            let size = SourceKind::Phone.native_size(size);
+            (crop.uv(size), size)
+        };
+        for size in [(1280.0, 720.0), (854.0, 480.0), (856.0, 480.0)] {
+            assert_eq!(seen(size), seen(FULL_HD), "{size:?}");
+        }
+        assert_eq!(seen((480.0, 854.0)), seen((1080.0, 1920.0)));
+        assert_eq!(SourceKind::Phone.native_size((1440.0, 1080.0)), (1920.0, 1440.0));
+        assert_eq!(SourceKind::Color { rgb: 0 }.native_size((854.0, 480.0)), (854.0, 480.0), "sólo el celular");
     }
 
     #[test]

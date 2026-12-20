@@ -118,6 +118,24 @@ SOFTWARE.
 
 [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library), copyright © Project Nayuki, MIT License (text below, under Rust crates).
 
+### The phone as a camera (SRT)
+
+[srt-protocol 0.5.1](https://github.com/russelltg/srt-rs), Apache License 2.0 (text below, under Rust crates).
+
+Under the MIT License (text below, under Rust crates):
+
+- [aead 0.5.2](https://github.com/RustCrypto/traits) and [aes-gcm 0.10.3](https://github.com/RustCrypto/AEADs), copyright (c) 2019 The RustCrypto Project Developers
+- [convert_case 0.4.0](https://github.com/rutrum/convert-case), by its authors
+- [ctr 0.9.2](https://github.com/RustCrypto/block-modes), copyright (c) 2018-2022 RustCrypto Developers
+- [derive_more 0.99.20](https://github.com/JelteF/derive_more), copyright (c) 2016 Jelte Fennema
+- [ghash 0.5.1](https://github.com/RustCrypto/universal-hashes), copyright (c) 2019 RustCrypto Developers, and [polyval 0.6.2](https://github.com/RustCrypto/universal-hashes), copyright (c) 2019-2023 RustCrypto Developers
+- [keyed_priority_queue 0.4.2](https://github.com/AngelicosPhosphoros/keyed_priority_queue), by its authors
+- [opaque-debug 0.3.1](https://github.com/RustCrypto/utils), copyright (c) 2018-2024 The RustCrypto Project Developers
+- [sha-1 0.10.1](https://github.com/RustCrypto/hashes), copyright (c) 2006-2009 Graydon Hoare, 2009-2013 Mozilla Foundation, 2016 Artyom Pavlov
+- [streaming-stats 0.2.3](https://github.com/BurntSushi/rust-stats), copyright (c) 2015 Andrew Gallant
+- [take-until 0.2.0](https://github.com/hdevalke/take-until), copyright 2019 Hannes De Valkeneer
+- [universal-hash 0.5.1](https://github.com/RustCrypto/traits), copyright (c) 2019-2020 RustCrypto Developers
+
 ## Rust crates
 
 - [MIT License](#MIT) (374)

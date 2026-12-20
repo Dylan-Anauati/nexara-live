@@ -6,7 +6,7 @@ use super::audio::AudioInput;
 use super::capture::FrameSlot;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Dónde se le espera y la clave del código QR.
@@ -35,6 +35,8 @@ pub struct Phone {
     link: Mutex<Option<LinkSettings>>,
     status: Mutex<Status>,
     last_image: Mutex<Option<Instant>>,
+    /// A quién le toca contar cómo va: el anterior puede tardar en cerrarse.
+    turn: AtomicU64,
     pub audio: Arc<AudioInput>,
     /// Silenciado por el usuario.
     muted: AtomicBool,
@@ -54,6 +56,28 @@ impl Phone {
     /// Cuándo llegó la última imagen.
     pub fn last_image(&self) -> Option<Instant> {
         *self.last_image.lock()
+    }
+
+    /// Empieza de cero con otro; lo que diga el anterior ya no cuenta.
+    fn take_turn(&self) -> u64 {
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.status.lock() = Status::Waiting;
+        *self.last_image.lock() = None;
+        turn
+    }
+
+    fn set_status(&self, turn: u64, status: Status) {
+        let mut current = self.status.lock();
+        if self.turn.load(Ordering::Relaxed) == turn {
+            *current = status;
+        }
+    }
+
+    fn set_image(&self, turn: u64, at: Instant) {
+        let mut last = self.last_image.lock();
+        if self.turn.load(Ordering::Relaxed) == turn {
+            *last = Some(at);
+        }
     }
 
     pub fn set_sound(&self, volume: f32, muted: bool) {
@@ -121,18 +145,19 @@ pub struct PhoneCapture {
 impl PhoneCapture {
     pub fn start(phone: Arc<Phone>, slot: Arc<FrameSlot>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let turn = phone.take_turn();
         #[cfg(windows)]
         {
             let stopped = stop.clone();
             let spawned = std::thread::Builder::new()
                 .name("nexara-celular".into())
-                .spawn(move || live::run(&phone, slot, &stopped));
+                .spawn(move || live::run(&phone, slot, turn, &stopped));
             if let Err(e) = spawned {
                 log::warn!("No se pudo esperar al celular: {e}");
             }
         }
         #[cfg(not(windows))]
-        let _ = (phone, slot);
+        let _ = (phone, slot, turn);
         Self { stop }
     }
 }
@@ -169,9 +194,7 @@ mod live {
     /// Unos segundos de vídeo y sonido sin atender.
     const QUEUED: usize = 400;
 
-    pub fn run(phone: &Phone, slot: Arc<FrameSlot>, stop: &AtomicBool) {
-        *phone.status.lock() = Status::Waiting;
-        *phone.last_image.lock() = None;
+    pub fn run(phone: &Phone, slot: Arc<FrameSlot>, turn: u64, stop: &AtomicBool) {
         let Some(link) = phone.link.lock().clone() else { return };
         let (tx, rx) = sync_channel(QUEUED);
         let home = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
@@ -190,15 +213,15 @@ mod live {
                         log::info!("El puerto {} para el celular no está libre: {e}", link.port);
                     }
                     std::thread::sleep(Duration::from_millis(300));
-                    *phone.status.lock() = Status::PortBusy;
+                    phone.set_status(turn, Status::PortBusy);
                 }
             }
         };
-        *phone.status.lock() = Status::Waiting;
+        phone.set_status(turn, Status::Waiting);
         // Sin él, el teléfono sólo prueba con la dirección del código.
         let _finder = Finder::start((home, FIND_PORT).into(), &link.key, link.port, phone.seen_live.clone())
             .inspect_err(|e| log::warn!("El celular no podrá buscar este equipo: {e}"));
-        let mut player = match Player::new(phone, slot) {
+        let mut player = match Player::new(phone, slot, turn) {
             Ok(player) => player,
             Err(e) => {
                 log::error!("No se puede ver el celular: {e}");
@@ -250,6 +273,7 @@ mod live {
 
     pub struct Player<'a> {
         phone: &'a Phone,
+        turn: u64,
         slot: Arc<FrameSlot>,
         clock: Clock,
         video: VideoDecoder,
@@ -266,9 +290,10 @@ mod live {
     }
 
     impl<'a> Player<'a> {
-        pub fn new(phone: &'a Phone, slot: Arc<FrameSlot>) -> Result<Self, platform::mf::Error> {
+        pub fn new(phone: &'a Phone, slot: Arc<FrameSlot>, turn: u64) -> Result<Self, platform::mf::Error> {
             Ok(Self {
                 phone,
+                turn,
                 slot,
                 clock: Clock::new(MARGIN),
                 video: VideoDecoder::new(true)?,
@@ -287,15 +312,15 @@ mod live {
                     log::info!("Celular conectado");
                     self.clock = Clock::new(MARGIN);
                     self.waiting.clear();
-                    *self.phone.status.lock() = Status::Connected { since: now };
+                    self.phone.set_status(self.turn, Status::Connected { since: now });
                 }
                 Event::Lost => {
                     log::info!("Se perdió la señal del celular");
-                    *self.phone.status.lock() = Status::Lost { since: now };
+                    self.phone.set_status(self.turn, Status::Lost { since: now });
                 }
                 Event::Left => {
                     log::info!("El celular se desconectó");
-                    *self.phone.status.lock() = Status::Left { since: now };
+                    self.phone.set_status(self.turn, Status::Left { since: now });
                 }
                 Event::Unit(Unit::Video { pts, data }) => {
                     let decoded = self.video.decode(&data, pts);
@@ -305,14 +330,19 @@ mod live {
                         if !self.covered {
                             self.slot.schedule(self.clock.at(pts, now), frame);
                         }
-                        *self.phone.last_image.lock() = Some(now);
+                        self.phone.set_image(self.turn, now);
                     }
                 }
                 Event::Unit(Unit::Audio { pts, data }) => {
                     let decoded = self.audio.decode(&data, pts);
                     self.note(&decoded);
                     for (pts, rate, samples) in decoded.unwrap_or_default() {
-                        self.waiting.push_back((self.clock.at(pts, now), rate, samples));
+                        let at = self.clock.at(pts, now);
+                        // Tras recuperar un retraso, lo nuevo toca antes que lo que esperaba.
+                        while self.waiting.back().is_some_and(|(later, ..)| *later >= at) {
+                            self.waiting.pop_back();
+                        }
+                        self.waiting.push_back((at, rate, samples));
                     }
                 }
             }
@@ -436,7 +466,7 @@ mod tests {
     fn image_and_sound_come_out_on_time() {
         let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
         phone.set_on_air(true);
-        let mut player = Player::new(&phone, slot.clone()).unwrap();
+        let mut player = Player::new(&phone, slot.clone(), phone.take_turn()).unwrap();
         let settings = VideoSettings {
             hevc: false, hardware: false, width: 640, height: 360, fps: 30, bitrate_bps: 1_000_000, gop: 30,
             profile: 100, cbr: true, quality: None, low_latency: true,
@@ -488,9 +518,27 @@ mod tests {
     }
 
     #[test]
+    fn the_one_being_closed_no_longer_writes() {
+        let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
+        let old = phone.take_turn();
+        let mut player = Player::new(&phone, slot, old).unwrap();
+        phone.set_image(old, Instant::now());
+        assert!(phone.last_image().is_some());
+        // Se desvincula: entra otro y el viejo aún tiene algo a medias.
+        let new = phone.take_turn();
+        assert!(phone.last_image().is_none());
+        phone.set_image(old, Instant::now());
+        player.event(Event::Lost, Instant::now());
+        assert!(phone.last_image().is_none());
+        assert_eq!(phone.status(), Status::Waiting);
+        phone.set_image(new, Instant::now());
+        assert!(phone.last_image().is_some());
+    }
+
+    #[test]
     fn a_short_goodbye_covers_nothing() {
         let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
-        let mut player = Player::new(&phone, slot.clone()).unwrap();
+        let mut player = Player::new(&phone, slot.clone(), phone.take_turn()).unwrap();
         let now = Instant::now();
         let later = |ms| now + Duration::from_millis(ms);
         player.cover(later(9000));

@@ -74,6 +74,16 @@ Settings → Live:
 
 Sources → + → Animations adds the **prize wheel**, **stream boss**, **leaderboard**, **Twitch vote**, **end credits**, **captions** and **sound GIFs**.
 
+## Phone as a camera (Windows)
+
+Sources → + → **Phone** shows a QR code. Scan it once with NEXARA LIVE for Android ("My PC") and the phone's camera and mic arrive as one more source, encrypted, over your home network. It finds the PC again if its address changes.
+
+- With a weak signal the phone lowers the quality by itself, down to 480p, and raises it again. The source keeps its size and crop.
+- If it drops for 3 seconds while live, the stream changes to the scene you chose, or the source shows "Be right back". It returns after 3 steady seconds. Changing scenes by hand leaves you in control.
+- If it doesn't come back, the stream ends after 30 minutes. You can change that or turn it off.
+- Its sound is only heard while the source is in the scene on air.
+- Other apps that send SRT with H.264 work too: the same window has their details. Don't show the code or the password on stream; **Unpair** changes them.
+
 ## Effects and sources
 
 - **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).

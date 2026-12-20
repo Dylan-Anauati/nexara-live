@@ -126,10 +126,10 @@ impl FrameSlot {
         let now = Instant::now();
         let expired = queue.partition_point(|(time, _)| *time <= now);
         queue.drain(..expired.saturating_sub(1));
-        if queue.len() == MAX_SCHEDULED {
-            queue.pop_front();
+        // Llena, se salta la nueva: quitando la más próxima no se vería ninguna.
+        if queue.len() < MAX_SCHEDULED {
+            queue.push_back((at, frame));
         }
-        queue.push_back((at, frame));
     }
 
     pub fn present_through(&self, at: Instant) {
@@ -250,6 +250,29 @@ mod tests {
         slot.present_through(start + Duration::from_millis(40));
         assert_eq!(slot.get().unwrap(), frames[2]);
         assert_eq!(slot.generation(), 2);
+    }
+
+    #[test]
+    fn frames_far_ahead_do_not_starve_the_image() {
+        use crate::engine::sys::{BufferPool, ColorMatrix};
+        #[cfg(target_os = "macos")]
+        use objc2_core_video::kCVPixelFormatType_32BGRA;
+        #[cfg(windows)]
+        use platform::cv::formats::kCVPixelFormatType_32BGRA;
+        let pool = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        let slot = FrameSlot::default();
+        let start = Instant::now() + Duration::from_secs(1);
+        // Cada imagen llega 1,5 s antes de que le toque, a 30 por segundo.
+        let mut shown = 0;
+        for i in 0..150u64 {
+            slot.schedule(start + Duration::from_millis(33 * i), pool.next().unwrap());
+            let before = slot.generation();
+            if i >= 45 {
+                slot.present_through(start + Duration::from_millis(33 * (i - 45)));
+                shown += usize::from(slot.generation() != before);
+            }
+        }
+        assert!(shown > 40, "sólo se vieron {shown}");
     }
 
     #[test]

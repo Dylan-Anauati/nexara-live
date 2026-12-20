@@ -9,9 +9,12 @@ const RESTART: i64 = 2_000_000_000;
 const WINDOW: Duration = Duration::from_secs(1);
 /// Lo más deprisa que se corrige: 0,5 ms por segundo no se oye ni se ve.
 const SLEW: f64 = 0.0005;
+/// Si sobra más que esto, tras un atasco, se recupera de una vez.
+const SURPLUS: i64 = 150_000_000;
 
 /// Deja `margin` a lo que llega más justo, sea imagen o sonido. Si algo llega
-/// tarde, se retrasa todo de una vez; lo que sobra se recupera poco a poco.
+/// tarde, se retrasa todo de una vez; lo que sobra se recupera poco a poco,
+/// salvo que sea mucho: entonces, de un salto.
 pub struct Clock {
     margin: i64,
     /// Una hora del teléfono y la de aquí que le toca.
@@ -50,6 +53,11 @@ impl Clock {
         if now.saturating_duration_since(self.window.0) >= WINDOW {
             self.error = self.window.1 - self.margin;
             self.window = (now, i64::MAX);
+            if self.error > SURPLUS {
+                let surplus = std::mem::take(&mut self.error);
+                (self.origin, self.last) = (Some((from, shift(here, -surplus))), now);
+                return shift(at, -surplus).max(now);
+            }
         }
         let most = (now.saturating_duration_since(self.last).as_nanos() as f64 * SLEW) as i64;
         self.last = now;
@@ -116,6 +124,24 @@ mod tests {
             before = Some(image);
         }
         assert!(jumps <= 1, "{jumps}");
+    }
+
+    #[test]
+    fn a_stall_does_not_leave_everything_late() {
+        for stall in [300u64, 800, 1000, 1500, 1900] {
+            let (mut c, t) = (Clock::new(MARGIN), Instant::now());
+            let mut spare = 0;
+            for i in 0..300u64 {
+                // Lo de ese rato llega de golpe al final.
+                let sent = i * 33;
+                let now = t + ms(if (3000..3000 + stall).contains(&sent) { 3000 + stall } else { sent });
+                let at = c.at(i * 2970, now);
+                assert!(at >= now);
+                spare = signed(at, now) / 1_000_000;
+                assert!(sent < 3000 + stall + 2500 || spare <= 260, "{spare} ms de más tras {stall} ms");
+            }
+            assert!(spare <= 260, "{spare}");
+        }
     }
 
     #[test]
