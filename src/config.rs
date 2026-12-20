@@ -1201,6 +1201,8 @@ pub enum SourceKind {
     },
     Window { window_id: u32, title: String },
     Camera { device_id: String },
+    /// El celular emparejado (ver `PhoneCamera`).
+    Phone,
     Image { path: String },
     /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
     Video {
@@ -2550,6 +2552,7 @@ impl SourceKind {
             SourceKind::Display { .. }
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
+                | SourceKind::Phone
                 | SourceKind::Image { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_)
@@ -2558,7 +2561,7 @@ impl SourceKind {
 
     /// Quitar el fondo sólo tiene sentido con una persona delante de la cámara.
     pub fn supports_background_removal(&self) -> bool {
-        matches!(self, SourceKind::Camera { .. } | SourceKind::Video { .. })
+        matches!(self, SourceKind::Camera { .. } | SourceKind::Phone | SourceKind::Video { .. })
     }
 
     pub fn type_label(&self) -> &'static str {
@@ -2566,6 +2569,7 @@ impl SourceKind {
             SourceKind::Display { .. } => tr("Pantalla", "Screen"),
             SourceKind::Window { .. } => tr("Ventana", "Window"),
             SourceKind::Camera { .. } => tr("Cámara", "Camera"),
+            SourceKind::Phone => tr("Celular", "Phone"),
             SourceKind::Image { .. } => tr("Imagen", "Image"),
             SourceKind::Video { .. } => tr("Vídeo", "Video"),
             SourceKind::Color { .. } => "Color",
@@ -2903,7 +2907,7 @@ impl Source {
     pub fn new(name: impl Into<String>, kind: SourceKind, canvas: (u32, u32)) -> Self {
         let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
         let (x, y, w, h) = match &kind {
-            SourceKind::Camera { .. } => {
+            SourceKind::Camera { .. } | SourceKind::Phone => {
                 let w = (cw * 0.28).round();
                 let h = (w * 9.0 / 16.0).round();
                 (cw - w - 32.0, ch - h - 32.0, w, h)

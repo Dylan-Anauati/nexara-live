@@ -45,6 +45,8 @@ pub enum CaptureKey {
     Video(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
     Browser(BrowserSource),
+    /// El celular emparejado: sólo hay uno.
+    Phone,
 }
 
 impl CaptureKey {
@@ -57,13 +59,14 @@ impl CaptureKey {
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
+            SourceKind::Phone => Some(CaptureKey::Phone),
             _ => None,
         }
     }
 }
 
 /// Frames con PTS futuro que se retienen como mucho por captura.
-const MAX_SCHEDULED: usize = 12;
+const MAX_SCHEDULED: usize = 24;
 
 /// Lo que entrega de verdad una cámara en uso.
 #[derive(Clone, Copy, Debug, PartialEq)]

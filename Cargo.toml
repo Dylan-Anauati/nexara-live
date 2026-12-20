@@ -49,6 +49,7 @@ rustix = { version = "1", features = ["event", "fs"] }
 [target.'cfg(windows)'.dependencies]
 platform_windows = { package = "midulive-platform-windows", path = "crates/platform-windows" }
 raw-window-handle = "0.6"
+phone_camera = { package = "nexara-phone", path = "crates/phone" }
 image = { version = "0.25", default-features = false, features = ["gif"] }
 qrcodegen = "1.8"
 whisper = { package = "nexara-whisper", path = "crates/whisper" }

@@ -1,0 +1,380 @@
+//! El celular como cámara: espera al teléfono, descodifica lo que manda y lo
+//! entrega como una captura más. Sólo hay uno. Vive mientras la fuente esté en
+//! alguna escena: cambiar de escena no lo desconecta.
+
+use super::audio::AudioInput;
+use super::capture::FrameSlot;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// Dónde se le espera y con qué contraseña.
+#[derive(Clone, PartialEq)]
+pub struct LinkSettings {
+    pub port: u16,
+    pub passphrase: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Status {
+    /// Aún no ha entrado ninguno.
+    #[default]
+    Waiting,
+    Connected { since: Instant },
+    /// Se perdió la señal.
+    Lost { since: Instant },
+    /// Otro programa usa el puerto.
+    PortBusy,
+}
+
+#[derive(Default)]
+pub struct Phone {
+    link: Mutex<Option<LinkSettings>>,
+    status: Mutex<Status>,
+    last_image: Mutex<Option<Instant>>,
+    pub audio: Arc<AudioInput>,
+    /// Silenciado por el usuario.
+    muted: AtomicBool,
+    /// La fuente se ve en la escena en emisión: sólo entonces suena.
+    on_air: AtomicBool,
+    /// La fuente está en alguna escena.
+    wanted: AtomicBool,
+}
+
+impl Phone {
+    pub fn status(&self) -> Status {
+        *self.status.lock()
+    }
+
+    /// Cuándo llegó la última imagen.
+    pub fn last_image(&self) -> Option<Instant> {
+        *self.last_image.lock()
+    }
+
+    pub fn set_sound(&self, volume: f32, muted: bool) {
+        self.audio.set_volume(volume);
+        self.muted.store(muted, Ordering::Relaxed);
+        self.apply_mute();
+    }
+
+    pub(super) fn set_on_air(&self, on: bool) {
+        self.on_air.store(on, Ordering::Relaxed);
+        self.apply_mute();
+    }
+
+    /// Si ahora mismo se le oye.
+    pub fn audible(&self) -> bool {
+        self.on_air.load(Ordering::Relaxed) && !self.muted.load(Ordering::Relaxed)
+    }
+
+    fn apply_mute(&self) {
+        self.audio.set_muted(!self.audible());
+    }
+
+    /// Devuelve si cambió.
+    pub(super) fn set_link(&self, link: Option<LinkSettings>) -> bool {
+        let mut current = self.link.lock();
+        let changed = *current != link;
+        *current = link;
+        changed
+    }
+
+    pub(super) fn set_wanted(&self, wanted: bool) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+    }
+
+    pub(super) fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+}
+
+/// Espera y recibe mientras exista.
+pub struct PhoneCapture {
+    stop: Arc<AtomicBool>,
+}
+
+impl PhoneCapture {
+    pub fn start(phone: Arc<Phone>, slot: Arc<FrameSlot>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        {
+            let stopped = stop.clone();
+            let spawned = std::thread::Builder::new()
+                .name("nexara-celular".into())
+                .spawn(move || live::run(&phone, slot, &stopped));
+            if let Err(e) = spawned {
+                log::warn!("No se pudo esperar al celular: {e}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (phone, slot);
+        Self { stop }
+    }
+}
+
+impl Drop for PhoneCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+mod live {
+    use super::*;
+    use crate::engine::audio::SAMPLE_RATE;
+    use phone_camera::playout::Clock;
+    use phone_camera::receiver::{Event, Receiver};
+    use phone_camera::ts::Unit;
+    use platform::decode::{AudioDecoder, VideoDecoder};
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::Duration;
+
+    /// Lo que espera SRT para recuperar paquetes perdidos, en la red de casa.
+    const LATENCY: Duration = Duration::from_millis(250);
+    /// Lo que sobra entre que llega lo que más tarda y el momento de usarlo.
+    const MARGIN: Duration = Duration::from_millis(60);
+    /// El mezclador guarda un cuarto de segundo: el sonido se le da a su hora.
+    const SOUND_AHEAD: Duration = Duration::from_millis(90);
+    /// Unos segundos de vídeo y sonido sin atender.
+    const QUEUED: usize = 400;
+
+    pub fn run(phone: &Phone, slot: Arc<FrameSlot>, stop: &AtomicBool) {
+        *phone.status.lock() = Status::Waiting;
+        *phone.last_image.lock() = None;
+        let Some(link) = phone.link.lock().clone() else { return };
+        let (tx, rx) = sync_channel(QUEUED);
+        let home = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+        let _receiver = loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let tx = tx.clone();
+            let sink = Box::new(move |event| drop(tx.try_send(event)));
+            match Receiver::start((home, link.port).into(), link.passphrase.clone(), LATENCY, sink) {
+                Ok(receiver) => break receiver,
+                Err(e) => {
+                    // Al volver a abrir, la anterior puede tardar un momento en cerrarse.
+                    if *phone.status.lock() != Status::PortBusy {
+                        log::info!("El puerto {} para el celular no está libre: {e}", link.port);
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    *phone.status.lock() = Status::PortBusy;
+                }
+            }
+        };
+        *phone.status.lock() = Status::Waiting;
+        let mut player = match Player::new(phone, slot) {
+            Ok(player) => player,
+            Err(e) => {
+                log::error!("No se puede ver el celular: {e}");
+                return;
+            }
+        };
+        while !stop.load(Ordering::Relaxed) {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(event) => player.event(event, Instant::now()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            player.sound(Instant::now());
+        }
+        phone.audio.clear();
+    }
+
+    pub struct Player<'a> {
+        phone: &'a Phone,
+        slot: Arc<FrameSlot>,
+        clock: Clock,
+        video: VideoDecoder,
+        audio: AudioDecoder,
+        /// Sonido que aún no toca.
+        waiting: VecDeque<(Instant, u32, Vec<f32>)>,
+        /// Ya se avisó de un error, hasta que vuelva a ir bien.
+        failing: bool,
+    }
+
+    impl<'a> Player<'a> {
+        pub fn new(phone: &'a Phone, slot: Arc<FrameSlot>) -> Result<Self, platform::mf::Error> {
+            Ok(Self {
+                phone,
+                slot,
+                clock: Clock::new(MARGIN),
+                video: VideoDecoder::new(true)?,
+                audio: AudioDecoder::new()?,
+                waiting: VecDeque::new(),
+                failing: false,
+            })
+        }
+
+        pub fn event(&mut self, event: Event, now: Instant) {
+            match event {
+                Event::Connected(_) => {
+                    log::info!("Celular conectado");
+                    self.clock = Clock::new(MARGIN);
+                    self.waiting.clear();
+                    *self.phone.status.lock() = Status::Connected { since: now };
+                }
+                Event::Lost => {
+                    log::info!("Se perdió la señal del celular");
+                    *self.phone.status.lock() = Status::Lost { since: now };
+                }
+                Event::Unit(Unit::Video { pts, data }) => {
+                    let decoded = self.video.decode(&data, pts);
+                    self.note(&decoded);
+                    for (pts, frame) in decoded.unwrap_or_default() {
+                        self.slot.schedule(self.clock.at(pts, now), frame);
+                        *self.phone.last_image.lock() = Some(now);
+                    }
+                }
+                Event::Unit(Unit::Audio { pts, data }) => {
+                    let decoded = self.audio.decode(&data, pts);
+                    self.note(&decoded);
+                    for (pts, rate, samples) in decoded.unwrap_or_default() {
+                        self.waiting.push_back((self.clock.at(pts, now), rate, samples));
+                    }
+                }
+            }
+        }
+
+        /// Da al mezclador el sonido que ya toca.
+        pub fn sound(&mut self, now: Instant) {
+            while self.waiting.front().is_some_and(|(at, ..)| *at <= now + SOUND_AHEAD) {
+                let Some((at, rate, samples)) = self.waiting.pop_front() else { return };
+                if rate == SAMPLE_RATE {
+                    self.phone.audio.push_interleaved(&samples, 2, Some(at));
+                } else {
+                    let pairs = samples.as_chunks::<2>().0;
+                    self.phone.audio.push_resampled(pairs.len(), rate, Some(at), |i| pairs[i]);
+                }
+            }
+        }
+
+        fn note<T>(&mut self, result: &Result<T, platform::mf::Error>) {
+            if let Err(e) = result
+                && !self.failing
+            {
+                log::warn!("No se entiende lo que manda el celular: {e}");
+            }
+            self.failing = result.is_err();
+        }
+    }
+
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::live::Player;
+    use super::*;
+    use crate::config::{Config, Scene, Source, SourceKind};
+    use crate::engine::Engine;
+    use phone_camera::receiver::Event;
+    use phone_camera::ts::Unit;
+    use platform::mf::{AacTransform, VideoEncoder, VideoSettings};
+    use std::time::Duration;
+
+    fn scenes() -> Config {
+        let mut cfg = Config::default();
+        (cfg.audio.mic_enabled, cfg.audio.system_enabled) = (false, false);
+        let mut with = Scene::new("Con");
+        with.sources = vec![Source::new("Celular", SourceKind::Phone, (1920, 1080))];
+        let mut without = Scene::new("Sin");
+        without.sources = vec![Source::new("Fondo", SourceKind::Color { rgb: 0 }, (1920, 1080))];
+        (cfg.active_scene, cfg.scenes) = (with.id, vec![with, without]);
+        cfg
+    }
+
+    #[test]
+    fn the_phone_source_is_saved_and_read() {
+        let text = serde_json::to_string(&SourceKind::Phone).unwrap();
+        assert_eq!(serde_json::from_str::<SourceKind>(&text).unwrap(), SourceKind::Phone);
+    }
+
+    #[test]
+    fn sound_only_on_air() {
+        let mut cfg = scenes();
+        let (engine, _preview) = Engine::new(&cfg);
+        let phone = engine.phone().clone();
+        assert!(phone.audible());
+        engine.set_scene(&cfg.scenes[1]);
+        assert!(!phone.audible(), "en la otra escena no suena");
+        assert!(phone.wanted(), "pero sigue esperándolo");
+        engine.set_scene(&cfg.scenes[0]);
+        assert!(phone.audible());
+        phone.set_sound(1.0, true);
+        assert!(!phone.audible());
+        phone.set_sound(1.0, false);
+        cfg.scenes[0].sources[0].visible = false;
+        engine.set_scene(&cfg.scenes[0]);
+        assert!(!phone.audible(), "oculto no suena");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_phone_keeps_waiting_while_it_is_in_some_scene() {
+        let mut cfg = scenes();
+        let (engine, _preview) = Engine::new(&cfg);
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        engine.set_phone_link(Some(LinkSettings { port, passphrase: "una clave de prueba".into() }));
+        let busy = || std::net::UdpSocket::bind(("127.0.0.1", port)).is_err();
+        let wait = |want: bool, what: &str| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while busy() != want {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(true, "lo espera");
+        engine.set_scene(&cfg.scenes[1]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(busy(), "cambiar de escena no lo desconecta");
+        cfg.scenes.remove(0);
+        engine.set_scenes(&cfg.scenes);
+        engine.set_scene(&cfg.scenes[0]);
+        wait(false, "sin la fuente, deja el puerto libre");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn image_and_sound_come_out_on_time() {
+        let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
+        phone.set_on_air(true);
+        let mut player = Player::new(&phone, slot.clone()).unwrap();
+        let settings = VideoSettings {
+            hevc: false, hardware: false, width: 640, height: 360, fps: 30, bitrate_bps: 1_000_000, gop: 30,
+            profile: 100, cbr: true, quality: None, low_latency: true,
+        };
+        let mut encoder = VideoEncoder::new(&settings).unwrap();
+        let pool = crate::engine::sys::BufferPool::new(
+            640, 360, platform::cv::formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, crate::engine::sys::ColorMatrix::Bt709,
+        ).unwrap();
+        let data = encoder.encode(&pool.next().unwrap(), 0, 333_333, true).unwrap().remove(0).data;
+        let mut aac = AacTransform::new(48_000, 2, 128_000).unwrap();
+        let sound: Vec<u8> = (0..6)
+            .flat_map(|_| aac.encode(&[3000; 2048]).unwrap())
+            .flat_map(|unit| {
+                let len = unit.data.len() + 7;
+                let head = [0xFF, 0xF1, 0x4C, 0x80 | (len >> 11) as u8, (len >> 3) as u8, (len << 5) as u8 | 0x1F, 0xFC];
+                [&head[..], &unit.data].concat()
+            })
+            .collect();
+        let now = Instant::now();
+        player.event(Event::Connected(([127, 0, 0, 1], 1).into()), now);
+        assert_eq!(phone.status(), Status::Connected { since: now });
+        player.event(Event::Unit(Unit::Video { pts: 9000, data }), now);
+        player.event(Event::Unit(Unit::Audio { pts: 9000, data: sound }), now);
+        assert_eq!(phone.last_image(), Some(now));
+        slot.present_through(now + Duration::from_millis(50));
+        assert!(slot.get().is_none(), "aún no toca");
+        slot.present_through(now + Duration::from_millis(61));
+        assert_eq!(slot.get().unwrap().width(), 640);
+        assert!(!phone.audio.is_live());
+        player.sound(now);
+        assert!(phone.audio.is_live());
+        player.event(Event::Lost, now);
+        assert_eq!(phone.status(), Status::Lost { since: now });
+        assert!(slot.get().is_some(), "se queda la última imagen");
+    }
+}

@@ -950,6 +950,7 @@ impl Compositor {
                 SourceKind::Display { .. }
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
+                | SourceKind::Phone
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_) => frame_for(index).map(|s| (LayerFrame::Live(s.frame), s.person)),
             };

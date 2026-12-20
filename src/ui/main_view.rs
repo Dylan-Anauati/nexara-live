@@ -4882,6 +4882,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Display { .. } => AppIcon::Monitor.icon(),
         SourceKind::Window { .. } => AppIcon::Window.icon(),
         SourceKind::Camera { .. } => AppIcon::Camera.icon(),
+        SourceKind::Phone => AppIcon::Smartphone.icon(),
         SourceKind::Image { .. } => AppIcon::Image.icon(),
         SourceKind::Video { .. } => AppIcon::Film.icon(),
         SourceKind::Color { .. } => Icon::new(IconName::Palette),

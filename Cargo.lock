@@ -4062,6 +4062,7 @@ dependencies = [
  "log",
  "midulive-platform",
  "midulive-platform-windows",
+ "nexara-phone",
  "nexara-whisper",
  "nnnoiseless",
  "objc2 0.6.5",

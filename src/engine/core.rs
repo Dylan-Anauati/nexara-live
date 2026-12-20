@@ -12,6 +12,7 @@ use super::enhanced::{EnhancedState, Interleaver};
 use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
+use super::phone::{LinkSettings, Phone};
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::{self, Recorder};
 use super::replay::Replay;
@@ -456,6 +457,8 @@ struct Inner {
     /// (o grabando) siguen abiertas: al cambiar de escena ya tienen imagen.
     standby: Mutex<Vec<CaptureKey>>,
     capture_slots: Mutex<Arc<CaptureSlots>>,
+    /// El celular como cámara.
+    phone: Arc<Phone>,
     audio_sessions: Mutex<AudioSessions>,
     /// Mientras haya alguna página web con sonido.
     page_audio: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
@@ -525,6 +528,11 @@ fn plays_songs(scenes: &[Scene]) -> bool {
     scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(s.kind, SourceKind::NowPlaying(_)))
 }
 
+/// ¿Alguna escena tiene la fuente «Celular»?
+fn has_phone(scenes: &[Scene]) -> bool {
+    scenes.iter().flat_map(|s| &s.sources).any(|s| s.kind == SourceKind::Phone)
+}
+
 /// Capturas que conviene tener abiertas en directo aunque no se vean: las que
 /// tardan en dar su primera imagen (abrir una pantalla o una cámara lleva de
 /// 0,2 a 1 s, más que una transición). Los vídeos y las páginas no: sonarían o
@@ -577,7 +585,7 @@ impl Inner {
             if entry._session.downcast_ref::<Reopening>().is_none() {
                 return;
             }
-            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
+            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming, &inner.phone);
         });
     }
 
@@ -617,6 +625,11 @@ impl Inner {
                 }
             }
         }
+        // Salir de su escena no desconecta al celular, pero deja de oírse.
+        self.phone.set_on_air(scene.sources.iter().any(|s| s.kind == SourceKind::Phone && shown(s, vertical)));
+        if self.phone.wanted() && !needed.contains(&CaptureKey::Phone) {
+            needed.push(CaptureKey::Phone);
+        }
         // Captura → calidad del recorte (rápida sólo si todas sus fuentes la piden)
         // y cuánto desenfocar el fondo (lo que pida la que más).
         let mut segmented: HashMap<CaptureKey, (bool, f32)> = HashMap::new();
@@ -647,7 +660,7 @@ impl Inner {
                 self.mixer.add_input(&control.audio);
                 control
             });
-            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming);
+            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming, &self.phone);
             captures.insert(key, CaptureEntry { slot, video: control, segmenter: None, _session: session });
         }
         for (key, entry) in captures.iter_mut() {
@@ -754,6 +767,7 @@ impl Engine {
             captures: Mutex::new(HashMap::new()),
             standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             capture_slots: Mutex::default(),
+            phone: Arc::default(),
             audio_sessions: Mutex::new(AudioSessions::default()),
             page_audio: Mutex::default(),
             preview: Mutex::new([None, None]),
@@ -788,6 +802,8 @@ impl Engine {
         });
         #[cfg(windows)]
         inner.now_playing.want(plays_songs(&config.scenes));
+        inner.phone.set_wanted(has_phone(&config.scenes));
+        inner.mixer.add_input(&inner.phone.audio);
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
         // avisa al hilo de control y nunca espera a que termine ese ajuste.
         let (adapt_tx, adapt_rx) = crossbeam_channel::bounded(1);
@@ -908,7 +924,7 @@ impl Engine {
         self.inner.mixer.add_input(&control.audio);
         let video = self.inner.video.lock().clone();
         let key = CaptureKey::Video(settings.path.clone());
-        let session = super::start_capture(&key, slot.clone(), &video, Some(control.clone()), &self.inner.consuming);
+        let session = super::start_capture(&key, slot.clone(), &video, Some(control.clone()), &self.inner.consuming, &self.inner.phone);
         Some(StingerPlay { slot, settings, started: None, _control: control, _session: session })
     }
 
@@ -1015,6 +1031,7 @@ impl Engine {
         *self.inner.standby.lock() = standby_captures(scenes, vertical);
         #[cfg(windows)]
         self.inner.now_playing.want(plays_songs(scenes));
+        self.inner.phone.set_wanted(has_phone(scenes));
     }
 
     /// Un arrastre sólo cambia la geometría. Los lectores conservan su escena
@@ -1095,6 +1112,17 @@ impl Engine {
         }
         let mut current = self.inner.preview_canvases.lock();
         *current = wanted;
+    }
+
+    pub fn phone(&self) -> &Arc<Phone> {
+        &self.inner.phone
+    }
+
+    /// Con qué se espera al celular. Al cambiar, el que estuviera se corta.
+    pub fn set_phone_link(&self, link: Option<LinkSettings>) {
+        if self.inner.phone.set_link(link) {
+            self.restart_capture(&SourceKind::Phone);
+        }
     }
 
     /// Cierra y vuelve a abrir la captura de una fuente (recargar una página).

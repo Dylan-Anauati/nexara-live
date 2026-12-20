@@ -16,6 +16,7 @@ pub mod gpu;
 #[cfg_attr(windows, path = "windows/media.rs")]
 pub mod media;
 pub mod output;
+pub mod phone;
 pub mod recorder;
 #[cfg(windows)]
 pub mod animation;
@@ -58,6 +59,7 @@ pub fn start_capture(
     video: &VideoSettings,
     control: Option<Arc<media::VideoControl>>,
     consuming: &Arc<AtomicBool>,
+    phone: &Arc<phone::Phone>,
 ) -> Arc<dyn Any + Send + Sync> {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
     match key {
@@ -76,6 +78,7 @@ pub fn start_capture(
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
         }
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
+        CaptureKey::Phone => Arc::new(phone::PhoneCapture::start(phone.clone(), slot)),
     }
 }
 
