@@ -598,8 +598,8 @@ impl MainView {
         log::warn!("Windows no termina de abrir el audio: {what}");
         let text = if what == "microphone" {
             tr(
-                "Windows no responde al abrir el micrófono: ahora no se te oye. Si es inalámbrico, mira que esté encendido; si no vuelve, desconéctalo y conéctalo.",
-                "Windows isn't responding when opening the microphone: you can't be heard right now. If it's wireless, check that it's on; if it doesn't come back, unplug it and plug it in again.",
+                "Windows no responde al abrir el micrófono: ahora no se te oye. Mira si tu antivirus (Kaspersky, por ejemplo) te está pidiendo permiso para usarlo.",
+                "Windows isn't responding when opening the microphone: you can't be heard right now. Check whether your antivirus (Kaspersky, for example) is asking for permission to use it.",
             )
         } else {
             tr(
