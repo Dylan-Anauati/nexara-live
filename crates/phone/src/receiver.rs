@@ -2,12 +2,13 @@
 //! (o el mismo, que volvió por otra red), sustituye al anterior. Sin la clave
 //! nadie pasa del saludo.
 
+use crate::pairing::STREAM;
 use crate::ts::{Demuxer, Unit};
 use srt_protocol::connection::{Action, DuplexConnection, Input};
 use srt_protocol::options::{Passphrase, SocketOptions};
 use srt_protocol::packet::{ControlTypes, Packet, ShakeType, SocketId};
-use srt_protocol::protocol::pending_connection::{ConnectionResult, listen::Listen};
-use srt_protocol::settings::ConnInitSettings;
+use srt_protocol::protocol::pending_connection::{AccessControlResponse, ConnectionResult, listen::Listen};
+use srt_protocol::settings::{ConnInitSettings, KeySettings};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -29,6 +30,13 @@ pub enum Event {
     Lost,
 }
 
+/// Las contraseñas: la de la app de NEXARA y la de las demás.
+#[derive(Clone)]
+pub struct Passwords {
+    pub ours: String,
+    pub others: String,
+}
+
 pub type Sink = Box<dyn FnMut(Event) + Send>;
 
 /// Escucha mientras exista.
@@ -39,16 +47,17 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn start(at: SocketAddr, passphrase: String, latency: Duration, sink: Sink) -> io::Result<Self> {
+    pub fn start(at: SocketAddr, passwords: Passwords, latency: Duration, sink: Sink) -> io::Result<Self> {
         let socket = UdpSocket::bind(at)?;
         let address = socket.local_addr()?;
+        let key = |text: String| Passphrase::try_from(text).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+        let keys = [key(passwords.ours)?, key(passwords.others)?];
         let mut options = SocketOptions::default();
-        options.encryption.passphrase =
-            Some(Passphrase::try_from(passphrase).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?);
+        options.encryption.passphrase = Some(keys[0].clone());
         options.receiver.latency = latency;
         let stop = Arc::new(AtomicBool::new(false));
         let mut server = Server {
-            socket, settings: options.into(), stop: stop.clone(), sink, greeting: HashMap::new(), phone: None,
+            socket, settings: options.into(), keys, stop: stop.clone(), sink, greeting: HashMap::new(), phone: None,
         };
         let thread = std::thread::Builder::new().name("nexara-celular-srt".into()).spawn(move || server.run())?;
         Ok(Self { stop, address, thread: Some(thread) })
@@ -79,6 +88,7 @@ struct Phone {
 struct Server {
     socket: UdpSocket,
     settings: ConnInitSettings,
+    keys: [Passphrase; 2],
     stop: Arc<AtomicBool>,
     sink: Sink,
     greeting: HashMap<SocketAddr, (Listen, Instant)>,
@@ -132,10 +142,17 @@ impl Server {
                 let oldest = self.greeting.iter().min_by_key(|(_, (_, since))| *since).map(|(a, _)| *a);
                 oldest.and_then(|a| self.greeting.remove(&a));
             }
-            self.greeting.insert(from, (Listen::new(self.settings.copy_randomize(), false), now));
+            self.greeting.insert(from, (Listen::new(self.settings.copy_randomize(), true), now));
         }
         let Some((listen, _)) = self.greeting.get_mut(&from) else { return };
-        match listen.handle_packet(now, Ok((packet, from))) {
+        let mut result = listen.handle_packet(now, Ok((packet, from)));
+        if let ConnectionResult::RequestAccess(asked) = result {
+            let ours = asked.stream_id.as_ref().is_some_and(|id| id.as_str() == STREAM);
+            let passphrase = self.keys[usize::from(!ours)].clone();
+            let key = KeySettings { key_size: asked.key_size, passphrase };
+            result = listen.handle_access_control_response(now, AccessControlResponse::Accepted(Some(key)));
+        }
+        match result {
             ConnectionResult::SendPacket((reply, to)) => self.send(&reply, to),
             ConnectionResult::Reject(reply, why) => {
                 log::warn!("Un celular no pudo entrar: {why}");
@@ -228,11 +245,12 @@ pub(crate) mod tests {
     use std::sync::mpsc;
 
     const KEY: &str = "una clave de prueba bien larga";
+    const OTHER: &str = "la de otra app";
 
     fn listen(latency: u64) -> (Receiver, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let sink = Box::new(move |e| { let _ = tx.send(e); });
-        let r = Receiver::start((Ipv4Addr::LOCALHOST, 0).into(), KEY.into(), Duration::from_millis(latency), sink).unwrap();
+        let r = Receiver::start((Ipv4Addr::LOCALHOST, 0).into(), Passwords { ours: KEY.into(), others: OTHER.into() }, Duration::from_millis(latency), sink).unwrap();
         (r, rx)
     }
 
@@ -242,13 +260,17 @@ pub(crate) mod tests {
 
     impl Caller {
         fn call(port: u16, key: &str, noise: u32) -> Option<Self> {
+            Self::call_as(port, Some(STREAM), key, noise)
+        }
+
+        fn call_as(port: u16, id: Option<&str>, key: &str, noise: u32) -> Option<Self> {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
             let to: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
             let mut options = SocketOptions::default();
             options.encryption.passphrase = Some(Passphrase::try_from(key.to_string()).unwrap());
             options.encryption.key_size = KeySize::AES256;
-            let mut c = Connect::new(to, Ipv4Addr::LOCALHOST.into(), options.into(), None, SeqNumber::new_truncate(77));
+            let mut c = Connect::new(to, Ipv4Addr::LOCALHOST.into(), options.into(), id.map(|id| id.to_string().try_into().unwrap()), SeqNumber::new_truncate(77));
             let end = Instant::now() + Duration::from_secs(2);
             let mut next = Instant::now();
             while Instant::now() < end {
@@ -364,6 +386,16 @@ pub(crate) mod tests {
         assert!(Caller::call(r.port(), "otra clave que no es la buena", 0).is_none());
         assert!(rx.try_recv().is_err());
         assert!(Caller::call(r.port(), KEY, 0).is_some(), "el bueno sigue pudiendo entrar");
+    }
+
+    #[test]
+    fn other_apps_have_their_own_password() {
+        let (r, _rx) = listen(50);
+        for id in [None, Some("cualquiera")] {
+            assert!(Caller::call_as(r.port(), id, OTHER, 0).is_some());
+            assert!(Caller::call_as(r.port(), id, KEY, 0).is_none());
+        }
+        assert!(Caller::call(r.port(), OTHER, 0).is_none());
     }
 
     #[test]

@@ -3038,6 +3038,8 @@ pub struct Config {
     pub control: ControlSettings,
     /// Control desde el celular (ver `crate::phone`).
     pub phone: PhoneSettings,
+    /// El celular como cámara (ver `crate::engine::phone`).
+    pub phone_camera: PhoneCamera,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
@@ -3059,6 +3061,37 @@ pub struct Config {
 /// lo anotaba: la 0.4.0 o una anterior.
 fn version_before_whats_new() -> String {
     "0.4.0".into()
+}
+
+/// El celular como cámara.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneCamera {
+    /// La del código QR. Vacía hasta emparejar por primera vez.
+    #[serde(with = "crate::sealed::strict")]
+    pub key: String,
+    /// Minutos sin señal tras los que termina el directo; 0: nunca.
+    pub end_after: u32,
+    /// Escena que sale si se corta la señal; sin ella, «Ya vuelvo» en la fuente.
+    pub cut_scene: Option<u64>,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for PhoneCamera {
+    fn default() -> Self {
+        Self { key: String::new(), end_after: 30, cut_scene: None, volume: 1.0, muted: false }
+    }
+}
+
+impl PhoneCamera {
+    pub const END_AFTER: [u32; 4] = [0, 10, 30, 60];
+
+    /// Cómo se le espera, si ya hay clave.
+    pub fn link(&self) -> Option<crate::engine::phone::LinkSettings> {
+        (!self.key.is_empty())
+            .then(|| crate::engine::phone::LinkSettings { port: phone_camera::pairing::VIDEO_PORT, key: self.key.clone() })
+    }
 }
 
 /// La página de donaciones: cómo entrar en ella y lo que enseña.
@@ -3590,6 +3623,7 @@ impl Default for Config {
             stinger: Stinger::default(),
             show: ShowSettings::default(),
             phone: PhoneSettings::default(),
+            phone_camera: PhoneCamera::default(),
             animation: AnimationSettings::default(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
@@ -3847,6 +3881,15 @@ impl Config {
                     _ => {}
                 }
             }
+        }
+
+        let phone = &mut self.phone_camera;
+        phone.volume = finite_clamp(phone.volume, 1.0, 0.0, 2.0);
+        if !PhoneCamera::END_AFTER.contains(&phone.end_after) {
+            phone.end_after = PhoneCamera::default().end_after;
+        }
+        if !self.scenes.iter().any(|s| Some(s.id) == phone.cut_scene) {
+            phone.cut_scene = None;
         }
 
         let show = &mut self.show;

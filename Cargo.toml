@@ -20,6 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 getrandom = "0.3"
+phone_camera = { package = "nexara-phone", path = "crates/phone" }
 gpui-kit = "0.10.0"
 log = "0.4.35"
 nnnoiseless = { version = "0.5.2", default-features = false }
@@ -49,7 +50,6 @@ rustix = { version = "1", features = ["event", "fs"] }
 [target.'cfg(windows)'.dependencies]
 platform_windows = { package = "midulive-platform-windows", path = "crates/platform-windows" }
 raw-window-handle = "0.6"
-phone_camera = { package = "nexara-phone", path = "crates/phone" }
 image = { version = "0.25", default-features = false, features = ["gif"] }
 qrcodegen = "1.8"
 whisper = { package = "nexara-whisper", path = "crates/whisper" }

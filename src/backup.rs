@@ -72,6 +72,7 @@ fn without_accounts(config: &Config) -> Config {
     config.donations.seen = None;
     config.control.key.clear();
     config.phone.key.clear();
+    config.phone_camera.key.clear();
     config
 }
 
@@ -92,6 +93,7 @@ fn keep_accounts(config: &mut Config, here: &Config) {
     config.control.key = here.control.key.clone();
     config.control.enabled &= !config.control.key.is_empty();
     config.phone.key = here.phone.key.clone();
+    config.phone_camera.key = here.phone_camera.key.clone();
     config.phone.enabled &= !config.phone.key.is_empty();
     config.last_version = here.last_version.clone();
     if !Path::new(&config.output.record_dir).is_dir() {
@@ -500,6 +502,19 @@ mod tests {
             .path();
         assert!(old.join("escenas/vieja.png").is_file() && old.join(CONFIG).is_file());
         assert!(!two.join(STAGE).exists());
+    }
+
+    #[test]
+    fn backup_never_has_the_key() {
+        let (mut config, mut here) = (Config::default(), Config::default());
+        config.phone_camera.key = "SECRETO".into();
+        config.phone_camera.end_after = 60;
+        here.phone_camera.key = "SUYA".into();
+        let mut copy = without_accounts(&config);
+        assert!(copy.phone_camera.key.is_empty());
+        assert!(!serde_json::to_string(&copy).unwrap().contains("SECRETO"));
+        keep_accounts(&mut copy, &here);
+        assert_eq!((copy.phone_camera.key.as_str(), copy.phone_camera.end_after), ("SUYA", 60));
     }
 
     #[test]

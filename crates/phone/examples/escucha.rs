@@ -1,6 +1,6 @@
 //! Recibe del celular y cuenta lo que llega: para probar a mano.
 //! cargo run -p nexara-phone --example escucha -- PUERTO CLAVE [SALIDA]
-use phone_camera::receiver::{Event, Receiver};
+use phone_camera::receiver::{Event, Passwords, Receiver};
 use phone_camera::ts::Unit;
 use std::io::Write as _;
 use std::sync::mpsc;
@@ -11,7 +11,7 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     let at = ([0, 0, 0, 0], args[1].parse().unwrap()).into();
     let _receiver =
-        Receiver::start(at, args[2].clone(), Duration::from_millis(250), Box::new(move |e| drop(tx.send(e)))).unwrap();
+        Receiver::start(at, Passwords { ours: args[2].clone(), others: args[2].clone() }, Duration::from_millis(250), Box::new(move |e| drop(tx.send(e)))).unwrap();
     println!("Listo");
     let mut files = args.get(3).map(|out| ["h264", "aac"].map(|x| std::fs::File::create(format!("{out}.{x}")).unwrap()));
     let (mut image, mut sound, mut bytes, mut last, mut pts) = (0, 0, 0, Instant::now(), [0u64; 2]);

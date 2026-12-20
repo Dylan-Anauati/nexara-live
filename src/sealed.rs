@@ -45,6 +45,35 @@ pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Err
     Ok(text)
 }
 
+/// Para la clave del celular: si Windows no puede cifrarla no se guarda, y se
+/// empareja otra vez.
+pub mod strict {
+    use super::*;
+
+    pub use super::deserialize;
+
+    pub fn serialize<S: Serializer>(text: &str, out: S) -> Result<S::Ok, S::Error> {
+        #[cfg(windows)]
+        let sealed = seal_or_nothing(text, platform_windows::secret::protect);
+        #[cfg(not(windows))]
+        let sealed = text;
+        out.serialize_str(&sealed)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn seal_or_nothing(text: &str, protect: impl Fn(&[u8]) -> Option<Vec<u8>>) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let Some(data) = protect(text.as_bytes()) else {
+        log::error!("Windows no pudo cifrar la clave del celular: no se guarda");
+        return String::new();
+    };
+    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{PREFIX}{hex}")
+}
+
 #[cfg(windows)]
 fn open(hex: &str) -> Option<String> {
     let digits = hex.as_bytes();
@@ -67,6 +96,7 @@ mod tests {
         c.streamelements_token = "SECRETO-se".into();
         c.donations.code = "https://don.example#SECRETO-don".into();
         c.control.key = "SECRETO-control".into();
+        c.phone_camera.key = "SECRETO-celular".into();
         c.youtube_client.secret = "SECRETO-yt".into();
         c.kick_client.secret = "SECRETO-kick".into();
         let (access_token, refresh_token) = ("SECRETO-a".to_string(), "SECRETO-ñ".to_string());
@@ -97,10 +127,16 @@ mod tests {
         let config = full();
         let saved = serde_json::to_string(&config).unwrap();
         assert!(!saved.contains("SECRETO"));
-        assert_eq!(saved.matches(super::PREFIX).count(), 12);
+        assert_eq!(saved.matches(super::PREFIX).count(), 13);
         let back: Config = serde_json::from_str(&saved).unwrap();
         assert_eq!(back, config);
         assert!(!super::take_failed());
+    }
+
+    #[test]
+    fn without_windows_encryption_nothing_is_saved() {
+        assert_eq!(super::seal_or_nothing("SECRETO", |_| None), "");
+        assert_eq!(super::seal_or_nothing("SECRETO", |_| Some(vec![1, 255])), "dpapi:01ff");
     }
 
     #[test]

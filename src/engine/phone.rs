@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Dónde se le espera y con qué contraseña.
+/// Dónde se le espera y la clave del código QR.
 #[derive(Clone, PartialEq)]
 pub struct LinkSettings {
     pub port: u16,
-    pub passphrase: String,
+    pub key: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,8 +123,9 @@ impl Drop for PhoneCapture {
 mod live {
     use super::*;
     use crate::engine::audio::SAMPLE_RATE;
+    use phone_camera::pairing::{FIND_PORT, Finder, derive, other_app_password};
     use phone_camera::playout::Clock;
-    use phone_camera::receiver::{Event, Receiver};
+    use phone_camera::receiver::{Event, Passwords, Receiver};
     use phone_camera::ts::Unit;
     use platform::decode::{AudioDecoder, VideoDecoder};
     use std::collections::VecDeque;
@@ -147,13 +148,14 @@ mod live {
         let Some(link) = phone.link.lock().clone() else { return };
         let (tx, rx) = sync_channel(QUEUED);
         let home = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+        let passwords = Passwords { ours: derive(&link.key, "video"), others: other_app_password(&link.key) };
         let _receiver = loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             let tx = tx.clone();
             let sink = Box::new(move |event| drop(tx.try_send(event)));
-            match Receiver::start((home, link.port).into(), link.passphrase.clone(), LATENCY, sink) {
+            match Receiver::start((home, link.port).into(), passwords.clone(), LATENCY, sink) {
                 Ok(receiver) => break receiver,
                 Err(e) => {
                     // Al volver a abrir, la anterior puede tardar un momento en cerrarse.
@@ -166,6 +168,9 @@ mod live {
             }
         };
         *phone.status.lock() = Status::Waiting;
+        // Sin él, el teléfono sólo prueba con la dirección del código.
+        let _finder = Finder::start((home, FIND_PORT).into(), &link.key, link.port)
+            .inspect_err(|e| log::warn!("El celular no podrá buscar este equipo: {e}"));
         let mut player = match Player::new(phone, slot) {
             Ok(player) => player,
             Err(e) => {
@@ -317,7 +322,7 @@ mod tests {
         let mut cfg = scenes();
         let (engine, _preview) = Engine::new(&cfg);
         let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        engine.set_phone_link(Some(LinkSettings { port, passphrase: "una clave de prueba".into() }));
+        engine.set_phone_link(Some(LinkSettings { port, key: "una clave de prueba".into() }));
         let busy = || std::net::UdpSocket::bind(("127.0.0.1", port)).is_err();
         let wait = |want: bool, what: &str| {
             let end = Instant::now() + Duration::from_secs(5);
