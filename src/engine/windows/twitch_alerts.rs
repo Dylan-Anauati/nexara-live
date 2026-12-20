@@ -12,8 +12,8 @@ use super::{Compositor, Content, FULL_REGION, Fx, Layer, Raster, Shape, TwitchLa
 use crate::config::{AlertShape, CountdownFont, Source, TwitchAlert, TwitchAlertStyle};
 use platform::text::{Font, Rect};
 use platform::wic::Image;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The alert on view and its animation (the same as the chat highlight's).
 #[derive(Default)]
@@ -86,6 +86,64 @@ pub(super) struct AlertCard {
     alert: Arc<TwitchAlert>,
     wrap: f32,
     raster: Option<Arc<Raster>>,
+    gif: Option<Gif>,
+}
+
+type Frames = Vec<(Arc<Raster>, Duration)>;
+
+/// The moving picture of an alert, over its card.
+#[derive(Clone)]
+struct Gif {
+    /// Decoded apart: a long one would stop the whole broadcast for a moment.
+    frames: Arc<OnceLock<Frames>>,
+    /// Where it goes in the card.
+    at: Rect,
+    since: Instant,
+    /// The frame last composed, if it was ready.
+    shown: Option<usize>,
+}
+
+impl Gif {
+    fn open(bytes: Arc<[u8]>, at: Rect, rounding: f32, since: Instant) -> Self {
+        let frames: Arc<OnceLock<Frames>> = Arc::default();
+        let slot = frames.clone();
+        let side = at.w.max(1.0) as u32;
+        let decode = move || {
+            let picture = crate::widgets::read_picture(&bytes).unwrap_or_else(|e| {
+                log::warn!("Could not read the alert's GIF: {e}");
+                crate::widgets::Picture(Arc::default())
+            });
+            let _ = slot.set(picture.0.iter().filter_map(|f| Some((fitted(f, side, rounding)?, f.stays))).collect());
+        };
+        if let Err(e) = std::thread::Builder::new().name("gif-alerta".into()).spawn(decode) {
+            log::warn!("Could not read the alert's GIF: {e}");
+        }
+        Self { frames, at, since, shown: None }
+    }
+
+    fn now(&self, clock: Instant) -> Option<usize> {
+        let frames = self.frames.get().filter(|f| !f.is_empty())?;
+        Some(super::widget::frame_after(frames, clock.saturating_duration_since(self.since)))
+    }
+}
+
+/// A frame covering a square of `side` pixels, with its corners rounded.
+fn fitted(frame: &crate::widgets::Frame, side: u32, rounding: f32) -> Option<Arc<Raster>> {
+    // The order of the colors doesn't matter to cut and resize.
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone())?;
+    let short = frame.width.min(frame.height).max(1);
+    let (x, y) = ((frame.width - short) / 2, (frame.height - short) / 2);
+    let square = image::imageops::crop_imm(&image, x, y, short, short).to_image();
+    let mut square = image::imageops::resize(&square, side, side, image::imageops::FilterType::Triangle);
+    let (half, radius) = (side as f32 / 2.0, rounding.clamp(0.0, side as f32 / 2.0));
+    for (x, y, pixel) in square.enumerate_pixels_mut() {
+        let past = |c: u32| ((c as f32 + 0.5 - half).abs() - (half - radius)).max(0.0);
+        let inside = (radius + 0.5 - past(x).hypot(past(y))).clamp(0.0, 1.0);
+        if inside < 1.0 {
+            pixel.0 = pixel.0.map(|c| (f32::from(c) * inside) as u8);
+        }
+    }
+    Some(Arc::new(Raster { width: side as usize, height: side as usize, data: square.into_raw() }))
 }
 
 impl Compositor {
@@ -102,6 +160,11 @@ impl Compositor {
             layers,
             preview_only,
         })
+    }
+
+    /// The GIF of an alert moves on to another frame: compose again.
+    pub fn alert_gif_moving(&self) -> bool {
+        self.alerts.values().filter_map(|card| card.gif.as_ref()).any(|gif| gif.now(self.clock) != gif.shown)
     }
 
     /// There is an alert to paint (or going away).
@@ -129,7 +192,16 @@ impl Compositor {
             Some(raster) => raster,
             None => {
                 let drawing = Instant::now();
-                let raster = alert_card(&alert, style, wrap).and_then(|card| match card.draw() {
+                let moving = alert.avatar.clone().filter(|bytes| bytes.starts_with(b"GIF8"));
+                let (card, at, rounding) = alert_parts(&alert, style, wrap, moving.is_some())
+                    .map_or((None, Rect::new(0.0, 0.0, 0.0, 0.0), 0.0), |(card, at, rounding)| (Some(card), at, rounding));
+                // The same one with its name changed goes on where it was.
+                let before = self.alerts.remove(&source.id).filter(|card| card.alert.avatar == alert.avatar);
+                let gif = moving.map(|bytes| match before.and_then(|card| card.gif).filter(|gif| gif.at.w == at.w) {
+                    Some(gif) => Gif { at: at.clone(), ..gif },
+                    None => Gif::open(bytes, at.clone(), rounding, self.clock),
+                });
+                let raster = card.and_then(|card| match card.draw() {
                     Ok(image) => Some(Arc::new(Raster {
                         width: image.width as usize,
                         height: image.height as usize,
@@ -146,6 +218,7 @@ impl Compositor {
                         alert: alert.clone(),
                         wrap,
                         raster: raster.clone(),
+                        gif,
                     },
                 );
                 // Drawing time is not taken from its entrance, so it does not start with a jump.
@@ -205,6 +278,22 @@ impl Compositor {
             region: FULL_REGION,
             fx: Fx::default(),
         });
+        let clock = self.clock;
+        if let Some(gif) = self.alerts.get_mut(&source.id).and_then(|card| card.gif.as_mut()) {
+            gif.shown = gif.now(clock);
+            if let Some((frame, _)) = gif.shown.and_then(|i| gif.frames.get()?.get(i)) {
+                layers.push(Layer {
+                    content: Content::Raster(frame.clone()),
+                    x: x + gif.at.x * fit,
+                    y: y + gif.at.y * fit,
+                    w: gif.at.w * fit,
+                    h: gif.at.h * fit,
+                    opacity,
+                    region: FULL_REGION,
+                    fx: Fx::default(),
+                });
+            }
+        }
         self.twitch_preview_only |= alert.test;
     }
 }
@@ -267,6 +356,12 @@ fn backdrop(image: &Image, size: (f32, f32), text_end: f32) -> Option<Image> {
 /// initial), their name and what they did, and below it their message in lines
 /// of at most `max_width` pixels.
 fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<Card> {
+    alert_parts(alert, style, max_width, false).map(|(card, ..)| card)
+}
+
+/// The card, where its picture goes and its rounding. With `empty`, the
+/// picture is left out: something goes on top.
+fn alert_parts(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32, empty: bool) -> Option<(Card, Rect, f32)> {
     let size = style.size.clamp(8.0, 400.0);
     let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
     let scale = if alert.everywhere { style.picture_scale.clamp(0.5, 3.0) } else { 1.0 };
@@ -354,15 +449,16 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
             .map(|rect| (rect, alert.color, 1.0, 0.0)),
         );
     }
-    card.fills.push((circle, alert.color, 1.0, rounding));
+    card.fills.push((circle.clone(), alert.color, 1.0, rounding));
+    let spot = circle.clone();
     let picture = alert
         .avatar
         .as_deref()
         .and_then(|bytes| platform::wic::decode(bytes).ok());
-    if let Some(image) = picture {
+    if let Some(image) = picture.filter(|_| !empty) {
         card.images.push((image, circle, rounding));
-    } else if let Some(letter) =
-        chat_initial(&alert.name).and_then(|c| block(&c, &initial_font, CHAT_BACKGROUND))
+    } else if !empty
+        && let Some(letter) = chat_initial(&alert.name).and_then(|c| block(&c, &initial_font, CHAT_BACKGROUND))
     {
         let x = pad_x + ((avatar - letter.w) / 2.0).round();
         let y = circle_top + ((avatar - letter.h) / 2.0).round();
@@ -376,7 +472,7 @@ fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> 
         card.texts.push((title, left, top + name_h));
     }
     card.add_lines(lines, emotes, pad_x, pad_y + header_h + spacing);
-    Some(card)
+    Some((card, spot, rounding))
 }
 
 #[cfg(test)]
@@ -491,6 +587,54 @@ mod tests {
                 .expect("the test one is seen")
                 .preview_only
         );
+    }
+
+    #[test]
+    fn a_gif_moves_over_its_card() {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            let picture = image::RgbaImage::from_pixel(40, 20, image::Rgba(color));
+            let delay = image::Delay::from_numer_denom_ms(100, 1);
+            encoder.encode_frame(image::Frame::from_parts(picture, 0, 0, delay)).unwrap();
+        }
+        drop(encoder);
+        let mut comp = compositor();
+        let style = TwitchAlertStyle::everywhere();
+        let source = Source::new("Alertas", SourceKind::TwitchAlerts(style.clone()), (640, 360));
+        let start = Instant::now();
+        comp.set_clock(start);
+        let alert = TwitchAlert { everywhere: true, avatar: Some(bytes.into()), ..(*alert(1)).clone() };
+        comp.set_twitch_alert(Some(Arc::new(alert)));
+        let compose = |comp: &mut Compositor, ms| {
+            comp.set_clock(start + Duration::from_millis(ms));
+            let mut layers = Vec::new();
+            comp.compose_twitch_alerts(&source, &style, &mut layers);
+            layers
+        };
+        compose(&mut comp, 1000);
+        let gif = comp.alerts[&source.id].gif.clone().expect("gif");
+        let waiting = Instant::now();
+        while gif.frames.get().is_none() {
+            assert!(waiting.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gif.shown.is_some() || comp.alert_gif_moving(), "now it is ready");
+        // The middle of the picture: blue in BGRA is the first byte.
+        let middle = |layers: &[Layer]| {
+            assert_eq!(layers.len(), 3, "shadow, card and picture");
+            let Content::Raster(r) = &layers[2].content else { panic!() };
+            assert_eq!(r.data[3], 0, "round");
+            r.data[(r.height / 2 * r.width + r.width / 2) * 4]
+        };
+        assert!(middle(&compose(&mut comp, 1050)) < 5, "red");
+        assert!(!comp.alert_gif_moving());
+        comp.set_clock(start + Duration::from_millis(1150));
+        assert!(comp.alert_gif_moving());
+        assert!(middle(&compose(&mut comp, 1150)) > 250, "blue");
+        comp.set_twitch_alert(None);
+        compose(&mut comp, 5000);
+        assert!(!comp.alert_gif_moving(), "gone, nothing moves");
     }
 
     #[test]

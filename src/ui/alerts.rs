@@ -444,8 +444,8 @@ impl AlertsView {
                 row(
                     tr("Imagen", "Image"),
                     Some(tr(
-                        "Sustituye al dibujo. De un GIF se usa el primer fotograma.",
-                        "Replaces the drawing. GIFs use their first frame.",
+                        "Sustituye al dibujo. Un GIF se mueve en el directo; aquí arriba se ve quieto.",
+                        "Replaces the drawing. A GIF moves on stream; up here it stays still.",
                     )),
                     h_flex()
                         .gap_2()

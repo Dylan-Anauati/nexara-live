@@ -69,6 +69,8 @@ pub struct TransitionsView {
     items: Vec<Item>,
     /// La que se está viendo.
     shown: Option<String>,
+    /// El estilo que se está viendo, aún sin elegir.
+    tried: Option<Template>,
     asking: Option<Asking>,
     editor: Option<Editor>,
     preview: Option<(Arc<RenderImage>, Arc<Vec<f32>>)>,
@@ -103,6 +105,7 @@ impl TransitionsView {
             main,
             items: items(),
             shown: None,
+            tried: None,
             asking: None,
             editor: None,
             preview: None,
@@ -161,12 +164,24 @@ impl TransitionsView {
 
     fn show(&mut self, name: &str, cx: &mut Context<Self>) {
         self.shown = Some(name.to_string());
+        self.tried = None;
         self.asking = None;
         let (folder, name) = (animation::folder(), name.to_string());
         self.draw(Duration::ZERO, move || design::preview_saved(&folder, &name), cx);
     }
 
+    /// El ratón está sobre un estilo: se ve cómo es antes de elegirlo.
+    fn try_style(&mut self, template: Template, cx: &mut Context<Self>) {
+        if self.tried.replace(template) == Some(template) {
+            return;
+        }
+        self.shown = None;
+        // Al pasar de largo no se dibuja ninguno.
+        self.draw(Duration::from_millis(150), move || design::preview(&Design::new(template)), cx);
+    }
+
     fn clear_preview(&mut self, cx: &mut App) {
+        self.tried = None;
         self.drawing = None;
         self.error = None;
         drop_preview(self.preview.take(), cx);
@@ -441,7 +456,7 @@ impl TransitionsView {
                 .justify_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(if waiting { tr("Dibujando…", "Drawing…") } else { tr("Elige una para verla.", "Pick one to see it.") })
+                .child(if waiting { tr("Dibujando…", "Drawing…") } else { tr("Pasa el ratón por un estilo, o elige una de las tuyas, para verlo.", "Hover over a style, or pick one of yours, to see it.") })
                 .into_any_element(),
         };
         v_flex()
@@ -582,7 +597,12 @@ impl TransitionsView {
 
     fn list(&self, cx: &mut Context<Self>) -> Div {
         let new = h_flex().flex_wrap().gap_2().children(Template::ALL.into_iter().enumerate().map(|(i, template)| {
-            div().debug_selector(move || format!("transition-new-{i}")).child(self.button(
+            let over = cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.try_style(template, cx);
+                }
+            });
+            div().id(("transition-style", i)).on_hover(over).debug_selector(move || format!("transition-new-{i}")).child(self.button(
                 ("transition-new", i),
                 template.label(),
                 move |this, window, cx| {
@@ -596,7 +616,7 @@ impl TransitionsView {
         let config = &self.main.read(cx).config;
         let playing = config.transition.kind == TransitionKind::Animation;
         let (random, sound) = (playing && config.animation.name.is_empty(), config.animation.sound);
-        let preview = (!rows.is_empty()).then(|| self.preview_box(cx));
+        let preview = self.preview_box(cx);
         let cx: &App = cx;
         let use_random = Button::new("transition-random")
             .small()
@@ -641,7 +661,7 @@ impl TransitionsView {
             });
         v_flex()
             .size_full()
-            .children(preview.map(|p| column(p).flex_none().pt_4()))
+            .child(column(preview).flex_none().pt_4())
             .child(scrolled("transition-list", list))
     }
 

@@ -162,6 +162,8 @@ pub struct MainView {
     /// Falta memoria en el PC (ver `crate::memory`), cuánta queda y quién la usa.
     memory: crate::memory::Watch,
     memory_free: u64,
+    /// Ya se ha avisado de que Windows no termina de abrir el micrófono u otro sonido.
+    audio_stuck: bool,
     memory_users: Vec<(String, u64)>,
     /// La ventana principal: los diálogos se abren en ella también cuando se
     /// piden desde un panel flotante (ver `in_main_window`).
@@ -368,6 +370,7 @@ impl MainView {
             camera_silent: false,
             memory: Default::default(),
             memory_free: 0,
+            audio_stuck: false,
             memory_users: Vec::new(),
             window: None,
             settings_window: None,
@@ -586,6 +589,32 @@ impl MainView {
         .detach();
     }
 
+    /// Avisa una vez si Windows se queda abriendo el micrófono: si no, parece que está puesto.
+    #[cfg(windows)]
+    fn watch_audio(&mut self, cx: &mut Context<Self>) {
+        let stuck = ::platform::wasapi::stuck_opening(std::time::Duration::from_secs(8));
+        let warned = std::mem::replace(&mut self.audio_stuck, stuck.is_some());
+        let Some(what) = stuck.filter(|_| !warned) else { return };
+        log::warn!("Windows no termina de abrir el audio: {what}");
+        let text = if what == "microphone" {
+            tr(
+                "Windows no responde al abrir el micrófono: ahora no se te oye. Si usas NVIDIA Broadcast, prueba a cerrarlo y abrirlo otra vez.",
+                "Windows isn't responding when opening the microphone: you can't be heard right now. If you use NVIDIA Broadcast, try closing and reopening it.",
+            )
+        } else {
+            tr(
+                "Windows no responde al capturar el sonido del PC: puede que no salga en el directo.",
+                "Windows isn't responding when capturing the PC's sound: it may be missing from your stream.",
+            )
+        };
+        let Some(home) = self.window else { return };
+        cx.defer(move |cx| {
+            let _ = home.update(cx, |_, window, cx| {
+                window.push_notification(gpui_kit::component::notification::Notification::warning(text), cx);
+            });
+        });
+    }
+
     #[cfg(test)]
     pub fn test_memory(&mut self, free: (u64, u64), cx: &mut Context<Self>) {
         self.watch_memory(Some(free), cx);
@@ -595,6 +624,8 @@ impl MainView {
         self.sync_displays(cx);
         if !cfg!(test) {
             self.watch_memory(::platform::process::free_memory(), cx);
+            #[cfg(windows)]
+            self.watch_audio(cx);
         }
         let stats = self.engine.stats();
         // Los dispositivos se consultan en segundo plano: AVFoundation puede

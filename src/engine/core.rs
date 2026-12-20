@@ -2559,7 +2559,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let mut changed = feeds_changed;
             for (comp, changed) in comps.iter_mut().zip(&mut changed) {
                 *changed |= comp.update_songs(&songs, any_live);
-                *changed |= comp.goals_moving() | comp.widgets_moving();
+                *changed |= comp.goals_moving() | comp.widgets_moving() | comp.alert_gif_moving();
             }
             changed
         };

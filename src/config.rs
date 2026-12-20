@@ -3235,6 +3235,10 @@ pub struct BotSettings {
     pub block_links: bool,
     pub block_caps: bool,
     pub block_repeats: bool,
+    /// Cuánto del mensaje tiene que estar en mayúsculas, en tanto por ciento.
+    pub caps_percent: u32,
+    /// A la cuántas se borra el mismo mensaje.
+    pub repeats: u32,
     /// Separadas por comas.
     pub blocked_words: String,
     pub points: bool,
@@ -3258,6 +3262,8 @@ impl Default for BotSettings {
             block_links: false,
             block_caps: false,
             block_repeats: false,
+            caps_percent: 80,
+            repeats: 3,
             blocked_words: String::new(),
             points: false,
             points_each: 10,

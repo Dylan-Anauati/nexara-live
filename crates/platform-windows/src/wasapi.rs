@@ -280,10 +280,42 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 const SLOW_CLOSE: Duration = Duration::from_millis(500);
 /// One stream opens or closes at a time: the Windows audio service has been
 /// seen to hang when several do it at once or the process dies with them open.
-static TURN: Mutex<()> = Mutex::new(());
+/// Who has the turn and since when.
+static TURN: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+/// A call that takes longer is stuck in Windows or in a driver: it loses its
+/// turn, so one bad device doesn't leave the rest without sound.
+const STUCK: Duration = Duration::from_secs(5);
+/// What a stream says it is doing inside Windows, where it can get stuck.
+const OPENING: &str = "opening";
+const CLOSING_IT: &str = "closing";
 
-fn turn() -> MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
+struct Turn(usize);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // It may be someone else's by now.
+        if turn.is_some_and(|(id, _)| id == self.0) {
+            *turn = None;
+        }
+    }
+}
+
+/// Waits for the turn, or until `give_up`.
+fn turn(id: usize, give_up: impl Fn() -> bool) -> Option<Turn> {
+    loop {
+        if give_up() {
+            return None;
+        }
+        {
+            let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            if turn.is_none_or(|(_, since)| since.elapsed() >= STUCK) {
+                *turn = Some((id, Instant::now()));
+                return Some(Turn(id));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn open_streams() -> MutexGuard<'static, BTreeMap<usize, (String, &'static str, Instant)>> {
@@ -297,7 +329,7 @@ impl Counted {
     fn new(what: String) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        open_streams().insert(id, (what, "opening", Instant::now()));
+        open_streams().insert(id, (what, "waiting to open", Instant::now()));
         Self(id)
     }
 
@@ -320,17 +352,22 @@ pub fn set_closing(closing: bool) {
 }
 
 /// The turn to open a stream, unless the program is closing.
-fn turn_to_open() -> Result<MutexGuard<'static, ()>> {
-    let turn = turn();
-    // Looked at with the turn: it may have been long in coming.
-    if CLOSING.load(Ordering::SeqCst) {
-        return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
-    }
+fn turn_to_open(counted: &Counted) -> Result<Turn> {
+    let turn = turn(counted.0, || CLOSING.load(Ordering::SeqCst))
+        .ok_or_else(|| Error::from_hresult(windows::Win32::Foundation::E_ABORT))?;
+    counted.doing(OPENING);
     Ok(turn)
 }
 
-/// Waits until every stream is released, at most `limit`. Returns those that
-/// remain and what each one was doing.
+/// The stream that Windows has been opening for longer than `limit`, if any.
+pub fn stuck_opening(limit: Duration) -> Option<String> {
+    let open = open_streams();
+    open.values().find(|(_, doing, since)| *doing == OPENING && since.elapsed() >= limit).map(|(what, ..)| what.clone())
+}
+
+/// Waits until every stream is released, at most `limit`, or until the only
+/// ones left are stuck: waiting longer would not release them. Returns those
+/// that remain and what each one was doing.
 pub fn wait_closed(limit: Duration) -> Vec<String> {
     let deadline = Instant::now() + limit;
     loop {
@@ -338,7 +375,10 @@ pub fn wait_closed(limit: Duration) -> Vec<String> {
         if open.is_empty() {
             return Vec::new();
         }
-        if Instant::now() >= deadline {
+        let stuck = |(_, doing, since): &(String, &str, Instant)| {
+            (*doing == OPENING || *doing == CLOSING_IT) && since.elapsed() >= STUCK
+        };
+        if Instant::now() >= deadline || open.values().all(stuck) {
             return open
                 .values()
                 .map(|(what, doing, since)| format!("{what}: {doing}, {} ms", since.elapsed().as_millis()))
@@ -370,7 +410,7 @@ impl Stream {
     /// Opens the microphone `id`, or the default one.
     pub fn microphone(id: Option<&str>) -> Result<Self> {
         let counted = Counted::new("microphone".into());
-        let _turn = turn_to_open()?;
+        let _turn = turn_to_open(&counted)?;
         join_mta();
         let device = match id {
             Some(id) => open_device(id)?,
@@ -384,7 +424,7 @@ impl Stream {
     /// Opens what one process and those it started play.
     pub fn process(pid: u32) -> Result<Self> {
         let counted = Counted::new(format!("process {pid}"));
-        let _turn = turn_to_open()?;
+        let _turn = turn_to_open(&counted)?;
         join_mta();
         let client = process_loopback(pid, true)?;
         Self::start(
@@ -400,7 +440,7 @@ impl Stream {
     /// Opens everything the system plays except this process.
     pub fn system() -> Result<Self> {
         let counted = Counted::new("system".into());
-        let _turn = turn_to_open()?;
+        let _turn = turn_to_open(&counted)?;
         join_mta();
         match process_loopback(unsafe { GetCurrentProcessId() }, false) {
             Ok(client) => Self::start(
@@ -527,8 +567,8 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.counted.doing("waiting to close");
-        let _turn = turn();
-        self.counted.doing("closing");
+        let _turn = turn(self.counted.0, || false);
+        self.counted.doing(CLOSING_IT);
         let started = Instant::now();
         // SAFETY: nothing uses either of them after this; releasing them here
         // keeps the whole close inside the turn.
@@ -691,9 +731,13 @@ fn process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
 mod tests {
     use super::*;
 
+    /// These share the list of open streams.
+    static ALONE: Mutex<()> = Mutex::new(());
+
     /// Opens no device.
     #[test]
     fn waits_for_the_streams_to_be_released() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let counted = Counted::new("test".into());
         counted.doing("open");
         let left = wait_closed(Duration::from_millis(20));
@@ -709,6 +753,25 @@ mod tests {
         assert!(Stream::process(0).is_err() && Stream::microphone(None).is_err() && Stream::system().is_err());
         set_closing(false);
         assert!(wait_closed(Duration::ZERO).is_empty(), "a refused one doesn't count");
+    }
+
+    /// Opens no device either.
+    #[test]
+    fn a_stuck_stream_holds_neither_the_rest_nor_the_exit() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(long_ago) = Instant::now().checked_sub(STUCK) else { return };
+        let counted = Counted::new("stuck".into());
+        open_streams().insert(counted.0, ("stuck".into(), OPENING, long_ago));
+        assert_eq!(stuck_opening(STUCK).as_deref(), Some("stuck"));
+        *TURN.lock().unwrap() = Some((counted.0, long_ago));
+        let started = Instant::now();
+        let mine = turn(usize::MAX, || false).unwrap();
+        drop(Turn(counted.0));
+        assert!(TURN.lock().unwrap().is_some(), "it can't take back a turn it lost");
+        drop(mine);
+        assert!(TURN.lock().unwrap().is_none());
+        assert_eq!(wait_closed(Duration::from_secs(10)).len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(1), "nothing waits for it");
     }
 
     #[test]

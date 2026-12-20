@@ -109,9 +109,16 @@ fn scroll(style: &WidgetStyle, strip: &Raster, size: (f32, f32), elapsed: Durati
 }
 
 fn frame_at(frames: &[(Arc<Raster>, Duration)], style: &WidgetStyle, clock: Instant) -> usize {
+    style.live.since.map_or(0, |since| frame_after(frames, clock.saturating_duration_since(since)))
+}
+
+/// El fotograma de un GIF que se repite, cuando lleva `elapsed` en marcha.
+pub(super) fn frame_after(frames: &[(Arc<Raster>, Duration)], elapsed: Duration) -> usize {
     let total: Duration = frames.iter().map(|f| f.1).sum();
-    let Some(since) = style.live.since.filter(|_| !total.is_zero()) else { return 0 };
-    let mut left = Duration::from_nanos((clock.saturating_duration_since(since).as_nanos() % total.as_nanos()) as u64);
+    if total.is_zero() {
+        return 0;
+    }
+    let mut left = Duration::from_nanos((elapsed.as_nanos() % total.as_nanos()) as u64);
     for (i, (_, stays)) in frames.iter().enumerate() {
         if left < *stays {
             return i;

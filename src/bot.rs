@@ -15,7 +15,6 @@ const LINES_BETWEEN_TIMERS: u32 = 5;
 /// Cuánto se recuerda lo enviado, para no contestarse a sí mismo cuando vuelve.
 const ECHO_MS: u64 = MINUTE;
 const REPEAT_MS: u64 = 30_000;
-const REPEATS: usize = 3;
 /// Canciones en cola: en total y por persona.
 const SONGS: usize = 50;
 const SONGS_EACH: usize = 2;
@@ -209,10 +208,10 @@ fn has_link(text: &str) -> bool {
     })
 }
 
-fn is_shouting(text: &str) -> bool {
+fn is_shouting(text: &str, percent: u32) -> bool {
     let letters = text.chars().filter(|c| c.is_alphabetic()).count();
     let upper = text.chars().filter(|c| c.is_uppercase()).count();
-    letters >= 15 && upper * 10 >= letters * 8
+    letters >= 15 && upper * 100 >= letters * percent as usize
 }
 
 /// ¿Contiene alguna de las palabras (separadas por comas)? Enteras: prohibir
@@ -562,13 +561,13 @@ impl Brain {
         let last = &self.recent.back()?.2;
         let repeats = self.recent.iter().filter(|(_, w, t)| w == who && t == last).count();
         // Entrar en un sorteo o pedir un comando varias veces no es spam.
-        let repeated = settings.block_repeats && repeats >= REPEATS && !text.starts_with('!');
+        let repeated = settings.block_repeats && repeats >= settings.repeats.max(2) as usize && !text.starts_with('!');
         match () {
             _ if has_blocked(text, &settings.blocked_words) => Some(tr("palabra prohibida", "blocked word")),
             // El enlace de una canción pedida no es spam.
             _ if settings.songs && song_request(text).is_some_and(|s| song_link(s).is_some()) => None,
             _ if settings.block_links && has_link(text) => Some(tr("enlace", "link")),
-            _ if settings.block_caps && is_shouting(text) => Some(tr("mayúsculas", "caps")),
+            _ if settings.block_caps && is_shouting(text, settings.caps_percent) => Some(tr("mayúsculas", "caps")),
             _ if repeated => Some(tr("mensaje repetido", "repeated message")),
             _ => None,
         }
@@ -824,6 +823,12 @@ mod tests {
         assert!(!removed("hasta mañana", 700_000));
         assert!(!removed("hola", 800_000) && !removed("hola", 801_000) && removed("hola", 802_000));
         assert!(!removed("hola", 900_000), "medio minuto después ya no cuenta");
+        let strict = BotSettings { caps_percent: 50, repeats: 2, ..s.clone() };
+        let mut brain = Brain::default();
+        let mut removed = |s: &BotSettings, text: &str, now| matches!(send(&mut brain, s, "x", text, now)[..], [Action::Remove(_)]);
+        assert!(!removed(&s, "MIRA ESTO que acaba de pasar AHORA MISMO", 0));
+        assert!(removed(&strict, "MIRA ESTO QUE ACABA DE PASAR ahora mismo", 100_000));
+        assert!(!removed(&strict, "hey", 200_000) && removed(&strict, "hey", 201_000));
         let message = Incoming { platform: Platform::Kick, author: "mod", name: "mod", text: "https://nexara.example", trusted: true };
         assert!(brain.on_message(&s, message, 0, true, &none).is_empty());
     }

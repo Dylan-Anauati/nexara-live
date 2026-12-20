@@ -878,13 +878,32 @@ impl Render for BotForm {
                         row(
                             tr("Mensajes en mayúsculas", "Messages in all caps"),
                             None,
-                            self.switch("bot-caps", s.block_caps, |s, on| s.block_caps = on, cx),
+                            h_flex()
+                                .gap_3()
+                                .when(s.block_caps, |el| {
+                                    let parts = [50u32, 60, 70, 80, 90, 100]
+                                        .map(|n| (if n == 100 { tr("Enteros", "All of it").to_string() } else { trf!("Desde el {n} %", "From {n}%") }, n));
+                                    el.child(choice("bot-caps-percent", &self.main, parts.to_vec(), s.caps_percent, false, |m, n, cx| {
+                                        m.config.bot.caps_percent = n;
+                                        m.settings_changed(cx);
+                                    }))
+                                })
+                                .child(self.switch("bot-caps", s.block_caps, |s, on| s.block_caps = on, cx)),
                             cx,
                         ),
                         row(
-                            tr("El mismo mensaje tres veces seguidas", "The same message three times in a row"),
-                            None,
-                            self.switch("bot-repeats", s.block_repeats, |s, on| s.block_repeats = on, cx),
+                            tr("El mismo mensaje varias veces", "The same message several times"),
+                            Some(tr("En menos de medio minuto.", "Within half a minute.")),
+                            h_flex()
+                                .gap_3()
+                                .when(s.block_repeats, |el| {
+                                    let times = [2u32, 3, 4, 5].map(|n| (trf!("A la {n}.ª vez", "After {n} times"), n));
+                                    el.child(choice("bot-repeats-count", &self.main, times.to_vec(), s.repeats, false, |m, n, cx| {
+                                        m.config.bot.repeats = n;
+                                        m.settings_changed(cx);
+                                    }))
+                                })
+                                .child(self.switch("bot-repeats", s.block_repeats, |s, on| s.block_repeats = on, cx)),
                             cx,
                         ),
                         row(

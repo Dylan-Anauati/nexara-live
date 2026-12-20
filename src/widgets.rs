@@ -466,23 +466,27 @@ pub fn sample(style: &WidgetStyle) -> Live {
 
 /// Abre una imagen o un GIF, reducido a lo que hace falta para el directo.
 pub fn open_picture(path: &str) -> anyhow::Result<Picture> {
-    use image::AnimationDecoder as _;
     const MAX_FILE: u64 = 30 * 1024 * 1024;
-    const SIDE: u32 = 480;
-    const MAX_FRAMES: usize = 150;
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
     anyhow::ensure!(
         std::fs::metadata(path)?.len() <= MAX_FILE,
         tr("La imagen pesa demasiado: hasta 30 MB", "The image is too big: 30 MB at most")
     );
-    let bytes = std::fs::read(path)?;
+    read_picture(&std::fs::read(path)?)
+}
+
+/// Lo mismo, de una imagen que ya está en memoria.
+pub fn read_picture(bytes: &[u8]) -> anyhow::Result<Picture> {
+    use image::AnimationDecoder as _;
+    const SIDE: u32 = 480;
+    const MAX_FRAMES: usize = 150;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
     if !bytes.starts_with(b"GIF8") {
-        let image = platform::wic::decode(&bytes).map_err(anyhow::Error::msg)?;
+        let image = platform::wic::decode(bytes).map_err(anyhow::Error::msg)?;
         return Ok(Picture(Arc::new(vec![Frame { width: image.width, height: image.height, data: image.data, stays: Duration::ZERO }])));
     }
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(4096), Some(4096));
-    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))?;
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))?;
     image::ImageDecoder::set_limits(&mut decoder, limits)?;
     let (mut frames, mut total) = (Vec::new(), 0);
     for frame in decoder.into_frames().take(MAX_FRAMES) {
