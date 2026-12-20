@@ -40,6 +40,8 @@ pub struct Phone {
     muted: AtomicBool,
     /// La fuente se ve en la escena en emisión: sólo entonces suena.
     on_air: AtomicBool,
+    /// Lo que manda se está viendo en un directo: se le dice al teléfono.
+    seen_live: Arc<AtomicBool>,
     /// La fuente está en alguna escena.
     wanted: AtomicBool,
 }
@@ -63,6 +65,10 @@ impl Phone {
     pub(super) fn set_on_air(&self, on: bool) {
         self.on_air.store(on, Ordering::Relaxed);
         self.apply_mute();
+    }
+
+    pub fn set_seen_live(&self, on: bool) {
+        self.seen_live.store(on, Ordering::Relaxed);
     }
 
     /// Si la fuente se ve en la escena en emisión.
@@ -190,7 +196,7 @@ mod live {
         };
         *phone.status.lock() = Status::Waiting;
         // Sin él, el teléfono sólo prueba con la dirección del código.
-        let _finder = Finder::start((home, FIND_PORT).into(), &link.key, link.port)
+        let _finder = Finder::start((home, FIND_PORT).into(), &link.key, link.port, phone.seen_live.clone())
             .inspect_err(|e| log::warn!("El celular no podrá buscar este equipo: {e}"));
         let mut player = match Player::new(phone, slot) {
             Ok(player) => player,
@@ -315,8 +321,7 @@ mod live {
         /// Sin señal, tapa la última imagen con «Ya vuelvo»; con ella otra vez
         /// seguida, la quita.
         pub fn cover(&mut self, now: Instant) {
-            let left = matches!(self.phone.status(), Status::Left { .. });
-            let gone = self.signal.step(now, self.phone.last_image(), left);
+            let gone = self.signal.step(now, self.phone.last_image());
             if gone && !self.covered {
                 // Programada: quita de la cola lo que aún no se había visto.
                 if let Some(image) = be_right_back(self.size) {
@@ -483,17 +488,23 @@ mod tests {
     }
 
     #[test]
-    fn a_goodbye_covers_at_once() {
+    fn a_short_goodbye_covers_nothing() {
         let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
         let mut player = Player::new(&phone, slot.clone()).unwrap();
         let now = Instant::now();
-        player.event(Event::Left, now);
-        player.cover(now);
-        slot.present_through(now);
+        let later = |ms| now + Duration::from_millis(ms);
+        player.cover(later(9000));
+        slot.present_through(later(9000));
         assert!(slot.get().is_none(), "sin haber dado imagen, no tapa nada");
-        *phone.last_image.lock() = Some(now);
-        player.cover(now);
-        slot.present_through(now);
+        // Cambiar de tamaño es irse y volver.
+        phone.pretend_image(now);
+        player.event(Event::Left, now);
+        assert_eq!(phone.status(), Status::Left { since: now });
+        player.cover(later(2500));
+        slot.present_through(later(2500));
+        assert!(slot.get().is_none());
+        player.cover(later(3000));
+        slot.present_through(later(3000));
         assert!(slot.get().is_some());
     }
 }

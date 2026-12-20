@@ -18,17 +18,17 @@ pub struct Signal {
 }
 
 impl Signal {
-    /// `last`: la última imagen; `None` si aún no ha llegado ninguna. `left`: se
-    /// desconectó a propósito. Devuelve si está cortado.
-    pub fn step(&mut self, now: Instant, last: Option<Instant>, left: bool) -> bool {
+    /// `last`: la última imagen; `None` si aún no ha llegado ninguna.
+    /// Devuelve si está cortado.
+    pub fn step(&mut self, now: Instant, last: Option<Instant>) -> bool {
         let Some(last) = last else {
             *self = Self::default();
             return false;
         };
         let silent = now.saturating_duration_since(last);
-        if left || silent >= GAP {
+        if silent >= GAP {
             self.steady = None;
-            self.gone |= left || silent >= CUT;
+            self.gone |= silent >= CUT;
         } else {
             let since = *self.steady.get_or_insert(now);
             self.gone &= now.saturating_duration_since(since) < BACK;
@@ -84,7 +84,7 @@ impl Cut {
     }
 
     pub fn step(&mut self, now: Instant, seen: Seen) -> Option<Action> {
-        let gone = self.signal.step(now, seen.last_image, seen.left_on_purpose);
+        let gone = self.signal.step(now, seen.last_image);
         if !gone {
             self.hands_off = false;
         }
@@ -276,13 +276,5 @@ mod tests {
         live.run(5.0);
         live.seen.last_image = None;
         assert_eq!(live.run(3600.0), []);
-    }
-
-    #[test]
-    fn leaving_covers_at_once() {
-        let (mut signal, now) = (Signal::default(), Instant::now());
-        assert!(!signal.step(now, None, true), "nunca entró");
-        assert!(!signal.step(now, Some(now), false));
-        assert!(signal.step(now, Some(now), true));
     }
 }

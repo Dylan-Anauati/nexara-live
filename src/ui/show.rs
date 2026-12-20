@@ -345,6 +345,7 @@ impl Show {
             cut_scene: settings.cut_scene.filter(|id| *id != scene && m.config.scenes.iter().any(|s| s.id == *id)),
             end_after: (settings.end_after > 0).then(|| Duration::from_secs(u64::from(settings.end_after) * 60)),
         };
+        phone.set_seen_live(seen.streaming && seen.on_air);
         let (window, minutes) = (m.window, settings.end_after);
         let Some(action) = self.cut.step(now, seen) else { return };
         log::info!("Celular: {action:?}");

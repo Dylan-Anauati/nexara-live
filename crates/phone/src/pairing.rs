@@ -55,7 +55,8 @@ pub fn qr_text(key: &str, address: Ipv4Addr, port: u16) -> String {
 
 /// Contesta en la red de casa a quien demuestre que tiene la clave.
 ///
-/// Pregunta: «NXL1 ? número firma»; respuesta: «NXL1 ! número puerto firma».
+/// Pregunta: «NXL1 ? número firma»; respuesta: «NXL1 ! número puerto aire firma»,
+/// con «1» en «aire» si lo que manda el teléfono se está viendo en un directo.
 /// Se firma todo lo de delante, con la clave de «find».
 pub struct Finder {
     stop: Arc<AtomicBool>,
@@ -64,7 +65,7 @@ pub struct Finder {
 }
 
 impl Finder {
-    pub fn start(at: SocketAddr, key: &str, video_port: u16) -> io::Result<Self> {
+    pub fn start(at: SocketAddr, key: &str, video_port: u16, on_air: Arc<AtomicBool>) -> io::Result<Self> {
         let socket = UdpSocket::bind(at)?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         let port = socket.local_addr()?.port();
@@ -75,7 +76,7 @@ impl Finder {
             let mut seen = VecDeque::new();
             while !stopped.load(Ordering::Relaxed) {
                 let Ok((n, from)) = socket.recv_from(&mut data) else { continue };
-                if let Some(reply) = answer(&data[..n], &key, video_port, &mut seen) {
+                if let Some(reply) = answer(&data[..n], &key, video_port, on_air.load(Ordering::Relaxed), &mut seen) {
                     let _ = socket.send_to(reply.as_bytes(), from);
                 }
             }
@@ -97,7 +98,7 @@ impl Drop for Finder {
     }
 }
 
-fn answer(data: &[u8], key: &str, video_port: u16, seen: &mut VecDeque<String>) -> Option<String> {
+fn answer(data: &[u8], key: &str, video_port: u16, on_air: bool, seen: &mut VecDeque<String>) -> Option<String> {
     let (text, signature) = std::str::from_utf8(data).ok()?.rsplit_once(' ')?;
     let number = text.strip_prefix("NXL1 ? ")?;
     if number.len() != 32 || signature.len() != 64 {
@@ -114,7 +115,7 @@ fn answer(data: &[u8], key: &str, video_port: u16, seen: &mut VecDeque<String>) 
         seen.pop_front();
     }
     seen.push_back(number.to_string());
-    let text = format!("NXL1 ! {number} {video_port}");
+    let text = format!("NXL1 ! {number} {video_port} {}", u8::from(on_air));
     Some(format!("{text} {}", derive(key, &text)))
 }
 
@@ -150,18 +151,22 @@ mod tests {
 
     #[test]
     fn finder_answers_only_with_the_key() {
-        let finder = Finder::start(([127, 0, 0, 1], 0).into(), KEY, 4548).unwrap();
+        let on_air = Arc::new(AtomicBool::new(false));
+        let finder = Finder::start(([127, 0, 0, 1], 0).into(), KEY, 4548, on_air.clone()).unwrap();
         assert_eq!(ask(&finder, &KEY.replace('1', "2"), NUMBER), None);
         let answer = ask(&finder, KEY, NUMBER).unwrap();
         let (text, signature) = answer.rsplit_once(' ').unwrap();
-        assert_eq!(text, format!("NXL1 ! {NUMBER} 4548"));
+        assert_eq!(text, format!("NXL1 ! {NUMBER} 4548 0"));
         assert_eq!(signature, derive(&derive(KEY, "find"), text));
         assert!(!answer.contains(KEY));
+        on_air.store(true, Ordering::Relaxed);
+        let answer = ask(&finder, KEY, &NUMBER.replace('0', "e")).unwrap();
+        assert!(answer.contains(" 4548 1 "), "{answer}");
     }
 
     #[test]
     fn a_repeated_question_is_not_answered() {
-        let finder = Finder::start(([127, 0, 0, 1], 0).into(), KEY, 4548).unwrap();
+        let finder = Finder::start(([127, 0, 0, 1], 0).into(), KEY, 4548, Default::default()).unwrap();
         assert!(ask(&finder, KEY, NUMBER).is_some());
         assert_eq!(ask(&finder, KEY, NUMBER), None);
         assert!(ask(&finder, KEY, &NUMBER.replace('0', "f")).is_some());
@@ -171,10 +176,10 @@ mod tests {
     fn strange_questions_are_ignored() {
         let mut seen = VecDeque::new();
         for bad in ["", " ", "NXL1 ? x y", "NXL1 ? ", "ñ ñ", "NXL1 ! 0 1 2"] {
-            assert_eq!(answer(bad.as_bytes(), KEY, 1, &mut seen), None);
+            assert_eq!(answer(bad.as_bytes(), KEY, 1, false, &mut seen), None);
         }
         let odd = format!("NXL1 ? {NUMBER} {}ñ", "0".repeat(62));
-        assert_eq!(answer(odd.as_bytes(), KEY, 1, &mut seen), None);
-        assert_eq!(answer(&[0xFF; 200], KEY, 1, &mut seen), None);
+        assert_eq!(answer(odd.as_bytes(), KEY, 1, false, &mut seen), None);
+        assert_eq!(answer(&[0xFF; 200], KEY, 1, false, &mut seen), None);
     }
 }
