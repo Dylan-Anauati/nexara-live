@@ -276,6 +276,8 @@ pub(crate) fn processes() -> Result<HashMap<u32, Process>> {
 static OPEN: Mutex<BTreeMap<usize, (String, &'static str, Instant)>> = Mutex::new(BTreeMap::new());
 /// The program is closing: nothing else opens.
 static CLOSING: AtomicBool = AtomicBool::new(false);
+/// Opening the microphone takes less than this when all is well.
+const SLOW_OPEN: Duration = Duration::from_secs(1);
 /// Releasing a stream that takes longer than this is written down.
 const SLOW_CLOSE: Duration = Duration::from_millis(500);
 /// One stream opens or closes at a time: the Windows audio service has been
@@ -411,14 +413,29 @@ impl Stream {
     pub fn microphone(id: Option<&str>) -> Result<Self> {
         let counted = Counted::new("microphone".into());
         let _turn = turn_to_open(&counted)?;
+        let started = Instant::now();
         join_mta();
         let device = match id {
             Some(id) => open_device(id)?,
             None => default_device(eCapture)?,
         };
+        let found = started.elapsed();
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        let activated = started.elapsed();
         let id = device_id(&device)?;
-        Self::start(client, 0, Some(device), id, false, counted)
+        let stream = Self::start(client, 0, Some(device), id, false, counted);
+        // Which step Windows is slow at: it has taken tens of seconds.
+        let total = started.elapsed();
+        if total >= SLOW_OPEN {
+            log::warn!(
+                "Opening the microphone took {} ms: finding it {}, activating it {}, starting it {}",
+                total.as_millis(),
+                found.as_millis(),
+                (activated - found).as_millis(),
+                (total - activated).as_millis()
+            );
+        }
+        stream
     }
 
     /// Opens what one process and those it started play.

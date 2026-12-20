@@ -598,8 +598,8 @@ impl MainView {
         log::warn!("Windows no termina de abrir el audio: {what}");
         let text = if what == "microphone" {
             tr(
-                "Windows no responde al abrir el micrófono: ahora no se te oye. Si usas NVIDIA Broadcast, prueba a cerrarlo y abrirlo otra vez.",
-                "Windows isn't responding when opening the microphone: you can't be heard right now. If you use NVIDIA Broadcast, try closing and reopening it.",
+                "Windows no responde al abrir el micrófono: ahora no se te oye. Si es inalámbrico, mira que esté encendido; si no vuelve, desconéctalo y conéctalo.",
+                "Windows isn't responding when opening the microphone: you can't be heard right now. If it's wireless, check that it's on; if it doesn't come back, unplug it and plug it in again.",
             )
         } else {
             tr(
