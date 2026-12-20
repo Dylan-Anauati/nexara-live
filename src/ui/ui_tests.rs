@@ -10,6 +10,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext,
 mod canvases;
 mod editing;
 mod show;
+mod phone_camera;
 mod bench;
 
 /// Fuerza layout, prepaint y paint de un frame completo (detecta pánicos de render).

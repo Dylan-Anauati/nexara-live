@@ -28,6 +28,7 @@ mod main_view;
 mod measured;
 mod meters;
 mod phone;
+mod phone_camera;
 mod settings;
 mod show;
 mod show_form;

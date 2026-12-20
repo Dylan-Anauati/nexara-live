@@ -72,6 +72,11 @@ impl Phone {
         self.audio.set_muted(!self.audible());
     }
 
+    #[cfg(test)]
+    pub fn is_linked_with(&self, key: &str) -> bool {
+        self.link.lock().as_ref().is_some_and(|link| link.key == key)
+    }
+
     /// Devuelve si cambió.
     pub(super) fn set_link(&self, link: Option<LinkSettings>) -> bool {
         let mut current = self.link.lock();

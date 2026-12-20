@@ -11,7 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 /// El código QR de `text`, en negro sobre blanco: así lo lee cualquier cámara.
-fn qr(text: &str, side: f32) -> Option<impl IntoElement> {
+pub(super) fn qr(text: &str, side: f32) -> Option<impl IntoElement + use<>> {
     let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
     let picture = canvas(
         |_, _, _| {},

@@ -171,7 +171,7 @@ pub struct MainView {
     /// La ventana de Ajustes, si está abierta.
     pub settings_window: Option<(AnyWindowHandle, WeakEntity<settings::SettingsView>)>,
     drag: Option<Drag>,
-    dirty: bool,
+    pub(super) dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -183,6 +183,11 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    pub phone_slider: Entity<SliderState>,
+    pub(super) phone_slider_sub: Subscription,
+    /// Ventanas que enseñan el código del celular: no salen en las capturas.
+    pub(super) secret_windows: Vec<WindowId>,
+    phone_state: crate::engine::phone::Status,
     /// Uno por programa con volumen propio, en el orden de la configuración.
     app_sliders: Vec<(String, Entity<SliderState>, Subscription)>,
     history: History,
@@ -281,6 +286,7 @@ impl MainView {
     fn new(config: Config, engine: Engine, cx: &mut Context<Self>) -> Self {
         let mic_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.mic_volume));
+        let (phone_slider, phone_slider_sub) = super::phone_camera::slider(config.phone_camera.volume, cx);
         let system_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.system_volume));
         let subs = vec![
@@ -383,6 +389,10 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            phone_slider,
+            phone_slider_sub,
+            secret_windows: Vec::new(),
+            phone_state: Default::default(),
             app_sliders: Vec::new(),
             history,
             displays_seen: Vec::new(),
@@ -462,12 +472,19 @@ impl MainView {
         self.config.ui.hide_window = on;
         // Todas las de la app, no sólo aquella donde se pulsa; y cuando ésta ya
         // se pueda tocar.
+        let secret = self.secret_windows.clone();
         cx.defer(move |cx| {
             for handle in cx.windows() {
+                let on = on || secret.contains(&handle.window_id());
                 let _ = handle.update(cx, |_, window, _| exclude_from_capture(window, on));
             }
         });
         self.settings_changed(cx);
+    }
+
+    /// Si esa ventana no debe salir en las capturas.
+    pub(super) fn hides(&self, window: WindowId) -> bool {
+        self.config.ui.hide_window || self.secret_windows.contains(&window)
     }
 
     /// Saca un panel a su propia ventana, con la esquina en `origin`.
@@ -646,6 +663,7 @@ impl MainView {
             .detach();
         }
         let running = self.running_countdowns();
+        let phone_state = self.engine.phone().status();
         // En directo cambian cada segundo el reloj, los kbps y el estado de los
         // destinos: sólo se rehacen las vistas que los muestran (`live_signal`).
         // La barra de estado (CPU, memoria, fps) sigue a `ticker`. El resto de
@@ -661,7 +679,9 @@ impl MainView {
             || mics != self.mics
             || default_mic != self.default_mic
             || running != self.running_countdowns
-            || camera_silent != self.camera_silent;
+            || camera_silent != self.camera_silent
+            || phone_state != self.phone_state;
+        self.phone_state = phone_state;
         self.stats = stats;
         self.camera_silent = camera_silent;
         self.mics = mics;
@@ -1377,7 +1397,7 @@ impl MainView {
     }
 
     /// Clic en una fila de fuente: la selecciona y hace que ⌘C copie fuentes.
-    fn focus_source(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn focus_source(&mut self, id: u64, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
         self.selected = Some(id);
         cx.notify();
@@ -4980,6 +5000,7 @@ impl Dock {
                 menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
+                    .item(item(tr("Celular", "Phone"), AppIcon::Smartphone.icon(), dialogs::NewSource::Phone))
                     .separator()
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
                     .item(item(tr("Vídeo", "Video"), AppIcon::Film.icon(), dialogs::NewSource::Video))
@@ -5089,6 +5110,10 @@ impl Dock {
                 .on_mouse_down(MouseButton::Right, on(main, move |m, _: &MouseDownEvent, _, cx| m.focus_source(id, cx)))
                 .child(source_icon(&source.kind).small().text_color(theme.muted_foreground))
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(dim).child(source.name.clone()))
+                .when(source.kind == SourceKind::Phone, |el| {
+                    let state = super::phone_camera::label(m.engine.phone().status(), cx);
+                    el.child(state.flex_none().debug_selector(move || format!("source-state-{ix}")))
+                })
                 .when_some(countdown, |el, (running, stopped)| {
                     el.child(
                         Button::new(("source-timer", ix))
@@ -5389,6 +5414,7 @@ impl Dock {
                 |m| m.config.audio.system_enabled = true,
             ))
             .children(self.program_rows(m, cx))
+            .children(self.phone_row(m, cx))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
             .child(
                 v_flex()
@@ -5407,6 +5433,43 @@ impl Dock {
         .dropdown_menu(settings::app_menu(main.downgrade(), audio.app_volumes.clone()));
         let add = div().debug_selector(|| "mixer-add".into()).child(add);
         panel(DockPanel::Mixer, &self.main, add, body, cx)
+    }
+
+    /// El sonido del celular, si está en alguna escena.
+    fn phone_row(&self, m: &MainView, cx: &App) -> Option<Div> {
+        let (main, theme) = (&self.main, cx.theme());
+        let sound = &m.config.phone_camera;
+        m.has_phone().then(|| {
+            let volume = if sound.volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * sound.volume.log10()) };
+            let muted = sound.muted;
+            v_flex().debug_selector(|| "mixer-phone".into()).child(div().h(px(1.)).mx_3().bg(theme.border)).child(
+                v_flex()
+                    .gap_1p5()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_sm().child(tr("Celular", "Phone")))
+                            .child(super::phone_camera::label(m.engine.phone().status(), cx).flex_1().min_w_0().truncate())
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(volume)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("mute-phone")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if muted { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
+                                    .when(muted, |b| b.text_color(palette::live()))
+                                    .tooltip(if muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
+                                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.mute_phone(!m.config.phone_camera.muted, cx))),
+                            )
+                            .child(div().flex_1().child(Slider::new(&m.phone_slider))),
+                    ),
+            )
+        })
     }
 
     /// Los programas con su propio volumen, debajo del audio del sistema.

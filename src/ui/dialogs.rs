@@ -33,6 +33,7 @@ pub enum NewSource {
     Display,
     Window,
     Camera,
+    Phone,
     Image,
     Video,
     Text,
@@ -62,6 +63,17 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             let text = SourceKind::Text { text: tr("Texto", "Text").into(), size: 96., rgb: 0xFFFFFF };
             let id = m.add_source(tr("Texto", "Text").into(), text, cx);
             edit_source(m, id, window, cx);
+        }
+        // Uno por escena: si ya está, enseña su código.
+        NewSource::Phone => {
+            let there = m.config.active_scene().sources.iter().find(|s| s.kind == SourceKind::Phone).map(|s| s.id);
+            match there {
+                Some(id) => m.focus_source(id, cx),
+                None => {
+                    m.add_source(tr("Celular", "Phone").into(), SourceKind::Phone, cx);
+                }
+            }
+            super::phone_camera::open(m, window, cx);
         }
         NewSource::Color => {
             let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x378ADD }, cx);
@@ -2835,10 +2847,15 @@ impl Render for SourceEditor {
             _ => None,
         };
         let app: &App = cx;
+        let phone_rows = match (&main, kind) {
+            (Some(main), Some(SourceKind::Phone)) => super::phone_camera::properties(main, main.read(app), app),
+            _ => Vec::new(),
+        };
         v_flex()
             .gap_3()
             .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
             .children(device_row)
+            .children(phone_rows.into_iter().map(|(label, control)| row(label, control, app)))
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)

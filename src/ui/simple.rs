@@ -8,7 +8,7 @@ use super::{AppIcon, palette};
 use crate::config::{Config, Feed, Scene, Source, SourceKind};
 use crate::engine::devices::{DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -27,7 +27,7 @@ impl Slot {
     pub fn holds(self, kind: &SourceKind) -> bool {
         match self {
             Slot::Screen => matches!(kind, SourceKind::Display { .. }),
-            Slot::Camera => matches!(kind, SourceKind::Camera { .. }),
+            Slot::Camera => matches!(kind, SourceKind::Camera { .. } | SourceKind::Phone),
         }
     }
 
@@ -109,6 +109,7 @@ fn options(slot: Slot, screens: &[DisplayInfo], cameras: &[DeviceInfo], current:
                 let chosen = matches!(current, Some(SourceKind::Camera { device_id }) if *device_id == c.id);
                 (c.name.clone(), SourceKind::Camera { device_id: c.id.clone() }, chosen)
             })
+            .chain(std::iter::once((tr("Celular", "Phone").into(), SourceKind::Phone, current == Some(&SourceKind::Phone))))
             .collect(),
     }
 }
@@ -131,8 +132,14 @@ pub(super) fn source_menu(main: &Entity<MainView>, m: &MainView, slot: Slot) -> 
         Button::new(id).outline().small().max_w_full().label(label).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
             let pick = |choice: Option<(String, SourceKind)>| {
                 let weak = weak.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    weak.update(cx, |m, cx| m.set_slot(slot, choice.clone(), cx)).ok();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    weak.update(cx, |m, cx| {
+                        m.set_slot(slot, choice.clone(), cx);
+                        if matches!(choice, Some((_, SourceKind::Phone))) {
+                            super::phone_camera::open(m, window, cx);
+                        }
+                    })
+                    .ok();
                 }
             };
             menu = menu.item(PopupMenuItem::new(tr("Ninguna", "None")).checked(none).on_click(pick(None)));
@@ -175,6 +182,23 @@ pub fn setup_body(main: &Entity<MainView>, m: &MainView, mic_menu: AnyElement, m
         })
         .child(row(AppIcon::Monitor.icon(), tr("Pantalla", "Screen"), source_menu(main, m, Slot::Screen), cx))
         .child(row(AppIcon::Camera.icon(), tr("Cámara", "Camera"), source_menu(main, m, Slot::Camera), cx))
+        .when(Slot::Camera.find(m.config.active_scene()).is_some_and(|s| s.kind == SourceKind::Phone), |el| {
+            el.child(
+                h_flex()
+                    .px_3()
+                    .pb_1()
+                    .gap_2()
+                    .justify_end()
+                    .child(super::phone_camera::label(m.engine.phone().status(), cx))
+                    .child(
+                        Button::new("simple-phone-code")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("Ver el código", "Show the code"))
+                            .on_click(on(main, |m, _: &ClickEvent, window, cx| super::phone_camera::open(m, window, cx))),
+                    ),
+            )
+        })
         .when(m.camera_silent, |el| {
             el.child(div().px_3().pb_1().text_xs().text_color(palette::warn()).child(tr(
                 "La cámara no da imagen: puede estar en uso en otro programa",
