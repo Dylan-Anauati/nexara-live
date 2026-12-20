@@ -118,7 +118,7 @@ fn enumerate(
 /// (unlocked for asynchronous use) when `hardware`, else a synchronous one.
 /// A hardware one on `adapter` is tried first, so on a PC with two GPUs the
 /// encoder runs where the frames are drawn and they are not copied across.
-fn find_transform(
+pub(crate) fn find_transform(
     category: GUID,
     major: GUID,
     input: GUID,
@@ -155,7 +155,7 @@ fn find_transform(
     Ok(mft)
 }
 
-fn pack(high: u32, low: u32) -> u64 {
+pub(crate) fn pack(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
@@ -403,7 +403,7 @@ enum Event {
     Other,
 }
 
-fn memory_sample(size: u32) -> Result<IMFSample, Error> {
+pub(crate) fn memory_sample(size: u32) -> Result<IMFSample, Error> {
     // SAFETY: plain object creation.
     let buffer = unsafe { MFCreateMemoryBuffer(size) }?;
     let sample = unsafe { MFCreateSample() }?;
@@ -412,7 +412,7 @@ fn memory_sample(size: u32) -> Result<IMFSample, Error> {
 }
 
 /// Sample with `len` bytes written by `fill`.
-fn filled_sample(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample, Error> {
+pub(crate) fn filled_sample(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample, Error> {
     let size = u32::try_from(len)
         .map_err(|_| Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
     // SAFETY: plain object creation.
@@ -428,7 +428,7 @@ fn filled_sample(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample, 
     Ok(sample)
 }
 
-fn read_sample(sample: &IMFSample) -> Result<Encoded, Error> {
+pub(crate) fn read_sample(sample: &IMFSample) -> Result<Encoded, Error> {
     // SAFETY: valid sample; the locked bytes are copied before Unlock.
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
     let mut data: *mut u8 = std::ptr::null_mut();
@@ -813,7 +813,7 @@ fn scale_plane(dst: &mut [u8], width: usize, src: &Plane, bpp: usize) {
     }
 }
 
-fn invalid() -> Error {
+pub(crate) fn invalid() -> Error {
     Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)
 }
 

@@ -11,6 +11,7 @@ pub mod cg;
 pub mod crash;
 pub mod cv;
 pub mod d3d;
+pub mod decode;
 pub mod dshow;
 pub mod fs;
 pub mod input;

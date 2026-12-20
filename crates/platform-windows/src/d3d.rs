@@ -593,6 +593,18 @@ fn create_device(
         .or_else(|_| create_device_with(kind, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
 }
 
+/// A hardware device of its own for decoding: reading images back from it
+/// never makes the compositor wait.
+pub(crate) fn decode_device() -> windows::core::Result<ID3D11Device> {
+    let flags = D3D11_CREATE_DEVICE_FLAG(
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+    );
+    let (device, context) = create_device_with(D3D_DRIVER_TYPE_HARDWARE, flags)?;
+    // SAFETY: plain setter on a live context.
+    let _ = unsafe { context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
+    Ok(device)
+}
+
 fn create_device_with(
     kind: D3D_DRIVER_TYPE,
     flags: D3D11_CREATE_DEVICE_FLAG,
