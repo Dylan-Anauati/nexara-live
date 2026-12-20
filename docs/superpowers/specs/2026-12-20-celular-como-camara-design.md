@@ -188,6 +188,22 @@ el código ni en la descarga**: NEXARA no ofrece uno.
 
 Cada etapa se puede usar por sí sola. Un fallo de la 0.7.0 pasa por delante.
 
+### Resultado del ensayo (20-dic-2026)
+Teléfono y línea reales del usuario, dentro de casa, señal 2 de 4:
+- Camino directo las tres veces, por IPv4 e IPv6, 18–20 ms, y sigue al apagar el wifi.
+- Sin paquetes perdidos en las pruebas con control de velocidad.
+- Con el wifi encendido el PC recibió 0,7 Mbps en una prueba y hasta 2,2 en otra; sin wifi, unos 2,7.
+  La misma línea dio 7 Mbps de subida en un medidor normal.
+- **El criterio de 3 Mbps durante 15 min no se cumplió ni se llegó a probar los 15 min.** El camino
+  sirve; la velocidad hay que volver a medirla en la calle con la app de verdad.
+
+Lo que cambia en el diseño:
+- «Probar conexión» mide con el wifi apagado: con él encendido sale de menos.
+- La calidad baja también de tamaño (720p → 480p) cuando no hay 1,5 Mbps estables.
+- El control frena una vez por atasco y espera a que se vacíe la cola; frenar sin parar, como en el
+  ensayo, desaprovecha la mitad de la red.
+- El servidor de respaldo no da más velocidad: sólo sirve si no hay camino directo.
+
 ## Cómo sabremos que está bien
 
 - Pruebas automáticas: MPEG-TS con datos rotos, pérdidas y desorden simulados, emparejar y
