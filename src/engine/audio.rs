@@ -60,6 +60,10 @@ pub struct AudioInput {
     /// Reducción de ruido, antes que lo demás.
     noise_reduction: AtomicBool,
     effects: Mutex<MicEffects>,
+    /// El usuario lo escucha en su equipo, salga o no en el directo.
+    listened: AtomicBool,
+    /// El último bloque, para quien escucha.
+    ear: Mutex<Vec<[f32; CHANNELS]>>,
     /// «Probar mi voz»: lo que se lleva grabado y hasta dónde.
     sample: Mutex<Option<(Vec<f32>, usize)>>,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
@@ -209,6 +213,8 @@ impl Default for AudioInput {
             voice_processing: AtomicBool::new(false),
             noise_reduction: AtomicBool::new(false),
             effects: Mutex::default(),
+            listened: AtomicBool::new(false),
+            ear: Mutex::default(),
             sample: Mutex::default(),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
@@ -239,6 +245,10 @@ impl AudioInput {
 
     pub fn set_effects(&self, effects: MicEffects) {
         *self.effects.lock() = effects;
+    }
+
+    pub fn listened(&self) -> bool {
+        self.listened.load(Ordering::Relaxed)
     }
 
     /// Empieza a guardar lo que sale del micrófono, ya con sus efectos.
@@ -546,14 +556,26 @@ impl AudioInput {
             0
         };
         let mix = &mut mix[offset..];
-        let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) };
+        let volume = load_f32(&self.volume);
+        let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { volume };
+        let listened = self.listened();
         let mut peak = [0f32; 2];
         let n = mix.len().min(buf.samples.len());
-        if gain == 0.0 {
+        if gain == 0.0 && !listened {
             buf.samples.drain(..n);
             return false;
         }
         self.process_voice(&mut buf, n);
+        if listened {
+            let mut ear = self.ear.lock();
+            ear.clear();
+            ear.resize(offset, [0.; CHANNELS]);
+            ear.extend(buf.samples.range(..n).map(|s| s.map(|s| s * volume)));
+        }
+        if gain == 0.0 {
+            buf.samples.drain(..n);
+            return false;
+        }
         let buf = &mut buf.samples;
         // Por tramos contiguos del búfer circular (bucles que el compilador vectoriza).
         let (front, back) = buf.as_slices();
@@ -641,6 +663,89 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
                 "Could not create the AAC encoder (AudioToolbox {status})"
             )
         ),
+    }
+}
+
+// ---------- Escuchar ----------
+
+/// Lo que el usuario escucha, entre el mezclador y la salida de sonido.
+#[derive(Default)]
+struct Heard {
+    waiting: Mutex<VecDeque<[f32; CHANNELS]>>,
+    /// Hay un hilo sacándolo.
+    playing: AtomicBool,
+}
+
+impl Heard {
+    /// Con esto guardado empieza a sonar; con el doble y algo más, sobra retraso.
+    const START: usize = BLOCK_FRAMES * 2;
+    const MOST: usize = BLOCK_FRAMES * 5;
+
+    fn push(&self, block: &[[f32; CHANNELS]]) {
+        let mut waiting = self.waiting.lock();
+        waiting.extend(block);
+        if waiting.len() > Self::MOST {
+            let extra = waiting.len() - Self::START;
+            waiting.drain(..extra);
+        }
+    }
+
+    /// Hasta `frames` para la salida. `started`: ya estaba sonando.
+    fn take(&self, frames: usize, started: &mut bool) -> Vec<[f32; CHANNELS]> {
+        let mut waiting = self.waiting.lock();
+        *started = if *started { !waiting.is_empty() } else { waiting.len() >= Self::START };
+        if !*started {
+            return Vec::new();
+        }
+        let n = frames.min(waiting.len());
+        waiting.drain(..n).map(|s| s.map(soft_clip)).collect()
+    }
+}
+
+/// Saca por la salida de sonido lo que se escucha, mientras se escuche algo.
+#[cfg(windows)]
+fn play_heard(mixer: &Weak<Mixer>) {
+    /// Lo que se deja escrito por delante.
+    const AHEAD: usize = SAMPLE_RATE as usize / 25;
+    let mut output: Option<platform::wasapi::Output> = None;
+    let mut retry = Instant::now();
+    let (mut started, mut told) = (false, false);
+    while let Some(mixer) = mixer.upgrade() {
+        if platform::wasapi::closing() || !mixer.running.load(Ordering::Relaxed) {
+            break;
+        }
+        if !mixer.anyone_listened() {
+            mixer.heard.playing.store(false, Ordering::SeqCst);
+            // Se pudo volver a pedir justo ahora: entonces sigue éste.
+            if !mixer.anyone_listened() || mixer.heard.playing.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        }
+        if output.is_none() && Instant::now() >= retry {
+            // Lo que esperaba mientras se abría ya es viejo.
+            output = platform::wasapi::Output::open()
+                .inspect_err(|e| {
+                    if !std::mem::replace(&mut told, true) {
+                        log::warn!("No se pudo abrir la salida de sonido para escuchar: {e}");
+                    }
+                })
+                .ok();
+            retry = Instant::now() + Duration::from_secs(2);
+            mixer.heard.waiting.lock().clear();
+            started = false;
+        }
+        if let Some(out) = &mut output {
+            let sent = out.pending().and_then(|pending| {
+                let block = mixer.heard.take(AHEAD.saturating_sub(pending), &mut started);
+                out.write(&block)
+            });
+            // Se desconectó, o el usuario eligió otra salida: se abre de nuevo.
+            if sent.is_err() || out.default_moved() {
+                output = None;
+            }
+        }
+        drop(mixer);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -889,6 +994,8 @@ pub struct Mixer {
     /// Los de las demás mezclas, en el orden de `Bus`.
     other_limiters: [Mutex<Limiter>; 4],
     master_peak: [AtomicU32; 2],
+    /// Lo que el usuario escucha en su equipo.
+    heard: Heard,
     /// Quien escucha el micrófono: subtítulos y clips automáticos.
     listeners: Mutex<Vec<crossbeam_channel::Sender<Vec<f32>>>>,
     running: AtomicBool,
@@ -908,6 +1015,7 @@ impl Mixer {
             limiter: Mutex::default(),
             other_limiters: Default::default(),
             master_peak: Default::default(),
+            heard: Heard::default(),
             listeners: Mutex::default(),
             running: AtomicBool::new(true),
         }
@@ -956,6 +1064,7 @@ impl Mixer {
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
         let wanted: Vec<Bus> = self.encodings.lock().iter().map(|e| e.bus).collect();
         let others = self.compose(mix, &wanted, block_time, discontinuity);
+        self.hear(mix.len() / CHANNELS);
         for encoding in self.encodings.lock().iter_mut() {
             if encoding.bus == Bus::Full {
                 encoding.encode(mix, block_time, discontinuity);
@@ -964,6 +1073,49 @@ impl Mixer {
                 encoding.encode(other, block_time, discontinuity);
             }
         }
+    }
+
+    /// Junta lo que el usuario escucha de este bloque.
+    fn hear(&self, frames: usize) {
+        let mut block = Vec::new();
+        let mut any = false;
+        let mut add = |input: &AudioInput| {
+            if !input.listened() {
+                return;
+            }
+            any = true;
+            block.resize(frames, [0f32; CHANNELS]);
+            for (out, s) in block.iter_mut().zip(std::mem::take(&mut *input.ear.lock())) {
+                (0..CHANNELS).for_each(|ch| out[ch] += s[ch]);
+            }
+        };
+        add(&self.mic);
+        self.media.lock().iter().filter_map(Weak::upgrade).for_each(|input| add(&input));
+        if any {
+            self.heard.push(&block);
+        }
+    }
+
+    /// Escuchar una entrada en la salida de sonido del equipo. Sólo la oye el
+    /// usuario: no cambia lo que se emite, ni hace falta que esté saliendo.
+    pub fn set_listened(self: &Arc<Self>, input: &AudioInput, on: bool) {
+        input.ear.lock().clear();
+        input.listened.store(on, Ordering::Relaxed);
+        // Los tests no abren la salida de audio.
+        #[cfg(windows)]
+        if on && !cfg!(test) && !self.heard.playing.swap(true, Ordering::SeqCst) {
+            let mixer = Arc::downgrade(self);
+            let spawned = std::thread::Builder::new().name("nexara-escuchar".into()).spawn(move || play_heard(&mixer));
+            if let Err(e) = spawned {
+                log::warn!("No se pudo escuchar el sonido: {e}");
+                self.heard.playing.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn anyone_listened(&self) -> bool {
+        self.mic.listened() || self.media.lock().iter().filter_map(Weak::upgrade).any(|input| input.listened())
     }
 
     /// Deja en `mix` lo que suena y devuelve las demás mezclas que se piden.
@@ -1751,6 +1903,52 @@ mod tests {
         let mut buf = input.buf.lock();
         assert!(buf.samples.capacity() <= MAX_BUFFERED);
         assert_eq!(buf.samples.make_contiguous().as_flattened(), &packet[packet.len() - MAX_BUFFERED..]);
+    }
+
+    #[test]
+    fn listening_does_not_change_what_is_sent() {
+        let mixer = Arc::new(Mixer::idle(AudioInput::default()));
+        let phone = Arc::new(AudioInput::default());
+        mixer.add_input(&phone);
+        phone.set_volume(0.5);
+        phone.set_muted(true);
+        let block = vec![0.4f32; BLOCK_FRAMES * CHANNELS];
+        let mut mix = block.clone();
+        let mut next = |mixer: &Mixer| {
+            for input in [&mixer.mic, &phone] {
+                input.push_interleaved(&block, CHANNELS, None);
+                input.push_interleaved(&block, CHANNELS, None);
+            }
+            mixer.process(&mut mix, Instant::now(), false);
+            mixer.heard.waiting.lock().drain(..).collect::<Vec<_>>()
+        };
+        assert!(next(&mixer).is_empty(), "nadie escucha");
+        mixer.set_listened(&phone, true);
+        let heard = next(&mixer);
+        assert_eq!(heard.len(), BLOCK_FRAMES);
+        assert!(heard.iter().all(|s| (s[0] - 0.2).abs() < 1e-6), "silenciado se escucha igual, a su volumen y sin el micrófono");
+        phone.take_peak();
+        next(&mixer);
+        assert_eq!(phone.take_peak(), (0.0, 0.0), "pero al directo no sale");
+        mixer.set_listened(&phone, false);
+        assert!(next(&mixer).is_empty());
+    }
+
+    #[test]
+    fn what_is_heard_does_not_fall_behind() {
+        let heard = Heard::default();
+        let mut started = false;
+        let block = [[0.1f32; CHANNELS]; BLOCK_FRAMES];
+        heard.push(&block);
+        assert!(heard.take(500, &mut started).is_empty(), "espera a tener algo de margen");
+        heard.push(&block);
+        assert_eq!(heard.take(500, &mut started).len(), 500);
+        for _ in 0..50 {
+            heard.push(&block);
+        }
+        assert!(heard.waiting.lock().len() <= Heard::MOST);
+        while !heard.take(500, &mut started).is_empty() {}
+        assert!(!started, "al quedarse sin nada vuelve a esperar");
     }
 
     #[test]

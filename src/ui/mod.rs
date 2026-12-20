@@ -102,6 +102,7 @@ pub enum AppIcon {
     Star,
     Target,
     Clapperboard,
+    Headphones,
 }
 
 impl AppIcon {
@@ -143,6 +144,7 @@ impl AppIcon {
             AppIcon::Star => "midulive/star.svg",
             AppIcon::Target => "midulive/target.svg",
             AppIcon::Clapperboard => "midulive/clapperboard.svg",
+            AppIcon::Headphones => "midulive/headphones.svg",
         }
     }
 
@@ -163,7 +165,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
     "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
-    "picture-in-picture-2", "music", "audio-lines", "target", "clapperboard",
+    "picture-in-picture-2", "music", "audio-lines", "target", "clapperboard", "headphones",
 ];
 
 /// Isotipo de NEXARA con el núcleo rojo de «en vivo».

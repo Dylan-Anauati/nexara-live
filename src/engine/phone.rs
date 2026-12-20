@@ -518,6 +518,35 @@ mod tests {
     }
 
     #[test]
+    fn turning_the_phone_turns_the_image() {
+        use crate::engine::sys::{BufferPool, ColorMatrix};
+        let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
+        let mut player = Player::new(&phone, slot.clone(), phone.take_turn()).unwrap();
+        let now = Instant::now();
+        for (turn, (width, height)) in [(1920, 1080), (1080, 1920), (1280, 720), (720, 1280), (1920, 1080)].into_iter().enumerate() {
+            let settings = VideoSettings {
+                hevc: false, hardware: false, width, height, fps: 30, bitrate_bps: 2_000_000, gop: 30,
+                profile: 100, cbr: true, quality: None, low_latency: true,
+            };
+            let mut encoder = VideoEncoder::new(&settings).unwrap();
+            let nv12 = platform::cv::formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            let pool = BufferPool::new(width, height, nv12, ColorMatrix::Bt709).unwrap();
+            let at = now + Duration::from_secs(10 * turn as u64);
+            player.event(Event::Connected(([127, 0, 0, 1], 1).into()), at);
+            for i in 0..10u32 {
+                let time = at + Duration::from_millis(33) * i;
+                for unit in encoder.encode(&pool.next().unwrap(), i64::from(i) * 333_333, 333_333, i == 0).unwrap() {
+                    player.event(Event::Unit(Unit::Video { pts: 9000 + u64::from(i) * 3000, data: unit.data }), time);
+                }
+            }
+            slot.present_through(at + Duration::from_secs(1));
+            let image = slot.get().unwrap();
+            assert_eq!((image.width() as u32, image.height() as u32), (width, height), "vuelta {turn}");
+            player.event(Event::Left, at + Duration::from_secs(1));
+        }
+    }
+
+    #[test]
     fn the_one_being_closed_no_longer_writes() {
         let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
         let old = phone.take_turn();

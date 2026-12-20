@@ -4714,6 +4714,30 @@ fn tool(id: &'static str, icon: impl Into<Icon>, tip: &'static str) -> Button {
     Button::new(id).ghost().xsmall().icon(icon.into()).tooltip(tip)
 }
 
+/// Auriculares: escuchar esa entrada en el equipo, sin cambiar lo que se emite.
+fn listen_button(main: &Entity<MainView>, id: &'static str, m: &MainView, input: fn(&MainView) -> std::sync::Arc<crate::engine::audio::AudioInput>) -> Div {
+    let on_now = input(m).listened();
+    let button = Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(AppIcon::Headphones.icon())
+        .when(on_now, |b| b.text_color(palette::ok()))
+        .tooltip(if on_now {
+            tr("Dejar de escucharlo", "Stop listening")
+        } else {
+            tr(
+                "Escucharlo aquí: sólo lo oyes tú, aunque esté silenciado. Mejor con auriculares, para que no se acople",
+                "Listen to it here: only you hear it, even while muted. Best with headphones, to avoid feedback",
+            )
+        })
+        .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
+            let input = input(m);
+            m.engine.mixer().set_listened(&input, !input.listened());
+            cx.notify();
+        }));
+    div().debug_selector(move || id.into()).child(button)
+}
+
 /// Icono del set Lucide incluido en gpui-kit que no tiene variante en `IconName`.
 fn lucide(name: &'static str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -5303,6 +5327,7 @@ impl Dock {
                        slot: usize,
                        slider: &Entity<SliderState>,
                        icons: (Icon, Icon),
+                       listen: Option<Div>,
                        toggle: fn(&mut MainView),
                        enable: fn(&mut MainView)| {
             let db = if volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * volume.log10()) };
@@ -5376,6 +5401,7 @@ impl Dock {
                                     m.audio_changed(cx);
                                 })),
                         )
+                        .children(listen)
                         .child(div().flex_1().child(Slider::new(slider).disabled(!enabled))),
                 )
         };
@@ -5395,6 +5421,7 @@ impl Dock {
                 0,
                 &m.mic_slider,
                 (Icon::new(IconName::Mic), AppIcon::MicOff.icon()),
+                audio.mic_enabled.then(|| listen_button(main, "listen-mic", m, |m| m.engine.mixer().mic.clone())),
                 |m| m.config.audio.mic_muted = !m.config.audio.mic_muted,
                 |m| m.config.audio.mic_enabled = true,
             ))
@@ -5427,6 +5454,8 @@ impl Dock {
                 2,
                 &m.system_slider,
                 (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
+                // Lo del equipo ya se oye.
+                None,
                 |m| m.config.audio.system_muted = !m.config.audio.system_muted,
                 |m| m.config.audio.system_enabled = true,
             ))
@@ -5483,6 +5512,7 @@ impl Dock {
                                     .tooltip(if muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
                                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.mute_phone(!m.config.phone_camera.muted, cx))),
                             )
+                            .child(listen_button(main, "listen-phone", m, |m| m.engine.phone().audio.clone()))
                             .child(div().flex_1().child(Slider::new(&m.phone_slider))),
                     ),
             )

@@ -87,6 +87,8 @@ fn phone_volume_is_in_the_mixer(cx: &mut TestAppContext) {
         assert!(cx.debug_bounds("mixer-phone").is_none(), "sin la fuente no hace falta");
     }
     add(cx, window, &main);
+    // Alto, para que la fila quede a la vista.
+    main.update(cx, |m, _| m.config.ui.dock_height = 600.);
     cx.update_window(window, |_, window, cx| {
         window.close_dialog(cx);
         frame(window, cx);
@@ -96,6 +98,13 @@ fn phone_volume_is_in_the_mixer(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window, cx);
     assert!(cx.debug_bounds("mixer-phone").is_some());
     assert!(cx.debug_bounds("source-state-0").is_some(), "y su estado, en Fuentes");
+    let listen = cx.debug_bounds("listen-phone").expect("se puede escuchar").center();
+    let listened = |cx: &mut VisualTestContext| main.read_with(cx, |m, _| m.engine.phone().audio.listened());
+    assert!(!listened(&mut cx), "de entrada, no");
+    cx.simulate_click(listen, Default::default());
+    assert!(listened(&mut cx));
+    cx.simulate_click(listen, Default::default());
+    assert!(!listened(&mut cx));
     main.update(&mut cx, |m, cx| {
         m.config.phone_camera.volume = 0.4;
         m.phone_sound_changed(cx);

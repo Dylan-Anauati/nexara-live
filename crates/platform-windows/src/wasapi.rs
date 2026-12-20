@@ -21,7 +21,7 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eCapture, eConsole, eRender,
@@ -492,21 +492,11 @@ impl Stream {
         pinned: bool,
         counted: Counted,
     ) -> Result<Self> {
-        let block = (CHANNELS * size_of::<f32>()) as u16;
-        let format = WAVEFORMATEX {
-            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-            nChannels: CHANNELS as u16,
-            nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * u32::from(block),
-            nBlockAlign: block,
-            wBitsPerSample: 32,
-            cbSize: 0,
-        };
         let flags =
             flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         let buffer = (BUFFER.as_nanos() / 100) as i64;
         unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer, 0, &format, None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer, 0, &format(), None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
             counted.doing("open");
@@ -597,6 +587,114 @@ impl Drop for Stream {
         if started.elapsed() >= SLOW_CLOSE {
             log::info!("Audio capture {} took {} ms to close", self.id, started.elapsed().as_millis());
         }
+    }
+}
+
+/// What this program plays on the default output, for the user to listen to.
+/// Stops when dropped.
+pub struct Output {
+    client: ManuallyDrop<IAudioClient>,
+    render: ManuallyDrop<IAudioRenderClient>,
+    /// Frames that fit in its buffer.
+    size: u32,
+    id: String,
+    checked: Instant,
+    counted: Counted,
+}
+
+// SAFETY: as for `Stream`.
+unsafe impl Send for Output {}
+
+impl Output {
+    pub fn open() -> Result<Self> {
+        let counted = Counted::new("listening".into());
+        let _turn = turn_to_open(&counted)?;
+        join_mta();
+        let device = default_device(eRender)?;
+        let id = device_id(&device)?;
+        let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // SAFETY: calls on live objects with a format that outlives them.
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, (BUFFER.as_nanos() / 100) as i64, 0, &format(), None)?;
+            let size = client.GetBufferSize()?;
+            let render: IAudioRenderClient = client.GetService()?;
+            client.Start()?;
+            counted.doing("open");
+            Ok(Self {
+                client: ManuallyDrop::new(client),
+                render: ManuallyDrop::new(render),
+                size,
+                id,
+                checked: Instant::now(),
+                counted,
+            })
+        }
+    }
+
+    /// Frames written that have not sounded yet. Fails when the device goes away.
+    pub fn pending(&self) -> Result<usize> {
+        // SAFETY: live object.
+        unsafe { self.client.GetCurrentPadding() }.map(|frames| frames as usize)
+    }
+
+    /// Writes as many of these frames as fit.
+    pub fn write(&mut self, frames: &[[f32; CHANNELS]]) -> Result<()> {
+        let free = (self.size as usize).saturating_sub(self.pending()?);
+        let frames = &frames[..frames.len().min(free)];
+        if frames.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `GetBuffer` gives room for that many frames in the format given
+        // to `Initialize` (float stereo) until `ReleaseBuffer`.
+        unsafe {
+            let data = self.render.GetBuffer(frames.len() as u32)?;
+            std::ptr::copy_nonoverlapping(frames.as_ptr(), data.cast::<[f32; CHANNELS]>(), frames.len());
+            self.render.ReleaseBuffer(frames.len() as u32, 0)
+        }
+    }
+
+    /// True once the user picked another output. Looks at most once a second.
+    pub fn default_moved(&mut self) -> bool {
+        if self.checked.elapsed() < DEFAULT_CHECK {
+            return false;
+        }
+        self.checked = Instant::now();
+        let default = default_device(eRender).and_then(|d| device_id(&d)).ok();
+        moved(&self.id, default.as_deref())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.counted.doing("waiting to close");
+        let _turn = turn(self.counted.0, || false);
+        self.counted.doing(CLOSING_IT);
+        // SAFETY: nothing uses either of them after this.
+        unsafe {
+            let _ = self.client.Stop();
+            ManuallyDrop::drop(&mut self.render);
+            ManuallyDrop::drop(&mut self.client);
+        }
+    }
+}
+
+/// Whether the program is closing: nothing opens any more.
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::SeqCst)
+}
+
+/// Interleaved float stereo at `RATE`.
+fn format() -> WAVEFORMATEX {
+    let block = (CHANNELS * size_of::<f32>()) as u16;
+    WAVEFORMATEX {
+        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+        nChannels: CHANNELS as u16,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * u32::from(block),
+        nBlockAlign: block,
+        wBitsPerSample: 32,
+        cbSize: 0,
     }
 }
 
