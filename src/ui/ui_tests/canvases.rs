@@ -42,6 +42,17 @@ fn vertical_canvas_has_its_own_positions(cx: &mut TestAppContext) {
             assert_eq!(m.source(id).unwrap().rect(), (0., 656., 1080., 608.));
             assert_eq!(m.selected, Some(id));
 
+            // El ojo, en cambio, la oculta en los dos, se edite el que se edite.
+            let on = |m: &crate::ui::main_view::MainView| {
+                let s = m.config.active_scene().sources.iter().find(|s| s.id == id).unwrap();
+                Canvas::ALL.map(|c| s.layout(c).visible)
+            };
+            m.toggle_source(id, cx);
+            assert_eq!(on(m), [false, false]);
+            m.set_editing(Canvas::Main, cx);
+            m.toggle_source(id, cx);
+            assert_eq!(on(m), [true, true]);
+
             // Desactivado el vertical, se vuelve a editar el principal.
             m.config.vertical.enabled = false;
             m.vertical_changed(cx);

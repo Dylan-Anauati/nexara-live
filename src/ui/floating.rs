@@ -115,7 +115,6 @@ pub struct FloatingWindow {
     meter_slots: MeterSlots,
     focus: FocusHandle,
     /// Fuera de las capturas de pantalla, como la ventana principal.
-    hidden: bool,
     shell: WeakEntity<Shell>,
     /// Tamaño del último aviso: si cambia, no es un arrastre.
     size: Size<Pixels>,
@@ -137,19 +136,11 @@ impl FloatingWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let hidden = main.read(cx).config.ui.hide_window;
-        if hidden {
+        if main.read(cx).config.ui.hide_window {
             exclude_from_capture(window, true);
         }
         let mut _subs = vec![
-            cx.observe_in(&main, window, |this, main, window, cx| {
-                let hidden = main.read(cx).config.ui.hide_window;
-                if hidden != this.hidden {
-                    this.hidden = hidden;
-                    exclude_from_capture(window, hidden);
-                }
-                cx.notify();
-            }),
+            cx.observe(&main, |_, _, cx| cx.notify()),
             // Recuerda dónde se deja.
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.window_bounds().get_bounds();
@@ -177,7 +168,7 @@ impl FloatingWindow {
             false
         });
         let size = window.window_bounds().get_bounds().size;
-        Self { panel, main, content, meters, meter_slots, focus, hidden, shell, size, drag: None, _subs }
+        Self { panel, main, content, meters, meter_slots, focus, shell, size, drag: None, _subs }
     }
 
     /// Mientras se arrastra por su barra, la ventana la mueve Windows y aquí no

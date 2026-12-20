@@ -311,6 +311,11 @@ impl Broadcaster {
         }).collect()
     }
 
+    /// Destinos con la cola creciendo: su conexión no da abasto.
+    pub(super) fn behind(&self, id: u64) -> bool {
+        self.outputs.iter().any(|out| out.status.id == id && out.tx.len() * 100 >= out.capacity * 16)
+    }
+
     /// La pista llegó después de que venciese la espera del intercalador.
     /// Sus deltas dependen de un frame que ya no tiene el receptor.
     pub(super) fn late_video(&self, track: u8) {

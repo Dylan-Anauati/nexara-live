@@ -607,6 +607,16 @@ fn panels_float_in_their_own_window_and_come_back(cx: &mut TestAppContext) {
     let track = shell.read_with(&float, |s, _| s.meter_slots()[0]).expect("vúmetro").0;
     assert!(f32::from(track.right()) < 380., "{track:?}");
 
+    // Ocultar la app de las capturas vale para todas sus ventanas, se pulse donde se pulse.
+    for hidden in [true, false] {
+        super::main_view::EXCLUDED.take();
+        main.update(&mut cx, |m, cx| m.set_hide_window(hidden, cx));
+        cx.run_until_parked();
+        let reached = super::main_view::EXCLUDED.take();
+        assert_eq!(reached.len(), 2);
+        assert!([home.window_id(), mixer.window_id()].iter().all(|id| reached.contains(&(*id, hidden))), "{reached:?}");
+    }
+
     // Se vuelve a poner con el botón, y los anchos guardados no se pierden.
     let back = float.debug_bounds("panel-float-Mezclador de audio").expect("botón").center();
     float.simulate_click(back, Modifiers::none());
@@ -809,5 +819,74 @@ fn the_chat_is_dragged_out_by_its_title(cx: &mut TestAppContext) {
     draw(&mut cx);
     assert_eq!(cx.windows().len(), 1);
     assert!(cx.debug_bounds("side-title").is_some());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn the_color_square_opens_a_picker(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (config, id) = config_with_box();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(1320.), px(860.)) })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::default();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+    };
+    let color = |cx: &VisualTestContext| {
+        main.read_with(cx, |m, _| match m.source(id).unwrap().kind {
+            SourceKind::Color { rgb } => rgb,
+            _ => panic!("no es un color"),
+        })
+    };
+    draw(&mut cx);
+    cx.update(|window, cx| main.update(cx, |m, cx| super::dialogs::edit_source(m, id, window, cx)));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("color-square").is_none(), "cerrado hasta pulsar el cuadro");
+    let swatch = cx.debug_bounds("color-swatch").expect("el cuadro del color");
+    cx.simulate_click(swatch.center(), none);
+    draw(&mut cx);
+
+    // Arrastrar el tono del rojo al otro extremo del medio: cian.
+    let hue = cx.debug_bounds("color-hue").expect("el selector, abierto");
+    let start = point(hue.origin.x + px(20.), hue.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, none);
+    cx.simulate_mouse_move(point(start.x + px(10.), start.y), Some(MouseButton::Left), none);
+    draw(&mut cx);
+    cx.simulate_mouse_move(hue.center(), Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(hue.center(), MouseButton::Left, none);
+    draw(&mut cx);
+    let [r, g, b] = [16, 8, 0].map(|shift| color(&cx) >> shift & 0xFF);
+    assert!(r < 8 && g > 248 && b > 248, "{r} {g} {b}");
+
+    // La esquina de abajo es negro, y el tono no se pierde.
+    let square = cx.debug_bounds("color-square").unwrap();
+    cx.simulate_click(point(square.center().x, square.bottom() - px(0.2)), none);
+    draw(&mut cx);
+    assert!(color(&cx) < 0x030303, "{:06X}", color(&cx));
+    cx.simulate_click(point(square.right() - px(0.2), square.origin.y + px(0.2)), none);
+    draw(&mut cx);
+    assert!(color(&cx) >> 16 < 8 && color(&cx) & 0xFF > 248, "{:06X}", color(&cx));
+
+    // Y los de siempre, de un clic.
+    let ready = cx.debug_bounds("color-ready-3").unwrap();
+    cx.simulate_click(ready.center(), none);
+    draw(&mut cx);
+    assert_eq!(color(&cx), 0x9146FF);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }

@@ -29,8 +29,14 @@ pub enum Order {
     Countdowns,
     Replay,
     TwitchClip,
+    Marker,
+    Wheel,
+    /// Un sonido del chat, por su nombre.
+    Effect(String),
     Record(bool),
     Stream(bool),
+    /// Empieza el directo sin preguntar nada (ver `crate::phone`).
+    GoLive,
     /// Sólo contesta cómo está todo.
     Status,
 }
@@ -40,7 +46,7 @@ pub type Request = (Order, SyncSender<Option<String>>);
 
 impl Order {
     /// Las que no dependen de las escenas, con su dirección.
-    pub const PATHS: [(&str, Order); 13] = [
+    pub const PATHS: [(&str, Order); 15] = [
         ("escena-siguiente", Order::NextScene),
         ("escena-anterior", Order::PreviousScene),
         ("al-aire", Order::OnAir),
@@ -49,6 +55,8 @@ impl Order {
         ("cuentas-atras", Order::Countdowns),
         ("repeticion", Order::Replay),
         ("clip", Order::TwitchClip),
+        ("marcar", Order::Marker),
+        ("ruleta", Order::Wheel),
         ("grabar/iniciar", Order::Record(true)),
         ("grabar/detener", Order::Record(false)),
         ("directo/iniciar", Order::Stream(true)),
@@ -56,10 +64,13 @@ impl Order {
         ("estado", Order::Status),
     ];
 
-    fn parse(path: &str) -> Option<Self> {
+    pub fn parse(path: &str) -> Option<Self> {
         let path = path.trim_end_matches('/');
         if let Some(name) = path.strip_prefix("escena/") {
             return decode(name).filter(|n| !n.is_empty()).map(Order::Scene);
+        }
+        if let Some(name) = path.strip_prefix("efecto/") {
+            return decode(name).filter(|n| !n.is_empty()).map(Order::Effect);
         }
         Self::PATHS.into_iter().find(|(p, _)| *p == path).map(|(_, order)| order)
     }

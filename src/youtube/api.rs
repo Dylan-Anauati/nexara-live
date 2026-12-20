@@ -51,8 +51,8 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason.as_str() {
             "quotaExceeded" | "dailyLimitExceeded" => f.write_str(tr(
-                "Se ha agotado la cuota diaria de la API de YouTube (se renueva a medianoche, hora del Pacífico)",
-                "The daily YouTube API quota has run out (it resets at midnight Pacific Time)",
+                "El vídeo sigue bien, pero YouTube no deja leer más datos hoy: el chat vuelve a medianoche, hora del Pacífico",
+                "The video is fine, but YouTube allows no more data reads today: chat returns at midnight Pacific Time",
             )),
             "liveStreamingNotEnabled" => f.write_str(tr(
                 "Tu canal no tiene activadas las emisiones en directo (YouTube Studio)",
@@ -334,11 +334,19 @@ pub fn revoke(token: &str) {
 /// Suma de `concurrentViewers` de los vídeos pedidos. Llega como texto y falta
 /// si el directo no ha empezado: `None` si no hay ningún dato.
 fn parse_viewers(data: &Value) -> Option<u64> {
+    sum(data, "liveStreamingDetails", "concurrentViewers")
+}
+
+fn parse_views(data: &Value) -> Option<u64> {
+    sum(data, "statistics", "viewCount")
+}
+
+fn sum(data: &Value, part: &str, field: &str) -> Option<u64> {
     data["items"]
         .as_array()?
         .iter()
         .filter_map(|item| {
-            let value = &item["liveStreamingDetails"]["concurrentViewers"];
+            let value = &item[part][field];
             value.as_u64().or_else(|| value.as_str()?.parse().ok())
         })
         .reduce(|a, b| a + b)
@@ -368,11 +376,11 @@ mod viewers_tests {
         assert_eq!(super::parse_viewers(&serde_json::json!({"items": []})), None);
         // Horizontal y vertical a la vez: se suman.
         let data = serde_json::json!({"items": [
-            {"liveStreamingDetails": {"concurrentViewers": "100"}},
+            {"liveStreamingDetails": {"concurrentViewers": "100"}, "statistics": {"viewCount": "57"}},
             {"liveStreamingDetails": {"concurrentViewers": 23}},
             {"liveStreamingDetails": {}}
         ]});
-        assert_eq!(super::parse_viewers(&data), Some(123));
+        assert_eq!((super::parse_viewers(&data), super::parse_views(&data)), (Some(123), Some(57)));
     }
 
     #[test]
@@ -538,6 +546,13 @@ impl Client {
     }
 
     /// Los suscriptores más recientes, de los que tienen la suscripción pública.
+    /// Cuántos suscriptores tiene el canal (1 unidad de cuota). YouTube lo
+    /// redondea a tres cifras; `None` si el canal lo oculta.
+    pub fn subscriber_total(&self) -> Result<Option<u64>> {
+        let data = self.call("GET", "/channels?part=statistics&mine=true", None)?;
+        Ok(sum(&data, "statistics", "subscriberCount"))
+    }
+
     pub fn subscribers(&self) -> Result<Vec<Follower>> {
         let data = self.call("GET", "/subscriptions?part=snippet,subscriberSnippet&myRecentSubscribers=true&maxResults=50", None)?;
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -646,11 +661,11 @@ impl Client {
         Ok(())
     }
 
-    /// Espectadores simultáneos sumados de uno o varios directos (1 unidad de cuota).
-    pub fn concurrent_viewers(&self, video_ids: &[&str]) -> Result<Option<u64>> {
+    /// Espectadores simultáneos y vistas, sumados, de uno o varios directos (1 unidad de cuota).
+    pub fn concurrent_viewers(&self, video_ids: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
         let ids = video_ids.iter().map(|id| encode(id)).collect::<Vec<_>>().join(",");
-        let data = self.call("GET", &format!("/videos?part=liveStreamingDetails&id={ids}"), None)?;
-        Ok(parse_viewers(&data))
+        let data = self.call("GET", &format!("/videos?part=liveStreamingDetails,statistics&id={ids}"), None)?;
+        Ok((parse_viewers(&data), parse_views(&data)))
     }
 
     pub fn chat_messages(&self, live_chat_id: &str, page_token: Option<&str>) -> Result<ChatPage> {

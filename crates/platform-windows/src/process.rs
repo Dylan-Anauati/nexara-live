@@ -12,7 +12,7 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF
 use windows::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess,
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, REASON_CONTEXT, REASON_CONTEXT_0, SetThreadPriority, THREAD_PRIORITY,
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
@@ -240,6 +240,17 @@ pub fn cpu_time_secs() -> f64 {
     }
     let secs = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
     secs(kernel) + secs(user)
+}
+
+/// CPU seconds of the whole PC, added up over every core: (busy, total).
+pub fn system_cpu_secs() -> Option<(f64, f64)> {
+    let (mut idle, mut kernel, mut user) = Default::default();
+    // SAFETY: the three out pointers are live.
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    let secs = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
+    // Kernel time includes idle time.
+    let total = secs(kernel) + secs(user);
+    Some((total - secs(idle), total))
 }
 
 /// Thread quality-of-service class (mapped to Windows thread priorities).

@@ -568,6 +568,11 @@ impl VideoEncoder {
         self.ctx.encoded.load(Ordering::Relaxed)
     }
 
+    /// Cuánto comprime (QP); aquí no se sabe.
+    pub fn qp(&self) -> Option<f32> {
+        None
+    }
+
     pub fn frames_failed(&self) -> u64 {
         self.ctx.failed.load(Ordering::Relaxed)
     }

@@ -889,6 +889,8 @@ pub struct Mixer {
     /// Los de las demás mezclas, en el orden de `Bus`.
     other_limiters: [Mutex<Limiter>; 4],
     master_peak: [AtomicU32; 2],
+    /// Quien escucha el micrófono: subtítulos y clips automáticos.
+    listeners: Mutex<Vec<crossbeam_channel::Sender<Vec<f32>>>>,
     running: AtomicBool,
 }
 
@@ -906,6 +908,7 @@ impl Mixer {
             limiter: Mutex::default(),
             other_limiters: Default::default(),
             master_peak: Default::default(),
+            listeners: Mutex::default(),
             running: AtomicBool::new(true),
         }
     }
@@ -969,6 +972,7 @@ impl Mixer {
         let (mut mic, mut media, mut system) = (silence(), silence(), silence());
         let (mut apps, mut music) = (silence(), silence());
         self.mic.mix_into(&mut mic, block_time);
+        self.tell_listeners(&mic);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
             input.mix_into(&mut media, block_time);
@@ -1038,6 +1042,23 @@ impl Mixer {
             others.push((bus, out));
         }
         others
+    }
+
+    /// El micrófono tal como sale al directo, en bloques mono, mientras viva
+    /// quien lo recibe. Si se queda atrás, pierde bloques; la mezcla no espera.
+    pub fn listen(&self) -> crossbeam_channel::Receiver<Vec<f32>> {
+        let (tx, rx) = crossbeam_channel::bounded(1000);
+        self.listeners.lock().push(tx);
+        rx
+    }
+
+    fn tell_listeners(&self, mic: &[f32]) {
+        let mut listeners = self.listeners.lock();
+        if listeners.is_empty() {
+            return;
+        }
+        let mono: Vec<f32> = mic.chunks_exact(CHANNELS).map(|f| f.iter().sum::<f32>() / CHANNELS as f32).collect();
+        listeners.retain(|tx| !matches!(tx.try_send(mono.clone()), Err(crossbeam_channel::TrySendError::Disconnected(_))));
     }
 
     /// Limita la mezcla terminada y devuelve su pico por canal.

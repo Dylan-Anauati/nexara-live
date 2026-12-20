@@ -1,7 +1,9 @@
 //! Configuración persistente: escenas, fuentes, destinos y ajustes de salida.
 
 use crate::i18n::tr;
+use crate::widgets::{Boss, WidgetStyle};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1223,6 +1225,8 @@ pub enum SourceKind {
     NowPlaying(SongStyle),
     /// «Meta»: una barra que avanza con los seguidores, los subs o las donaciones.
     Goal(GoalStyle),
+    /// Ruleta, jefe, créditos… (ver `crate::widgets`).
+    Widget(WidgetStyle),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2100,6 +2104,8 @@ impl SongStyle {
 pub enum GoalKind {
     #[default]
     Followers,
+    /// Los que tiene el canal, al día ([`GoalStyle::from`]).
+    Total,
     /// Suscripciones, también las regaladas.
     Subs,
     /// Las donaciones en [`GoalStyle::currency`].
@@ -2107,11 +2113,12 @@ pub enum GoalKind {
 }
 
 impl GoalKind {
-    pub const ALL: [Self; 3] = [Self::Followers, Self::Subs, Self::Money];
+    pub const ALL: [Self; 4] = [Self::Total, Self::Followers, Self::Subs, Self::Money];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Followers => tr("Seguidores", "Followers"),
+            Self::Total => tr("Total de seguidores", "Total followers"),
+            Self::Followers => tr("Seguidores nuevos", "New followers"),
             Self::Subs => tr("Suscripciones", "Subscriptions"),
             Self::Money => tr("Donaciones", "Donations"),
         }
@@ -2125,15 +2132,52 @@ pub enum GoalLook {
     Card,
     /// El texto dentro de la barra.
     Bar,
+    /// El total y, debajo, cada plataforma con su logo, su barra y su meta.
+    /// Sólo con [`GoalKind::Total`]; si no, como la tarjeta.
+    Platforms,
+    /// Lo mismo sin el total: sólo la meta de cada plataforma.
+    Each,
 }
 
 impl GoalLook {
-    pub const ALL: [Self; 2] = [Self::Card, Self::Bar];
+    /// Los que enseñan la meta general sola.
+    pub const GENERAL: [Self; 2] = [Self::Card, Self::Bar];
+
+    /// ¿Lleva una fila por plataforma?
+    pub fn by_platform(self) -> bool {
+        matches!(self, Self::Platforms | Self::Each)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Card => tr("Tarjeta", "Card"),
             Self::Bar => tr("Barra", "Bar"),
+            Self::Platforms => tr("Las dos", "Both"),
+            Self::Each => tr("Por plataforma", "By platform"),
+        }
+    }
+}
+
+/// Dónde sale el título de una meta. Lo que lleva va al otro lado; con el
+/// título en el centro, a continuación; sin título, en el centro.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalTitle {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Hidden,
+}
+
+impl GoalTitle {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Center, Self::Right, Self::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => tr("Izquierda", "Left"),
+            Self::Center => tr("Centro", "Center"),
+            Self::Right => tr("Derecha", "Right"),
+            Self::Hidden => tr("Sin título", "No title"),
         }
     }
 }
@@ -2143,12 +2187,18 @@ impl GoalLook {
 #[serde(default)]
 pub struct GoalStyle {
     pub counts: GoalKind,
+    /// De qué plataforma es el total; `None`, la suma de las conectadas.
+    pub from: Option<Platform>,
     pub look: GoalLook,
+    pub title: GoalTitle,
     /// Vacío, el nombre de lo que cuenta.
     pub label: String,
     /// Lo que pone al llegar; vacío, sigue el título.
     pub done: String,
     pub goal: f64,
+    /// La meta de cada plataforma, por su nombre; sin ella, la pone [`next_goal`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub each: BTreeMap<String, f64>,
     /// Lo que ya se llevaba: se suma a lo que llega.
     pub reached: f64,
     /// Cada directo empieza otra vez en `reached`. Si no, lo que llega se va
@@ -2165,16 +2215,27 @@ pub struct GoalStyle {
     /// Por dónde va ahora; lo pone la ventana al pasar la escena al motor.
     #[serde(skip)]
     pub now: f64,
+    /// Y por dónde va cada plataforma conectada, también de la ventana.
+    #[serde(skip)]
+    pub by: Vec<(Platform, f64)>,
+}
+
+/// La siguiente cifra redonda: 10, 25, 50, 100, 250…
+pub fn next_goal(now: f64) -> f64 {
+    (1..9).flat_map(|power| [1.0, 2.5, 5.0].map(|n| n * 10f64.powi(power))).find(|goal| *goal > now).unwrap_or(GoalStyle::MAX)
 }
 
 impl Default for GoalStyle {
     fn default() -> Self {
         Self {
             counts: GoalKind::Followers,
+            from: None,
             look: GoalLook::Card,
+            title: GoalTitle::Left,
             label: String::new(),
             done: tr("¡Meta cumplida!", "Goal reached!").into(),
             goal: 50.0,
+            each: BTreeMap::new(),
             reached: 0.0,
             per_stream: true,
             currency: "ARS".into(),
@@ -2186,6 +2247,7 @@ impl Default for GoalStyle {
             bg_opacity: 0.86,
             radius: 18.0,
             now: 0.0,
+            by: Vec::new(),
         }
     }
 }
@@ -2193,27 +2255,65 @@ impl Default for GoalStyle {
 impl GoalStyle {
     pub const MAX: f64 = 1_000_000_000.0;
 
+    /// Alto de lo que va encima de las filas, en letras.
+    pub fn head(&self) -> f32 {
+        match (self.only_each(), self.title) {
+            (false, _) => 2.9,
+            (true, GoalTitle::Hidden) => 0.3,
+            (true, _) => 1.7,
+        }
+    }
+
+    /// ¿Va sin la meta general?
+    pub fn only_each(&self) -> bool {
+        self.look == GoalLook::Each && self.counts == GoalKind::Total
+    }
+
     /// La caja en la que cabe.
     pub fn box_size(&self) -> (f32, f32) {
         let (w, h) = match self.look {
-            GoalLook::Card => (18.0, 2.9),
+            GoalLook::Each if self.only_each() => (18.0, self.head() + self.rows().len().max(1) as f32 * 1.5 + 0.3),
+            GoalLook::Card | GoalLook::Each => (18.0, 2.9),
             GoalLook::Bar => (18.0, 2.0),
+            GoalLook::Platforms => (18.0, self.head() + if self.rows().is_empty() { 0.0 } else { self.rows().len() as f32 * 1.5 + 0.3 }),
         };
         ((w * self.size).round(), (h * self.size).round())
     }
 
-    /// De 0 a 1.
+    /// Las filas de [`GoalLook::Platforms`]: plataforma, cuántos lleva y su meta.
+    pub fn rows(&self) -> Vec<(Platform, f64, f64)> {
+        if !self.look.by_platform() || self.counts != GoalKind::Total {
+            return Vec::new();
+        }
+        // Sin la general salen todas: no hay de quién elegir el total.
+        let from = self.from.filter(|_| !self.only_each());
+        let shown = self.by.iter().filter(|(platform, _)| from.is_none_or(|from| from == *platform));
+        shown
+            .map(|(platform, now)| {
+                let own = if from.is_some() { Some(self.goal) } else { self.each.get(platform.label()).copied() };
+                (*platform, *now, own.unwrap_or_else(|| next_goal(*now)))
+            })
+            .collect()
+    }
+
+    /// De 0 a 1; sin la meta general, 0.
     pub fn part(&self) -> f32 {
+        if self.only_each() {
+            return 0.0;
+        }
         if self.goal > 0.0 { (self.now / self.goal).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
 
     /// Lo de la izquierda y lo de la derecha.
     pub fn texts(&self) -> (String, String) {
         let label = match self.label.trim() {
+            "" if matches!(self.counts, GoalKind::Total | GoalKind::Followers) => tr("Seguidores", "Followers"),
             "" => self.counts.label(),
             own => own,
         };
-        let title = if self.now >= self.goal && !self.done.trim().is_empty() { self.done.trim() } else { label };
+        let rows = self.rows();
+        let reached = if self.only_each() { !rows.is_empty() && rows.iter().all(|(_, now, goal)| now >= goal) } else { self.now >= self.goal };
+        let title = if reached && !self.done.trim().is_empty() { self.done.trim() } else { label };
         let number = |v: f64| if v.fract().abs() < 0.005 { format!("{v:.0}") } else { format!("{v:.2}") };
         let unit = if self.counts == GoalKind::Money { format!(" {}", self.currency) } else { String::new() };
         (title.into(), trf!("{} de {}{unit}", "{} of {}{unit}", number(self.now), number(self.goal)))
@@ -2221,7 +2321,7 @@ impl GoalStyle {
 
     /// Suma lo que acaba de llegar, si la meta sigue de un directo a otro.
     pub fn add(&mut self, amount: f64) -> bool {
-        let adds = !self.per_stream && amount > 0.0;
+        let adds = !self.per_stream && amount > 0.0 && self.counts != GoalKind::Total;
         if adds {
             self.reached = (self.reached + amount).min(Self::MAX);
         }
@@ -2234,6 +2334,7 @@ impl GoalStyle {
         self.size = clamp(self.size, default.size, 8.0, 200.0);
         self.bg_opacity = clamp(self.bg_opacity, default.bg_opacity, 0.0, 1.0);
         self.radius = clamp(self.radius, default.radius, 0.0, 400.0);
+        self.each.retain(|_, goal| (1.0..=Self::MAX).contains(goal));
         self.goal = if self.goal.is_finite() { self.goal.clamp(1.0, Self::MAX) } else { default.goal };
         self.reached = if self.reached.is_finite() { self.reached.clamp(0.0, Self::MAX) } else { 0.0 };
     }
@@ -2438,6 +2539,7 @@ impl SourceKind {
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::NowPlaying(_)
                 | SourceKind::Goal(_)
+                | SourceKind::Widget(_)
         )
     }
 
@@ -2476,6 +2578,7 @@ impl SourceKind {
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::NowPlaying(_) => tr("Canción", "Song"),
             SourceKind::Goal(_) => tr("Meta", "Goal"),
+            SourceKind::Widget(style) => style.kind.label(),
         }
     }
 }
@@ -2499,6 +2602,9 @@ pub struct Source {
     /// Disposición en el lienzo vertical (`None` hasta que se activa).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vertical: Option<Layout>,
+    /// Oculta en los dos lienzos: el único donde se veía, para volver sólo a él.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Canvas>,
     #[serde(default, skip_serializing_if = "Effects::is_default")]
     pub effects: Effects,
 }
@@ -2678,6 +2784,36 @@ impl Source {
         }
     }
 
+    pub fn set_visible(&mut self, canvas: Canvas, visible: bool) {
+        let mut vertical = self.layout(Canvas::Vertical);
+        match canvas {
+            Canvas::Main => self.visible = visible,
+            Canvas::Vertical => vertical.visible = visible,
+        }
+        self.vertical = Some(vertical);
+        self.only = None;
+    }
+
+    /// Oculta la fuente en todos los lienzos o la devuelve a donde se veía.
+    /// Sin lienzo vertical en uso sólo cuenta el principal.
+    pub fn toggle_visible(&mut self, vertical: bool) {
+        if !vertical {
+            self.visible = !self.visible;
+            return;
+        }
+        let on = Canvas::ALL.map(|c| self.layout(c).visible);
+        let only = self.only;
+        let (next, remember) = match on {
+            [false, false] => (Canvas::ALL.map(|c| only.is_none_or(|only| only == c)), None),
+            [true, true] => ([false; 2], None),
+            [main, _] => ([false; 2], Some(if main { Canvas::Main } else { Canvas::Vertical })),
+        };
+        for (canvas, visible) in Canvas::ALL.into_iter().zip(next) {
+            self.set_visible(canvas, visible);
+        }
+        self.only = remember;
+    }
+
     pub fn set_geometry(&mut self, canvas: Canvas, rect: Rect, crop: Crop) -> bool {
         let mut layout = self.layout(canvas);
         if (layout.x, layout.y, layout.w, layout.h) == rect && layout.crop == crop {
@@ -2788,6 +2924,7 @@ impl Source {
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
             SourceKind::NowPlaying(style) => song_rect(style, cw, ch),
             SourceKind::Goal(style) => goal_rect(style, cw, ch),
+            SourceKind::Widget(style) => style.rect(cw, ch),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -2803,6 +2940,7 @@ impl Source {
             opacity: 1.0,
             crop: Crop::default(),
             vertical: None,
+            only: None,
             effects: Effects::default(),
         }
     }
@@ -2874,6 +3012,8 @@ pub struct Config {
     pub twitch_client: String,
     /// Canal de Kick cuyo chat y actividad se muestran (ver `crate::kick`).
     pub kick_channel: String,
+    /// Último total de seguidores que dijo cada plataforma, por su nombre.
+    pub follower_totals: BTreeMap<String, u64>,
     /// App y cuenta de Kick con las que se cambian título y categoría.
     pub kick_client: KickClient,
     pub kick: Option<KickAccount>,
@@ -2888,8 +3028,12 @@ pub struct Config {
     pub bot: BotSettings,
     /// Los canjes de Twitch que hacen algo más que avisar.
     pub twitch_rewards: Vec<TwitchReward>,
+    /// Lo que pasa solo durante el directo (ver `crate::ui::show`).
+    pub show: ShowSettings,
     /// Control externo (ver `crate::control`).
     pub control: ControlSettings,
+    /// Control desde el celular (ver `crate::phone`).
+    pub phone: PhoneSettings,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
@@ -2950,6 +3094,131 @@ pub struct ControlSettings {
 impl Default for ControlSettings {
     fn default() -> Self {
         Self { enabled: false, port: crate::control::PORT, key: String::new() }
+    }
+}
+
+/// Página para el celular, en la red de casa. Apagada de fábrica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneSettings {
+    pub enabled: bool,
+    pub port: u16,
+    #[serde(with = "crate::sealed")]
+    pub key: String,
+}
+
+impl Default for PhoneSettings {
+    fn default() -> Self {
+        Self { enabled: false, port: crate::phone::PORT, key: String::new() }
+    }
+}
+
+/// Lo que pasa en el directo sin que nadie lo haga a mano.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowSettings {
+    /// Los que se activan escribiendo «!nombre» en el chat.
+    pub sounds: Vec<ChatSound>,
+    pub sounds_on: bool,
+    /// Lo que se resta a una marca: se pulsa cuando ya ha pasado.
+    pub mark_back: u32,
+    /// Los moderadores pueden escribir «!marca» y «!ruleta».
+    pub mods: bool,
+    pub raid: RaidSettings,
+    pub boss: Boss,
+    /// Cada mensaje del chat también golpea al jefe.
+    pub boss_chat: bool,
+    pub clips: AutoClips,
+    pub caption_model: crate::captions::Model,
+    /// «es», «en» o «pt».
+    pub caption_language: String,
+}
+
+impl Default for ShowSettings {
+    fn default() -> Self {
+        Self {
+            sounds: Vec::new(),
+            sounds_on: true,
+            mark_back: 10,
+            mods: true,
+            raid: RaidSettings::default(),
+            boss: Boss::default(),
+            boss_chat: true,
+            clips: AutoClips::default(),
+            caption_model: Default::default(),
+            caption_language: if crate::i18n::is_english() { "en" } else { "es" }.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSound {
+    pub id: u64,
+    /// Sin «!» y en minúsculas.
+    pub name: String,
+    pub file: String,
+    /// Imagen o GIF que sale en la fuente «GIF de los sonidos»; vacío, ninguno.
+    pub image: String,
+    pub volume: f32,
+    /// En puntos del bot; 0, gratis.
+    pub cost: u64,
+    /// Sólo el dueño, los moderadores y los VIP.
+    pub trusted: bool,
+}
+
+impl Default for ChatSound {
+    fn default() -> Self {
+        Self { id: 0, name: String::new(), file: String::new(), image: String::new(), volume: 0.7, cost: 0, trusted: false }
+    }
+}
+
+/// Lo que se hace cuando llega una raid. Apagado de fábrica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RaidSettings {
+    /// La escena a la que se cambia.
+    pub scene: Option<u64>,
+    /// Cuánto se queda en ella.
+    pub secs: u32,
+    pub greet: bool,
+    /// Con {nombre} y {espectadores}.
+    pub text: String,
+    /// El anuncio oficial de Twitch de su canal.
+    pub shoutout: bool,
+    /// Con menos espectadores no se hace nada.
+    pub min: u32,
+}
+
+impl Default for RaidSettings {
+    fn default() -> Self {
+        Self {
+            scene: None,
+            secs: 20,
+            greet: false,
+            text: tr("¡Gracias por la raid, {nombre}! Bienvenidos todos", "Thanks for the raid, {nombre}! Welcome everyone").into(),
+            shoutout: false,
+            min: 1,
+        }
+    }
+}
+
+/// Qué guarda un momento por su cuenta. Apagado de fábrica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClips {
+    pub shout: bool,
+    pub burst: bool,
+    /// Los dB que hay que subir la voz.
+    pub margin: f32,
+    /// En este equipo, con la repetición.
+    pub replay: bool,
+    pub twitch: bool,
+}
+
+impl Default for AutoClips {
+    fn default() -> Self {
+        Self { shout: false, burst: false, margin: 9.0, replay: true, twitch: false }
     }
 }
 
@@ -3042,6 +3311,12 @@ pub enum MouseAction {
     GoOnAir,
     /// Crea un clip en Twitch y copia su enlace.
     TwitchClip,
+    /// Apunta este momento del directo o de la grabación.
+    Marker,
+    /// Gira la ruleta que haya en pantalla.
+    SpinWheel,
+    /// Uno de los sonidos del chat, por su id.
+    Sound(u64),
 }
 
 /// Lo que hace un canje de puntos del canal de Twitch.
@@ -3297,6 +3572,8 @@ impl Default for Config {
             vertical: VerticalSettings::default(),
             transition: TransitionSettings::default(),
             stinger: Stinger::default(),
+            show: ShowSettings::default(),
+            phone: PhoneSettings::default(),
             animation: AnimationSettings::default(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
@@ -3314,6 +3591,7 @@ impl Default for Config {
             youtube_client: YouTubeClient::default(),
             twitch_client: String::new(),
             kick_channel: String::new(),
+            follower_totals: BTreeMap::new(),
             kick_client: KickClient::default(),
             kick: None,
             streamelements_token: String::new(),
@@ -3542,6 +3820,7 @@ impl Config {
                     }
                     SourceKind::NowPlaying(style) => style.normalize(),
                     SourceKind::Goal(style) => style.normalize(),
+                    SourceKind::Widget(style) => style.normalize(),
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
                         c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
@@ -3554,6 +3833,14 @@ impl Config {
             }
         }
 
+        let show = &mut self.show;
+        show.mark_back = show.mark_back.min(120);
+        show.raid.secs = show.raid.secs.clamp(5, 600);
+        show.clips.margin = finite_clamp(show.clips.margin, 9.0, 3.0, 30.0);
+        show.sounds.iter_mut().for_each(|s| s.volume = finite_clamp(s.volume, 0.7, 0.0, 1.0));
+        if !matches!(show.caption_language.as_str(), "es" | "en" | "pt") {
+            show.caption_language = "es".into();
+        }
         if !self.scenes.iter().any(|s| s.id == self.active_scene) {
             self.active_scene = self.scenes[0].id;
         }
@@ -3688,6 +3975,31 @@ impl Config {
             Canvas::Main if self.output.youtube_separate && dest.platform == Platform::YouTube => Feed::YouTube,
             Canvas::Main => Feed::Main,
         }
+    }
+
+    /// Las plataformas conectadas y su último total de seguidores, si ya lo dijeron.
+    pub fn follower_counts(&self) -> Vec<(Platform, Option<u64>)> {
+        let connected = [
+            (Platform::Twitch, self.twitch.is_some()),
+            (Platform::YouTube, self.youtube.is_some()),
+            (Platform::Kick, !self.kick_channel.is_empty() || self.kick.is_some()),
+        ];
+        connected
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(platform, _)| (platform, self.follower_totals.get(platform.label()).copied()))
+            .collect()
+    }
+
+    /// Pone en una meta de total por dónde va cada plataforma.
+    pub fn count_goal(&self, style: &mut GoalStyle) {
+        style.now = self.followers_on(style.from) as f64;
+        style.by = self.follower_counts().into_iter().map(|(platform, n)| (platform, n.unwrap_or(0) as f64)).collect();
+    }
+
+    /// El total de una plataforma, o la suma de las que siguen conectadas.
+    pub fn followers_on(&self, from: Option<Platform>) -> u64 {
+        self.follower_counts().into_iter().filter(|(platform, _)| from.is_none_or(|from| from == *platform)).filter_map(|(_, n)| n).sum()
     }
 
     /// Bitrate configurado de una codificación.
@@ -4157,6 +4469,53 @@ mod canvas_tests {
         let vertical = source.layout(Canvas::Vertical);
         assert_eq!((vertical.x, vertical.y, vertical.w, vertical.h, vertical.visible), (10.0, 20.0, 300.0, 400.0, false));
         assert_eq!(source.name, "Cara", "el resto de cambios van a la fuente");
+    }
+
+    #[test]
+    fn a_goal_by_platform_has_a_row_for_each_one() {
+        assert_eq!([0.0, 10.0, 62.0, 119.0, 250.0].map(next_goal), [10.0, 25.0, 100.0, 250.0, 500.0]);
+        let mut style = GoalStyle { counts: GoalKind::Total, look: GoalLook::Platforms, goal: 150.0, ..GoalStyle::default() };
+        let empty = style.box_size().1;
+        style.by = vec![(Platform::Twitch, 62.0), (Platform::Kick, 49.0)];
+        style.each.insert("Kick".into(), 80.0);
+        assert_eq!(style.rows(), [(Platform::Twitch, 62.0, 100.0), (Platform::Kick, 49.0, 80.0)]);
+        assert!(style.box_size().1 > empty);
+        style.from = Some(Platform::Kick);
+        assert_eq!(style.rows(), [(Platform::Kick, 49.0, 150.0)], "de una sola, la meta es la suya");
+        style.look = GoalLook::Each;
+        assert_eq!(style.rows(), [(Platform::Twitch, 62.0, 100.0), (Platform::Kick, 49.0, 80.0)], "sin la general, cada una la suya");
+        assert_eq!((style.part(), style.texts().0.as_str()), (0.0, "Seguidores"));
+        style.by = vec![(Platform::Kick, 80.0)];
+        assert_eq!(style.texts().0, style.done, "cumplidas todas");
+        let titled = style.box_size().1;
+        style.title = GoalTitle::Hidden;
+        assert!(style.box_size().1 < titled, "sin título no deja su hueco");
+        style.counts = GoalKind::Subs;
+        assert!(style.rows().is_empty() && !style.only_each());
+    }
+
+    #[test]
+    fn hiding_a_source_hides_it_on_both_canvases() {
+        let mut source = Source::new("Meta", SourceKind::Color { rgb: 0 }, (1920, 1080));
+        let on = |s: &Source| Canvas::ALL.map(|c| s.layout(c).visible);
+        source.toggle_visible(true);
+        assert_eq!(on(&source), [false, false]);
+        source.toggle_visible(true);
+        assert_eq!(on(&source), [true, true]);
+        // Una que sólo va en uno vuelve sólo a ése, también tras guardarse.
+        for canvas in Canvas::ALL {
+            Canvas::ALL.into_iter().for_each(|c| source.set_visible(c, c == canvas));
+            let before = on(&source);
+            source.toggle_visible(true);
+            assert_eq!(on(&source), [false, false]);
+            source = serde_json::from_str(&serde_json::to_string(&source).unwrap()).unwrap();
+            source.toggle_visible(true);
+            assert_eq!(on(&source), before);
+        }
+        // Sin lienzo vertical, el suyo se queda como estaba.
+        let vertical = source.layout(Canvas::Vertical);
+        source.toggle_visible(false);
+        assert_eq!(source.layout(Canvas::Vertical), vertical);
     }
 
     #[test]

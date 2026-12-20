@@ -637,20 +637,10 @@ pub(super) fn file_name(path: &str) -> String {
 }
 
 /// Campo de color con su muestra.
-pub(super) fn color_field(state: &Entity<InputState>, cx: &App) -> Div {
-    let swatch: Option<Hsla> = parse_hex_color(&state.read(cx).value()).map(|v| rgb(v).into());
-    let theme = cx.theme();
+pub(super) fn color_field(state: &Entity<InputState>, _: &App) -> Div {
     h_flex()
         .gap_2()
-        .child(
-            div()
-                .size(px(24.))
-                .flex_none()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .when_some(swatch, |el, color| el.bg(color)),
-        )
+        .child(super::color::ColorSwatch::new(state, 24.))
         .child(div().w(px(110.)).child(Input::new(state).small()))
 }
 

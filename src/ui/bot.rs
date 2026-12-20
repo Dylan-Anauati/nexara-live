@@ -71,6 +71,8 @@ impl Values {
         let now = match style.counts {
             _ if !style.per_stream => 0.0,
             GoalKind::Followers => self.followers as f64,
+            // Ese lo dicen las plataformas, no lo que llega.
+            GoalKind::Total => 0.0,
             GoalKind::Subs => (self.subs + self.gifts) as f64,
             GoalKind::Money => self.money.get(&style.currency.trim().to_uppercase()).copied().unwrap_or(0.0),
         };
@@ -287,6 +289,22 @@ impl Bot {
                 _ => m.kick_account.read(cx).can_write(),
             })
             .collect()
+    }
+
+    /// Escribe en el chat de `platform`, esté encendido el bot o no.
+    pub fn announce(&mut self, platform: Platform, text: &str, cx: &mut Context<Self>) {
+        if self.open_chats(cx).contains(&platform) {
+            let action = self.brain.announce(platform, text, self.now());
+            self.act(action, cx);
+        }
+    }
+
+    /// Los que más puntos tienen.
+    pub fn richest(&self, count: usize) -> Vec<(String, u64)> {
+        let mut all: Vec<_> = self.brain.viewers.values().map(|v| (v.name.clone(), v.points)).collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(count);
+        all
     }
 
     fn act(&self, action: Action, cx: &mut Context<Self>) {

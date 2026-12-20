@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>NEXARA LIVE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07131f">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="NEXARA LIVE">
+<link rel="icon" href="/icono.png">
+<link rel="apple-touch-icon" href="/icono.png">
+<style>
+:root { color-scheme: dark; --bg: #07131f; --card: #0e2031; --line: #1d3650; --text: #eaf2fa; --dim: #93a9bf; --blue: #378add; --green: #1d9e75; --live: #ff3b4e; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; touch-action: manipulation;
+  padding: calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); }
+main { max-width: 560px; margin: 0 auto; display: grid; gap: 22px; }
+header { display: flex; align-items: center; gap: 12px; }
+header img { width: 36px; height: 36px; border-radius: 9px; }
+h1 { font-size: 17px; margin: 0; letter-spacing: .02em; }
+#state { margin: 0; color: var(--dim); font-size: 14px; font-variant-numeric: tabular-nums; }
+#state.on { color: var(--live); font-weight: 600; }
+h2 { font-size: 13px; color: var(--dim); font-weight: 600; margin: 0 0 8px; }
+.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+button { min-height: 60px; padding: 10px 12px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; font-weight: 600; overflow-wrap: anywhere; transition: transform .08s, background .15s; }
+button:active { transform: scale(.97); }
+button:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+button[aria-pressed=true] { background: var(--blue); border-color: var(--blue); color: #fff; }
+button.off { border-color: var(--live); color: #ff9aa4; }
+button.done { background: var(--green); border-color: var(--green); color: #fff; }
+button.sure { background: var(--live); border-color: var(--live); color: #fff; }
+button:disabled { opacity: .45; }
+.wide { grid-column: 1 / -1; }
+#problem { background: #3a1820; border: 1px solid #74303c; border-radius: 14px; padding: 14px 16px; margin: 0; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="/icono.png" alt="">
+    <div><h1>NEXARA LIVE</h1><p id="state" role="status">Conectando…</p></div>
+  </header>
+  <p id="problem" role="alert" hidden></p>
+  <div id="panel" hidden>
+    <section><h2 data-t="scenes">Escenas</h2><div class="grid" id="scenes"></div></section>
+    <section style="margin-top:22px"><h2 data-t="moments">Momentos</h2><div class="grid">
+      <button data-do="marcar" data-t="mark">Marcar</button>
+      <button data-do="repeticion" data-t="replay" id="replay">Guardar repetición</button>
+      <button data-do="clip" data-t="clip" id="clip">Clip de Twitch</button>
+      <button data-do="ruleta" data-t="wheel" id="wheel">Girar ruleta</button>
+    </div></section>
+    <section style="margin-top:22px"><h2 data-t="audio">Audio</h2><div class="grid">
+      <button data-do="micro" id="mic"></button>
+      <button data-do="sonido" id="system"></button>
+    </div></section>
+    <section style="margin-top:22px" id="effects-box"><h2 data-t="sounds">Sonidos</h2><div class="grid" id="effects"></div></section>
+    <section style="margin-top:22px"><h2 data-t="output">Salida</h2><div class="grid">
+      <button id="record"></button>
+      <button id="stream"></button>
+    </div></section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const T = {
+  es: { scenes: "Escenas", moments: "Momentos", mark: "Marcar", replay: "Guardar repetición", clip: "Clip de Twitch", wheel: "Girar ruleta", audio: "Audio", sounds: "Sonidos", output: "Salida",
+    micOn: "Micrófono activado", micOff: "Micrófono apagado", sysOn: "Sonido del PC activado", sysOff: "Sonido del PC apagado", rec: "Grabar", recStop: "Dejar de grabar", go: "Empezar directo", end: "Terminar directo",
+    sure: "Toca otra vez para confirmar", live: "En directo", recording: "Grabando", idle: "Sin emitir", done: "Hecho", failed: "No se pudo",
+    key: "Este enlace ya no sirve. Vuelve a escanear el código QR en NEXARA LIVE → Ajustes → Directo.", lost: "No encuentro NEXARA LIVE. Comprueba que esté abierto en el PC y que el celular use la misma red wifi." },
+  en: { scenes: "Scenes", moments: "Moments", mark: "Mark", replay: "Save replay", clip: "Twitch clip", wheel: "Spin the wheel", audio: "Audio", sounds: "Sounds", output: "Output",
+    micOn: "Mic on", micOff: "Mic off", sysOn: "PC sound on", sysOff: "PC sound off", rec: "Record", recStop: "Stop recording", go: "Go live", end: "End stream",
+    sure: "Tap again to confirm", live: "Live", recording: "Recording", idle: "Not streaming", done: "Done", failed: "Couldn't do it",
+    key: "This link no longer works. Scan the QR code again in NEXARA LIVE → Settings → Live.", lost: "Can't find NEXARA LIVE. Check that it's open on the PC and that the phone is on the same Wi-Fi." }
+};
+let t = T.es, clave = location.hash.slice(1), last = "", timer;
+try { if (clave) localStorage.setItem("clave", clave); else clave = localStorage.getItem("clave") || ""; } catch { /* modo privado */ }
+
+async function ask(path) {
+  const reply = await fetch("/api/" + path, { method: "POST", headers: { "X-Clave": clave }, signal: AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined });
+  if (reply.status === 401 || reply.status === 403) throw "key";
+  if (!reply.ok) return null;
+  return reply.json();
+}
+function problem(which) {
+  $("problem").textContent = t[which]; $("problem").hidden = false; $("panel").hidden = true; $("state").textContent = ""; last = "";
+}
+/* Un aviso corto en el propio botón; al acabar recupera su texto. */
+function flash(button, ok) {
+  clearTimeout(button.back);
+  button.textContent = ok ? t.done : t.failed; button.classList.toggle("done", ok);
+  button.busy = true;
+  button.back = setTimeout(() => { button.busy = false; button.classList.remove("done"); last = ""; look(); }, 900);
+}
+async function run(button, path, say) {
+  if (navigator.vibrate) navigator.vibrate(15);
+  try {
+    const now = await ask(path);
+    if (say) flash(button, !!now);
+    if (now) show(now);
+  } catch (e) { problem(e === "key" ? "key" : "lost"); }
+}
+/* Lo que no tiene vuelta atrás pide un segundo toque. */
+function confirmed(button, path) {
+  if (button.armed) { clearTimeout(button.armed); button.armed = 0; button.classList.remove("sure"); last = ""; return run(button, path); }
+  button.textContent = t.sure; button.classList.add("sure");
+  button.armed = setTimeout(() => { button.armed = 0; button.classList.remove("sure"); last = ""; look(); }, 3000);
+}
+const clock = (s) => [s / 3600, s / 60 % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+function list(box, names, path, pressed) {
+  const same = box.children.length === names.length && names.every((n, i) => box.children[i].textContent === n || box.children[i].busy);
+  if (!same) box.replaceChildren(...names.map((name) => {
+    const b = document.createElement("button");
+    b.textContent = name;
+    b.onclick = () => run(b, path + encodeURIComponent(name), path === "efecto/");
+    return b;
+  }));
+  if (pressed !== undefined) [...box.children].forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === pressed)));
+}
+function say(button, text) { if (!button.busy && !button.armed) button.textContent = text; }
+function show(now) {
+  const { segundos, ...rest } = now;
+  t = T[now.idioma] || T.es;
+  const state = $("state");
+  state.textContent = now.directo ? t.live + " · " + clock(segundos) : now.grabando ? t.recording : t.idle;
+  state.classList.toggle("on", now.directo);
+  const text = JSON.stringify(rest);
+  if (text === last) return;
+  last = text;
+  document.documentElement.lang = now.idioma;
+  document.querySelectorAll("[data-t]").forEach((el) => { if (!el.busy) el.textContent = t[el.dataset.t]; });
+  $("problem").hidden = true; $("panel").hidden = false;
+  list($("scenes"), now.escenas, "escena/", now.escena);
+  list($("effects"), now.efectos, "efecto/");
+  $("effects-box").hidden = !now.efectos.length;
+  $("wheel").hidden = !now.ruleta; $("clip").hidden = !now.clip; $("replay").hidden = !now.repeticion;
+  say($("mic"), now.micro ? t.micOn : t.micOff); $("mic").classList.toggle("off", !now.micro);
+  say($("system"), now.sonido ? t.sysOn : t.sysOff); $("system").classList.toggle("off", !now.sonido);
+  say($("record"), now.grabando ? t.recStop : t.rec);
+  say($("stream"), now.directo ? t.end : t.go);
+  $("record").onclick = () => now.grabando ? confirmed($("record"), "grabar/detener") : run($("record"), "grabar/iniciar");
+  $("stream").onclick = () => confirmed($("stream"), now.directo ? "directo/detener" : "directo/ya");
+}
+async function look() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  if (!clave) return problem("key");
+  let wait = 1000;
+  try { const now = await ask("estado"); if (now) show(now); }
+  catch (e) { problem(e === "key" ? "key" : "lost"); wait = 3000; }
+  clearTimeout(timer);
+  timer = setTimeout(look, wait);
+}
+document.querySelectorAll("[data-do]").forEach((b) => { b.onclick = () => run(b, b.dataset.do, b.id !== "mic" && b.id !== "system"); });
+document.addEventListener("visibilitychange", look);
+addEventListener("hashchange", () => { clave = location.hash.slice(1) || clave; try { localStorage.setItem("clave", clave); } catch { } look(); });
+look();
+</script>
+</body>
+</html>

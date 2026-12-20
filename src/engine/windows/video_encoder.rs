@@ -18,6 +18,9 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+#[path = "slice_qp.rs"]
+mod slice_qp;
+
 #[derive(Clone, Debug)]
 pub struct VideoEncoderConfig {
     pub width: u32,
@@ -181,7 +184,11 @@ enum Job {
 struct Counters {
     encoded: AtomicU64,
     failed: AtomicU64,
+    /// Recent average QP in hundredths; `NO_QP` while unknown.
+    qp: AtomicU32,
 }
+
+const NO_QP: u32 = u32::MAX;
 
 pub struct VideoEncoder {
     jobs: Mutex<Option<SyncSender<Job>>>,
@@ -221,6 +228,7 @@ impl VideoEncoder {
         let counters = Arc::new(Counters {
             encoded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            qp: AtomicU32::new(NO_QP),
         });
         let (jobs, rx) = sync_channel::<Job>(2);
         let (ready_tx, ready_rx) = sync_channel::<std::result::Result<bool, String>>(1);
@@ -246,6 +254,8 @@ impl VideoEncoder {
                     track,
                     hevc: settings.hevc,
                     config: Vec::new(),
+                    params: None,
+                    counters: worker_counters.clone(),
                 };
                 let mut recovery = Recovery::default();
                 // The next frame must be a keyframe: the encoder was rebuilt,
@@ -393,6 +403,13 @@ impl VideoEncoder {
         self.counters.encoded.load(Ordering::Relaxed)
     }
 
+    /// How hard recent frames were compressed (QP, 0 to 51; higher is worse).
+    /// `None` when it can't be told, as with HEVC.
+    pub fn qp(&self) -> Option<f32> {
+        let qp = self.counters.qp.load(Ordering::Relaxed);
+        (qp != NO_QP).then(|| qp as f32 / 100.0)
+    }
+
     pub fn frames_failed(&self) -> u64 {
         self.counters.failed.load(Ordering::Relaxed)
     }
@@ -477,11 +494,42 @@ struct Output {
     hevc: bool,
     /// Last decoder configuration record sent (avcC or hvcC).
     config: Vec<u8>,
+    params: Option<slice_qp::Params>,
+    counters: Arc<Counters>,
 }
 
 impl Output {
+    /// Follows how hard the frames are compressed, over about half a second.
+    fn measure(&mut self, data: &[u8]) {
+        if self.hevc {
+            return;
+        }
+        let (mut sps, mut pps, mut slice) = (None, None, None);
+        for nal in nal_units(data) {
+            match nal[0] & 0x1F {
+                7 => sps = Some(nal),
+                8 => pps = Some(nal),
+                1 | 5 if slice.is_none() => slice = Some(nal),
+                _ => {}
+            }
+        }
+        if let (Some(sps), Some(pps)) = (sps, pps) {
+            self.params = slice_qp::Params::parse(sps, pps);
+        }
+        let Some(qp) = self.params.zip(slice).and_then(|(p, nal)| p.slice(nal)) else {
+            return;
+        };
+        let now = u32::from(qp) * 100;
+        let next = match self.counters.qp.load(Ordering::Relaxed) {
+            NO_QP => now,
+            before => (before * 31 + now) / 32,
+        };
+        self.counters.qp.store(next, Ordering::Relaxed);
+    }
+
     fn emit(&mut self, units: Vec<Encoded>) {
         for unit in units {
+            self.measure(&unit.data);
             let ts_ms = (unit.time.max(0) / 10_000) as u32;
             let Some(frame) = AnnexB::parse(&unit.data, self.hevc) else {
                 continue;
@@ -936,6 +984,76 @@ mod tests {
         drop(encoder);
         let packets = std::mem::take(&mut *packets.lock().unwrap());
         Some((hardware, packets))
+    }
+
+    /// Three seconds at 720p60 and 8000 kbps where `noisy` of every 100 rows
+    /// change each frame: kbps and QP at the end.
+    fn encode_noise(noisy: usize, kind: EncoderKind) -> Option<(u64, f32)> {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let sink = bytes.clone();
+        let cfg = VideoEncoderConfig {
+            kind,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 8000,
+            ..config()
+        };
+        let encoder = VideoEncoder::new(
+            &cfg,
+            Box::new(move |p| {
+                if p.ts_ms >= 2000 {
+                    sink.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                }
+            }),
+        )
+        .ok()?;
+        let mut seed = 7u32;
+        for i in 0..240u64 {
+            let mut frame = PixelBufferMut::new(
+                1280,
+                720,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                ColorMatrix::Bt709,
+            )
+            .unwrap();
+            {
+                let mut lock = frame.lock().unwrap();
+                let plane = lock.plane_mut(0).unwrap();
+                for (y, row) in plane.data.chunks_mut(plane.stride).take(720).enumerate() {
+                    for px in row {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        *px = if y % 100 < noisy { 60 + (seed >> 26) as u8 } else { 90 };
+                    }
+                }
+            }
+            let frame = frame.into_shared();
+            let tick = FrameTick {
+                index: i,
+                fps: 60,
+                align: 1,
+            };
+            while !encoder.encode_at(&frame, i * 1000 / 60, 16, tick) {
+                std::thread::yield_now();
+            }
+        }
+        while encoder.frames_encoded() < 236 {
+            std::thread::yield_now();
+        }
+        let qp = encoder.qp()?;
+        drop(encoder);
+        Some((bytes.load(Ordering::Relaxed) * 8 / 2000, qp))
+    }
+
+    #[test]
+    fn a_hard_picture_is_compressed_more_than_an_easy_one() {
+        for kind in [EncoderKind::H264Software, EncoderKind::H264Hardware] {
+            let Some((calm, hard)) = encode_noise(0, kind).zip(encode_noise(5, kind)) else {
+                continue;
+            };
+            assert!(calm.0 < 4000 && calm.1 < 20.0, "{kind:?}: {calm:?}");
+            assert!(hard.0 > 6000 && hard.1 > calm.1 + 8.0, "{kind:?}: {hard:?}");
+        }
     }
 
     fn assert_header_then_keyframe(packets: &[MediaPacket]) {

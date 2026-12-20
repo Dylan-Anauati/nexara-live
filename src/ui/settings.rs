@@ -8,7 +8,7 @@ use crate::kick::Status as KickStatus;
 use crate::tips::Status as TipsStatus;
 use crate::config::{
     AUDIO_BITRATES, MicEffects, REPLAY_SECS, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
-    RateControl, StreamQuality,
+    RateControl, StreamQuality, ChatSound,
     Formats, RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient, KickClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
@@ -59,6 +59,8 @@ pub struct SettingsView {
     alerts: Entity<super::alerts::AlertsView>,
     /// Sección «Bot».
     bot: Entity<super::bot::BotForm>,
+    /// Sección «Directo».
+    show: Entity<super::show_form::ShowForm>,
     #[cfg(windows)]
     transitions: Entity<super::transitions::TransitionsView>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
@@ -188,7 +190,6 @@ struct SettingsWindow {
     nav: Entity<SettingsNav>,
     focus: FocusHandle,
     /// Fuera de las capturas de pantalla, como la ventana principal.
-    hidden: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -198,26 +199,18 @@ impl SettingsWindow {
         let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let hidden = main.read(cx).config.ui.hide_window;
-        if hidden {
+        if main.read(cx).config.ui.hide_window {
             exclude_from_capture(window, true);
         }
         let closing = view.clone();
         window.on_window_should_close(cx, move |_, cx| closing.update(cx, |view, cx| view.can_close(cx)));
         let _subs = vec![
-            cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
-                let hidden = main.read(cx).config.ui.hide_window;
-                if hidden != this.hidden {
-                    this.hidden = hidden;
-                    exclude_from_capture(window, hidden);
-                }
-            }),
             cx.observe_window_bounds(window, move |_, window, cx| {
                 let bounds = window.window_bounds().get_bounds();
                 main.update(cx, |m, _| m.settings_moved(bounds));
             }),
         ];
-        Self { view, nav, focus, hidden, _subs }
+        Self { view, nav, focus, _subs }
     }
 }
 
@@ -253,12 +246,13 @@ impl Render for SettingsWindow {
     }
 }
 
-pub const SECTIONS: usize = 9;
+pub const SECTIONS: usize = 10;
 pub const AUDIO_TAB: usize = 3;
 /// Índice de la sección «Alertas».
 pub const ALERTS_TAB: usize = 5;
 const BOT_TAB: usize = 6;
-pub const TRANSITIONS_TAB: usize = 7;
+pub const SHOW_TAB: usize = 7;
+pub const TRANSITIONS_TAB: usize = 8;
 /// Tamaño de la ventana la primera vez.
 const WINDOW_WIDTH: f32 = 940.;
 const WINDOW_HEIGHT: f32 = 720.;
@@ -279,6 +273,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Grabación", "Recording"),
         tr("Alertas", "Alerts"),
         "Bot",
+        tr("Directo", "Live"),
         tr("Transiciones", "Transitions"),
         tr("General", "General"),
     ]
@@ -295,6 +290,7 @@ fn section_lead(ix: usize) -> &'static str {
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         ALERTS_TAB => tr("Avisos de seguidores, suscripciones y donaciones en el directo.", "On-stream alerts for followers, subscriptions and donations."),
         BOT_TAB => tr("Comandos, mensajes automáticos, filtro de spam, puntos y sorteos.", "Commands, timed messages, spam filter, points and giveaways."),
+        SHOW_TAB => tr("Control desde el celular, sonidos, raids, clips automáticos y subtítulos.", "Phone control, sounds, raids, automatic clips and captions."),
         TRANSITIONS_TAB => tr("Crea y retoca las animaciones que salen al cambiar de escena.", "Create and tweak the animations shown between scenes."),
         _ if cfg!(windows) => tr("Idioma, privacidad y atajos.", "Language, privacy and shortcuts."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
@@ -310,6 +306,7 @@ fn section_icon(ix: usize) -> Icon {
         4 => AppIcon::Record.icon(),
         ALERTS_TAB => AppIcon::Sparkles.icon(),
         BOT_TAB => AppIcon::MessageSquare.icon(),
+        SHOW_TAB => AppIcon::Smartphone.icon(),
         TRANSITIONS_TAB => AppIcon::Blend.icon(),
         _ => lucide("settings"),
     }
@@ -555,6 +552,10 @@ impl SettingsView {
         }));
         let alerts = cx.new(|cx| super::alerts::AlertsView::new(main.clone(), config.alerts.clone(), window, cx));
         let bot = cx.new(|cx| super::bot::BotForm::new(main.clone(), bot, config.bot.clone(), window, cx));
+        let show = {
+            let show = main.read(cx).show.clone();
+            cx.new(|cx| super::show_form::ShowForm::new(main.clone(), &show, config, window, cx))
+        };
         #[cfg(windows)]
         let transitions = cx.new(|cx| super::transitions::TransitionsView::new(main.clone(), cx));
         let donations =
@@ -605,6 +606,7 @@ impl SettingsView {
             donations,
             alerts,
             bot,
+            show,
             #[cfg(windows)]
             transitions,
             english: crate::i18n::is_english(),
@@ -2463,6 +2465,7 @@ impl SettingsView {
         let bindings = m.config.mouse_buttons.clone();
         let learning = m.mouse_learning;
         let scenes: Vec<(u64, String)> = m.config.scenes.iter().map(|s| (s.id, s.name.clone())).collect();
+        let sounds = m.config.show.sounds.clone();
         let cx: &App = cx;
         let theme = cx.theme();
         let mut rows: Vec<AnyElement> = bindings
@@ -2470,7 +2473,7 @@ impl SettingsView {
             .map(|binding| {
                 let button = binding.button;
                 let mut options: Vec<(String, (i64, MouseAction))> =
-                    mouse_actions(&scenes).into_iter().map(|(label, action)| (label, (button, action))).collect();
+                    mouse_actions(&scenes, &sounds).into_iter().map(|(label, action)| (label, (button, action))).collect();
                 if !options.iter().any(|(_, (_, a))| *a == binding.action) {
                     options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
                 }
@@ -2576,7 +2579,7 @@ impl SettingsView {
                         )),
                         Switch::new("hide-window")
                             .checked(hide_window)
-                            .on_change(on(main, |m, on: &bool, window, cx| m.set_hide_window(*on, window, cx))),
+                            .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_window(*on, cx))),
                         cx,
                     )),
                     // Windows has no notification filter for screen captures: point to Do Not Disturb instead.
@@ -2791,11 +2794,13 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
             Order::Countdowns => tr("Iniciar o pausar las cuentas atrás", "Start or pause the countdowns"),
             Order::Replay => tr("Guardar la repetición", "Save the replay"),
             Order::TwitchClip => tr("Crear un clip en Twitch", "Create a Twitch clip"),
+            Order::Marker => tr("Marcar este momento", "Mark this moment"),
+            Order::Wheel => tr("Girar la ruleta", "Spin the wheel"),
             Order::Record(true) => tr("Empezar a grabar", "Start recording"),
             Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
             Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
             Order::Stream(false) => tr("Terminar el directo", "End the stream"),
-            Order::Scene(_) | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
+            Order::Scene(_) | Order::Effect(_) | Order::GoLive | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
         };
         let mut addresses: Vec<(String, String)> =
             scenes.iter().map(|(_, scene)| (trf!("Ir a «{scene}»", "Go to “{scene}”"), scene_path(scene))).collect();
@@ -2890,7 +2895,7 @@ fn mouse_button_name(button: i64) -> String {
 
 /// Lo que puede hacer un botón del ratón. Emitir y grabar se quedan fuera: un
 /// clic sin querer no debe cortar un directo.
-pub(super) fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
+pub(super) fn mouse_actions(scenes: &[(u64, String)], sounds: &[ChatSound]) -> Vec<(String, MouseAction)> {
     let mut out = vec![
         (tr("Escena siguiente", "Next scene").to_string(), MouseAction::NextScene),
         (tr("Escena anterior", "Previous scene").into(), MouseAction::PreviousScene),
@@ -2908,7 +2913,10 @@ pub(super) fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseActio
         (tr("Guardar la repetición", "Save the replay").into(), MouseAction::SaveReplay),
         (tr("Crear un clip en Twitch", "Create a Twitch clip").into(), MouseAction::TwitchClip),
         (tr("Pasar la escena al directo (modo estudio)", "Put the scene on air (studio mode)").into(), MouseAction::GoOnAir),
+        (tr("Marcar este momento", "Mark this moment").into(), MouseAction::Marker),
+        (tr("Girar la ruleta", "Spin the wheel").into(), MouseAction::SpinWheel),
     ]);
+    out.extend(sounds.iter().map(|s| (trf!("Sonido !{}", "Sound !{}", s.name), MouseAction::Sound(s.id))));
     out
 }
 
@@ -2936,6 +2944,7 @@ impl Render for SettingsView {
             4 => self.record_tab(cx),
             ALERTS_TAB => div().child(self.alerts.clone()),
             BOT_TAB => div().child(self.bot.clone()),
+            SHOW_TAB => div().child(self.show.clone()),
             #[cfg(windows)]
             TRANSITIONS_TAB => div().h_full().child(self.transitions.clone()),
             #[cfg(not(windows))]

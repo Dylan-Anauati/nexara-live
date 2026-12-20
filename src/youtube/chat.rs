@@ -23,13 +23,16 @@ const FIND_EVERY: Duration = Duration::from_secs(20);
 const FIND_IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 const FIND_IDLE: Duration = Duration::from_secs(60);
 const FAST: Duration = Duration::from_secs(4);
-const SLOW: Duration = Duration::from_secs(12);
+const SLOW: Duration = Duration::from_secs(30);
 /// Mensajes antiguos que se muestran al entrar en un chat.
 const HISTORY: usize = 20;
 /// Cada cuánto se leen los espectadores del directo (1 unidad de cuota).
 const VIEWERS_EVERY: Duration = Duration::from_secs(60);
-/// Cada cuánto se buscan suscriptores nuevos durante el directo (1 unidad de cuota).
+/// Cada cuánto se buscan suscriptores nuevos y su total durante el directo (2 unidades de cuota).
 const SUBSCRIBERS_EVERY: Duration = Duration::from_secs(180);
+/// Sin directo, cada cuánto se lee el total de suscriptores (1 unidad de cuota),
+/// para las metas.
+const TOTAL_IDLE_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Mientras se sigue un directo, cada cuánto se buscan otros (el vertical suele
 /// arrancar unos segundos después que el horizontal; 1 unidad de cuota)…
 const REFIND_EVERY: Duration = Duration::from_secs(30);
@@ -42,15 +45,15 @@ const REFIND_LATER: Duration = Duration::from_secs(5 * 60);
 /// chat dejaría de funcionar el resto del día.
 const DAILY_QUOTA: f64 = 10_000.0;
 /// Horas de directo con conversación seguida que debe cubrir esa cuota.
-const COVER_HOURS: f64 = 6.0;
+const COVER_HOURS: f64 = 12.0;
 /// Saldo para ráfagas (unos 8 minutos sondeando rápido un chat animado).
 const BURST_UNITS: f64 = 600.0;
 const READ_COST: f64 = 5.0;
 /// Enviar un mensaje (`liveChatMessages.insert`).
 const SEND_COST: f64 = 50.0;
 /// Lo que gastan por hora, aparte de leer, los espectadores (60), los
-/// suscriptores (20) y las búsquedas de otros directos (12), con margen.
-const OVERHEAD_PER_HOUR: f64 = 100.0;
+/// suscriptores (40) y las búsquedas de otros directos (12), con margen.
+const OVERHEAD_PER_HOUR: f64 = 120.0;
 
 /// Presupuesto de cuota: un saldo que se repone al ritmo que permite cubrir
 /// `COVER_HOURS` con `DAILY_QUOTA`. Mientras hay saldo se sondea al ritmo de la
@@ -140,6 +143,10 @@ pub enum Event {
     Expired,
     /// Espectadores del directo (`None`: sin directo o sin dato).
     Viewers(Option<u64>),
+    /// Vistas en total de los directos en curso.
+    Views(u64),
+    /// Suscriptores del canal en total.
+    SubscriberTotal(u64),
 }
 
 pub struct ChatHandle {
@@ -176,7 +183,7 @@ pub fn connect(client: Arc<Client>, events: async_channel::Sender<Event>) -> Cha
         .name("youtube-chat".into())
         .spawn(move || {
             let quota = Quota::new(Instant::now());
-            Poller { client, events, outgoing: rx, stop, look_now, seen: Seen::default(), errored: false, quota, subscribers: Tracker::default() }.run()
+            Poller { client, events, outgoing: rx, stop, look_now, seen: Seen::default(), errored: false, quota, subscribers: Tracker::default(), total_at: None }.run()
         });
     if let Err(e) = spawned {
         log::error!("Chat de YouTube: no se pudo crear su hilo: {e}");
@@ -219,6 +226,8 @@ struct Poller {
     quota: Quota,
     look_now: Arc<AtomicBool>,
     subscribers: Tracker,
+    /// Cuándo se leyó por última vez el total de suscriptores.
+    total_at: Option<Instant>,
 }
 
 enum Wait {
@@ -355,6 +364,9 @@ impl Poller {
                     self.emit(Event::Status(Status::Waiting));
                     waiting_reported = true;
                 }
+                if self.total_at.is_none_or(|t| t.elapsed() >= TOTAL_IDLE_EVERY) {
+                    self.read_total();
+                }
                 let every = if waiting_since.elapsed() < FIND_IDLE_AFTER { FIND_EVERY } else { FIND_IDLE };
                 match self.wait(every, &[]) {
                     Wait::Stop => return,
@@ -370,6 +382,16 @@ impl Poller {
             if !keep_going {
                 return;
             }
+        }
+    }
+
+    fn read_total(&mut self) {
+        self.total_at = Some(Instant::now());
+        self.quota.spend(1.0, Instant::now());
+        match self.client.subscriber_total() {
+            Ok(Some(total)) => self.emit(Event::SubscriberTotal(total)),
+            Ok(None) => {}
+            Err(e) => log::warn!("YouTube: no se pudo leer el total de suscriptores: {e:#}"),
         }
     }
 
@@ -392,13 +414,19 @@ impl Poller {
                 if !ids.is_empty() {
                     self.quota.spend(1.0, Instant::now());
                     match self.client.concurrent_viewers(&ids) {
-                        Ok(viewers) => self.emit(Event::Viewers(viewers)),
+                        Ok((viewers, views)) => {
+                            self.emit(Event::Viewers(viewers));
+                            if let Some(views) = views {
+                                self.emit(Event::Views(views));
+                            }
+                        }
                         Err(e) => log::warn!("YouTube: no se pudieron leer los espectadores: {e:#}"),
                     }
                 }
             }
             if subscribers_at.is_none_or(|t| t.elapsed() >= SUBSCRIBERS_EVERY) {
                 subscribers_at = Some(Instant::now());
+                self.read_total();
                 self.quota.spend(1.0, Instant::now());
                 match self.client.subscribers() {
                     Ok(list) => {
@@ -643,7 +671,13 @@ mod tests {
         let total = spent + BURST_UNITS + OVERHEAD_PER_HOUR * COVER_HOURS;
         assert!(total <= DAILY_QUOTA * 1.005, "{total} unidades en {COVER_HOURS} h");
         let gap = READ_COST / quota.per_sec;
-        assert!((11.0..14.0).contains(&gap), "una lectura cada {gap:.1} s sin saldo");
+        assert!((24.0..29.0).contains(&gap), "una lectura cada {gap:.1} s sin saldo");
+    }
+
+    #[test]
+    fn a_quiet_chat_never_empties_the_balance() {
+        let per_hour = 3600.0 / SLOW.as_secs_f64() * READ_COST + OVERHEAD_PER_HOUR;
+        assert!(per_hour * COVER_HOURS + BURST_UNITS <= DAILY_QUOTA, "{per_hour} por hora");
     }
 
     fn author(owner: bool) -> Value {

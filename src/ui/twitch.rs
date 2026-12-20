@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 const VALIDATE_EVERY: Duration = Duration::from_secs(3600);
 /// Cada cuánto se leen los espectadores mientras se emite.
 const VIEWERS_EVERY: Duration = Duration::from_secs(20);
+/// Cada cuánto se mira quién está en el chat.
+const CHATTERS_EVERY: Duration = Duration::from_secs(60);
 /// Cada cuánto se buscan seguidores nuevos (el chat no avisa de ellos)…
 const FOLLOWERS_EVERY: Duration = Duration::from_secs(15);
 /// …y tras un error.
@@ -136,6 +138,8 @@ pub struct Twitch {
     badge_failed: HashMap<BadgeKey, Instant>,
     /// El token no tiene todos los permisos (sesión de una versión anterior).
     pub missing_scopes: bool,
+    /// Sólo falta el de ver quién está en el chat: lo demás funciona.
+    pub missing_chatters: bool,
     pub channel: Option<api::ChannelInfo>,
     /// Aumenta cada vez que llega información del canal nueva.
     pub channel_revision: u64,
@@ -165,6 +169,7 @@ impl Twitch {
             badge_pending: HashSet::new(),
             badge_failed: HashMap::new(),
             missing_scopes: false,
+            missing_chatters: false,
             channel: None,
             channel_revision: 0,
             channel_busy: false,
@@ -278,10 +283,11 @@ impl Twitch {
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::Twitch, cx));
         self.start_chat(cx);
         self.watch_followers(cx);
+        self.watch_chatters(cx);
         self.load_channel(cx);
         self.load_badges(cx);
         if fresh {
-            self.missing_scopes = false;
+            (self.missing_scopes, self.missing_chatters) = (false, false);
         }
         // Recién conectada ya está validada y con la clave al día.
         if !fresh {
@@ -362,8 +368,9 @@ impl Twitch {
                         return;
                     }
                     match result {
-                        Ok(list) => {
+                        Ok((list, total)) => {
                             this.sync_tokens(cx);
+                            this.main.update(cx, |m, cx| m.set_follower_total(Platform::Twitch, total, cx)).ok();
                             let fresh = tracker.fresh(list);
                             let entries = fresh.into_iter().map(|f| activity::Entry::follow(Platform::Twitch, f.name));
                             this.activity.update(cx, |a, cx| a.push(entries, cx));
@@ -375,6 +382,48 @@ impl Twitch {
                     break;
                 }
                 cx.background_executor().timer(wait).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Con el canal en directo, apunta quién pasa por el chat para el resumen.
+    fn watch_chatters(&mut self, cx: &mut Context<Self>) {
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CHATTERS_EVERY).await;
+                let request = this.update(cx, |this, cx| {
+                    if this.session != session || this.expired {
+                        return None;
+                    }
+                    let live = this.main.upgrade().is_some_and(|m| {
+                        let m = m.read(cx);
+                        m.engine.is_streaming() && m.viewers.twitch.is_some()
+                    });
+                    Some(this.client.clone().zip(this.user.clone()).filter(|_| live && !this.missing_chatters))
+                });
+                let Ok(Some(request)) = request else { break };
+                let Some((client, user)) = request else { continue };
+                let id = user.id.clone();
+                let result = blocking(move || client.chatters(&id)).await;
+                let updated = this.update(cx, |this, cx| {
+                    this.sync_tokens(cx);
+                    if this.session != session {
+                        return;
+                    }
+                    match result {
+                        Ok(logins) => {
+                            let Some(main) = this.main.upgrade() else { return };
+                            let streams = main.read(cx).streams.clone();
+                            streams.update(cx, |s, _| s.present(logins, &user.login));
+                        }
+                        Err(e) => log::warn!("Twitch: no se pudo ver quién está en el chat: {e:#}"),
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -398,7 +447,9 @@ impl Twitch {
                 match result {
                     Ok((scopes, key)) => {
                         this.sync_tokens(cx);
-                        this.missing_scopes = !api::missing_scopes(&scopes).is_empty();
+                        let missing = api::missing_scopes(&scopes);
+                        this.missing_scopes = missing.iter().any(|s| *s != api::READ_CHATTERS);
+                        this.missing_chatters = missing.contains(&api::READ_CHATTERS);
                         cx.notify();
                         if let Some(key) = key {
                             this.update_main(cx, |m| apply_stream_key(m, key, false));
@@ -750,6 +801,30 @@ impl Twitch {
         self.push(Line::Message(to_message(message)), cx);
         cx.notify();
         true
+    }
+
+    /// Deja una marca en el vídeo de Twitch. Si no se puede (sin vídeos
+    /// guardados, por ejemplo), sólo queda en el registro.
+    pub fn mark(&self, description: String, cx: &mut Context<Self>) {
+        // 140 es lo que admite Twitch.
+        self.quietly(Command::Marker(description.chars().take(140).collect()), cx);
+    }
+
+    /// Recomienda el canal de quien hizo una raid.
+    pub fn shoutout(&self, user: String, cx: &mut Context<Self>) {
+        self.quietly(Command::Shoutout(user), cx);
+    }
+
+    fn quietly(&self, command: Command, cx: &mut Context<Self>) {
+        // Los tests no usan la red.
+        let (Some(client), Some(user)) = (self.client.clone(), self.user.clone().filter(|_| !cfg!(test))) else { return };
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = blocking(move || client.run_command(&user.id, &command)).await {
+                log::warn!("Twitch: {e:#}");
+            }
+            this.update(cx, |this, cx| this.sync_tokens(cx)).ok();
+        })
+        .detach();
     }
 
     fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -1153,7 +1228,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
             .into_any_element();
     }
     // Con la sesión caducada, al volver a conectar se muestra el proceso de inicio de sesión.
-    let relogging = (t.expired || t.missing_scopes) && t.login != Login::Idle;
+    let relogging = (t.expired || t.missing_scopes || t.missing_chatters) && t.login != Login::Idle;
     if let Some(user) = t.user.as_ref().filter(|_| !relogging) {
         let (color, title, detail) = if t.expired {
             (
@@ -1168,6 +1243,15 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 tr(
                     "Vuelve a conectar una vez para usar los clips, las encuestas, las predicciones, los canjes y el aviso de anuncios.",
                     "Reconnect once to use clips, polls, predictions, rewards and the ad warning.",
+                ),
+            )
+        } else if t.missing_chatters {
+            (
+                palette::warn(),
+                trf!("Conectado como {}", "Connected as {}", user.display_name),
+                tr(
+                    "Todo funciona. Vuelve a conectar una vez para ver en el resumen cuántas personas pasaron por el directo.",
+                    "Everything works. Reconnect once to see in the summary how many people came by your stream.",
                 ),
             )
         } else {
@@ -1210,7 +1294,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                     .child(div().text_sm().font_semibold().child(title))
                     .child(div().text_xs().text_color(muted).child(detail)),
             )
-            .when(t.expired || t.missing_scopes, |el| {
+            .when(t.expired || t.missing_scopes || t.missing_chatters, |el| {
                 el.child(
                     Button::new("twitch-relogin").primary().small().label(tr("Volver a conectar", "Reconnect")).on_click(act(Twitch::begin_login)),
                 )

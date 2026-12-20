@@ -25,7 +25,7 @@ const PING_AFTER: Duration = Duration::from_secs(60);
 /// …y sin respuesta en este tiempo, la conexión está muerta.
 const PONG_WAIT: Duration = Duration::from_secs(20);
 /// Kick no avisa de los seguidores: se compara el total cada poco.
-const FOLLOWERS_EVERY: Duration = Duration::from_secs(45);
+const FOLLOWERS_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -65,6 +65,8 @@ pub enum Event {
     Cleared,
     /// Cuántos seguidores nuevos (Kick no dice quiénes).
     Followers(u64),
+    /// Y cuántos tiene en total.
+    FollowerTotal(u64),
     Subscription { name: String, months: u64 },
     GiftedSubscriptions { name: String, count: u64 },
     /// Propina en la moneda de Kick.
@@ -152,6 +154,25 @@ fn channel(slug: &str) -> Result<Channel> {
     })
 }
 
+/// Las vistas de un directo ya terminado, por cuándo empezó (segundos Unix).
+/// `None`: Kick aún no lo tiene listo o el canal no guarda sus vídeos.
+pub fn views(slug: &str, started: i64) -> Result<Option<u64>> {
+    let resp = http::request("GET", &format!("https://kick.com/api/v2/channels/{}/videos", http::encode(slug)), &[], Body::None)?;
+    if !resp.ok() {
+        bail!("{}", trf!("Kick no respondió ({})", "Kick did not respond ({})", resp.status));
+    }
+    Ok(parse_views(&resp.json()?, started))
+}
+
+fn parse_views(videos: &Value, started: i64) -> Option<u64> {
+    let away = |v: &Value| {
+        let at = chrono::NaiveDateTime::parse_from_str(v["start_time"].as_str()?, "%Y-%m-%d %H:%M:%S").ok()?;
+        Some((at.and_utc().timestamp() - started).abs())
+    };
+    let (away, video) = videos.as_array()?.iter().filter_map(|v| Some((away(v)?, v))).min_by_key(|(away, _)| *away)?;
+    (away < 180).then(|| video["views"].as_u64()).flatten().filter(|n| *n > 0)
+}
+
 /// (clave, servidor) de Pusher que Kick indica para el chat de un canal.
 fn endpoint(channel: u64) -> Result<(String, String)> {
     let client: String = random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
@@ -189,6 +210,9 @@ fn session(
     let mut count_followers = |now: Option<u64>| {
         let Some(now) = now else { return };
         let before = followers.replace(now);
+        if before != Some(now) {
+            let _ = events.send_blocking(Event::FollowerTotal(now));
+        }
         if let Some(new) = before.and_then(|before| now.checked_sub(before)).filter(|new| *new > 0) {
             let _ = events.send_blocking(Event::Followers(new));
         }
@@ -391,6 +415,19 @@ mod tests {
         assert_eq!(event("App\\Events\\MessageDeletedEvent", json!({ "id": "x", "message": { "id": "c5" } })), Some(Event::Deleted("c5".into())));
         assert_eq!(event("App\\Events\\UserBannedEvent", json!({ "user": { "id": 509 } })), Some(Event::Banned("509".into())));
         assert_eq!(event("KicksLeaderboardUpdated", json!({})), None);
+    }
+
+    #[test]
+    fn finds_the_views_of_its_stream() {
+        let videos = json!([
+            { "start_time": "2026-12-19 19:34:30", "is_live": true, "views": 0 },
+            { "start_time": "2026-12-19 19:22:48", "views": 20 },
+            { "start_time": "2026-12-16 19:50:39", "views": 24 },
+        ]);
+        assert_eq!(parse_views(&videos, 1_797_708_160), Some(20));
+        assert_eq!(parse_views(&videos, 1_797_708_870), None, "aún sin contar");
+        assert_eq!(parse_views(&videos, 1_797_000_000), None);
+        assert_eq!(parse_views(&json!({}), 0), None);
     }
 
     #[test]

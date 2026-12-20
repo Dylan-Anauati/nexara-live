@@ -1,0 +1,13 @@
+[package]
+name = "nexara-whisper"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "whisper.cpp (MIT) compilado sin CMake, y lo justo para usarlo"
+
+[lib]
+name = "whisper"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

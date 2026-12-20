@@ -351,6 +351,12 @@ pub struct DestStats {
     pub dropped_frames: u64,
     /// Fotogramas de vídeo que llegaron a este destino (enviados + descartados).
     pub total_frames: u64,
+    /// Lo que debería enviar, con el sonido.
+    pub target_kbps: u32,
+    /// La conexión no da abasto: hay cola, o el bitrate dinámico lo tiene bajado.
+    pub reduced: bool,
+    /// Cuánto se comprime la imagen (QP, de 0 a 51), si se sabe.
+    pub qp: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -389,6 +395,9 @@ pub struct Stats {
     pub bitrates: Vec<FeedBitrate>,
     pub record_bytes: u64,
     pub record_error: Option<String>,
+    /// Uso del procesador entero: todo el PC…
+    pub pc_cpu_percent: f32,
+    /// …y sólo esta app.
     pub cpu_percent: f32,
     pub mem_mb: f32,
     pub gpu: GpuStats,
@@ -583,6 +592,10 @@ impl Inner {
     }
 
     fn sync_captures(&self) {
+        // Cerrándose, la ventana aún puede pedir cambios: ya no se abre nada.
+        if !self.running.load(Ordering::Relaxed) {
+            return;
+        }
         let scene = self.scene.lock().clone();
         let from = self.active_transition.lock().as_ref().map(|t| t.from.clone());
         let staged = self.staged.lock().clone();
@@ -1106,6 +1119,9 @@ impl Engine {
     }
 
     pub fn apply_audio(&self, audio: &AudioSettings) {
+        if !self.inner.running.load(Ordering::Relaxed) {
+            return;
+        }
         let mixer = &self.inner.mixer;
         mixer.mic.set_volume(audio.mic_volume);
         mixer.mic.set_muted(audio.mic_muted);
@@ -1147,6 +1163,9 @@ impl Engine {
     /// Captura los programas por separado sólo si alguno tiene su volumen, o
     /// mientras haga falta la música aparte.
     fn sync_app_audio(&self) {
+        if !self.inner.running.load(Ordering::Relaxed) {
+            return;
+        }
         let mixer = &self.inner.mixer;
         let mut sessions = self.inner.audio_sessions.lock();
         let audio = sessions.settings.clone();
@@ -1170,6 +1189,9 @@ impl Engine {
     /// de los cerrojos del motor para no frenar el compositor ni la interfaz.
     pub fn check_audio_devices(&self) {
         use super::devices::AvCapture;
+        if !self.inner.running.load(Ordering::Relaxed) {
+            return;
+        }
         let follow_default = !(self.is_streaming() || self.is_recording());
         let mixer = &self.inner.mixer;
         let mic_snapshot = self.inner.audio_sessions.lock().mic.clone();
@@ -1814,7 +1836,6 @@ impl Engine {
     }
 
     /// ¿Se está guardando una repetición? Sólo con el directo o la grabación en marcha.
-    #[cfg(test)]
     pub fn replay_ready(&self) -> bool {
         self.inner.session.lock().as_ref().is_some_and(|s| s.replay_pipelines().any(|p| p.hub.replay.lock().is_some()))
     }
@@ -1852,6 +1873,12 @@ impl Engine {
                 _ => Ok(saved),
             }
         })
+    }
+
+    /// El archivo que se está grabando y los segundos que lleva.
+    pub fn recording(&self) -> Option<(PathBuf, u64)> {
+        let secs = self.inner.record_started.lock().as_ref()?.elapsed().as_secs();
+        Some((self.inner.last_record_path.lock().clone()?, secs))
     }
 
     /// Para la grabación y devuelve sus archivos (el horizontal primero).
@@ -1932,6 +1959,9 @@ impl Engine {
                             kbps,
                             dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
                             total_frames: status.total_frames.load(Ordering::Relaxed),
+                            target_kbps: pipeline.info.video_kbps + pipeline.info.audio_kbps,
+                            reduced: b.behind(status.id) || pipeline.encoder.bitrate_kbps() < pipeline.info.video_kbps * 95 / 100,
+                            qp: pipeline.encoder.qp(),
                         });
                     }
                 }
@@ -1957,23 +1987,39 @@ impl Engine {
         }
         drop(session);
         stats.record_error = inner.last_record_error.lock().lock().clone();
-        let (cpu, mem) = inner.cpu.lock().sample();
-        stats.cpu_percent = cpu;
+        let (pc, cpu, mem) = inner.cpu.lock().sample();
+        (stats.pc_cpu_percent, stats.cpu_percent) = (pc, cpu);
         stats.mem_mb = mem;
         let renderer = inner.renderer.lock().clone();
         stats.gpu = inner.gpu.lock().sample(&renderer);
         stats
     }
 
+    /// Espera a que terminen las salidas y, en Windows, a soltar el micrófono y
+    /// las demás capturas: salir con ellas abiertas puede colgar el servicio de audio.
     pub fn wait_for_outputs(&self) {
         self.inner.output_workers.wait();
+        #[cfg(windows)]
+        if !self.inner.running.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            // Se sueltan de una en una: con varios programas sonando, son varias.
+            let left = platform::wasapi::wait_closed(Duration::from_secs(10));
+            if left.is_empty() {
+                log::info!("Audio soltado al cerrar en {} ms", started.elapsed().as_millis());
+            } else {
+                log::warn!("El audio no se soltó a tiempo al cerrar: {}", left.join("; "));
+            }
+        }
     }
 
     pub fn shutdown(&self) {
         self.stop_stream();
         self.stop_record();
         self.inner.running.store(false, Ordering::Relaxed);
+        #[cfg(windows)]
+        platform::wasapi::set_closing(true);
         self.inner.mixer.shutdown();
+        *self.inner.page_audio.lock() = None;
         self.inner.captures.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();
         *self.inner.audio_sessions.lock() = AudioSessions::default();
@@ -2489,7 +2535,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
-                    | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_) | SourceKind::Goal(_));
+                    | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_) | SourceKind::Goal(_)
+                    | SourceKind::Widget(_));
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
@@ -2509,7 +2556,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let mut changed = feeds_changed;
             for (comp, changed) in comps.iter_mut().zip(&mut changed) {
                 *changed |= comp.update_songs(&songs, any_live);
-                *changed |= comp.goals_moving();
+                *changed |= comp.goals_moving() | comp.widgets_moving();
             }
             changed
         };
@@ -3173,33 +3220,53 @@ mod governor_tests {
     }
 }
 
-/// Uso de CPU (porcentaje de un núcleo) y memoria física del proceso.
+/// Uso del procesador (sobre todos sus núcleos, como el Administrador de
+/// tareas) del PC y del proceso, y memoria física del proceso.
 #[derive(Default)]
 struct CpuSampler {
-    last: Option<(Instant, f64)>,
+    /// Cuándo, y segundos del proceso, del PC ocupado y del PC en total.
+    last: Option<(Instant, f64, f64, f64)>,
+    pc: f32,
     cpu: f32,
     mem: f32,
 }
 
 impl CpuSampler {
-    fn sample(&mut self) -> (f32, f32) {
+    fn sample(&mut self) -> (f32, f32, f32) {
         let now = Instant::now();
-        if self.last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_millis(900)) {
-            return (self.cpu, self.mem);
+        if self.last.is_some_and(|(t, ..)| now.saturating_duration_since(t) < Duration::from_millis(900)) {
+            return (self.pc, self.cpu, self.mem);
         }
-        let total = platform::process::cpu_time_secs();
-        if let Some((t, prev)) = self.last {
-            let dt = now.saturating_duration_since(t).as_secs_f64();
-            if dt > 0.0 {
-                self.cpu = (((total - prev).max(0.0) / dt) * 100.0) as f32;
+        let app = platform::process::cpu_time_secs();
+        if let Some((busy, total)) = platform::process::system_cpu_secs() {
+            if let Some((_, app_before, busy_before, total_before)) = self.last {
+                let all = total - total_before;
+                if all > 0.0 {
+                    let part = |used: f64| (used / all * 100.0).clamp(0.0, 100.0) as f32;
+                    (self.pc, self.cpu) = (part(busy - busy_before), part(app - app_before));
+                }
             }
+            self.last = Some((now, app, busy, total));
         }
-        self.last = Some((now, total));
         if let Some(footprint) = platform::process::phys_footprint() {
             self.mem = footprint as f32 / (1024.0 * 1024.0);
         }
-        (self.cpu, self.mem)
+        (self.pc, self.cpu, self.mem)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn processor_use_is_out_of_every_core() {
+    let mut sampler = CpuSampler::default();
+    sampler.sample();
+    // Un hilo a tope no llega ni a la mitad de un procesador de varios núcleos.
+    let end = Instant::now() + Duration::from_millis(950);
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+    let (pc, app, _) = sampler.sample();
+    assert!(app > 0.5 && app <= pc + 1.0 && pc <= 100.0, "app {app}, PC {pc}");
 }
 
 #[cfg(test)]

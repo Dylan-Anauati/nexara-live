@@ -437,7 +437,22 @@ fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
     streams.update(cx, |s, cx| s.test_follow(Some(1), false, &[("Kick", Some(3))], cx));
     chat.update(cx, |c, cx| c.push_batch([message("ana", vec![]), message("canal", vec![Badge::Owner])], cx));
     activity.update(cx, |a, cx| a.push([Entry { count: 4, ..Entry::follow(Platform::Kick, String::new()) }], cx));
+    // Cada persona una vez; ni el canal ni los bots.
+    streams.update(cx, |s, _| {
+        s.present(vec!["ana".into(), "canal".into(), "nightbot".into()], "Canal");
+        s.present(vec!["ana".into(), "luis".into()], "Canal");
+    });
     streams.update(cx, |s, cx| s.test_follow(Some(61), false, &[("Kick", Some(9))], cx));
+    // Veinte segundos de bitrate, con la imagen quieta en la mitad.
+    let dest = crate::engine::DestStats {
+        id: 7, state: Some(crate::engine::DestState::Live), kbps: 8000, target_kbps: 8160, qp: Some(24.), ..Default::default()
+    };
+    let mut stats = crate::engine::Stats { streaming: true, render_fps: 60., dests: vec![dest], ..Default::default() };
+    let names = std::collections::HashMap::from([(7, "Twitch".to_string())]);
+    for second in 0..25 {
+        (stats.dests[0].kbps, stats.dests[0].qp) = if second < 15 { (8000, Some(24.)) } else { (5000, Some(10.)) };
+        streams.update(cx, |s, cx| s.test_watch(&stats, &names, cx));
+    }
     assert_eq!(saved()[0].secs, 61, "se guarda también en marcha");
     // Parar y seguir con otro sin que pase un segundo entre medias.
     streams.update(cx, |s, cx| s.test_follow(Some(0), false, &[], cx));
@@ -448,9 +463,35 @@ fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
     let all = streams.read_with(cx, |s, _| s.all().to_vec());
     assert_eq!(saved(), all);
     assert_eq!(all.len(), 1, "ni el de 0 segundos ni la prueba");
+    let bitrate = &all[0].bitrate["Twitch"];
+    assert_eq!((bitrate.secs, bitrate.average(), bitrate.low, bitrate.calm, bitrate.problem()), (20, 6500, 5000, 10, None));
     assert_eq!((all[0].messages, all[0].people, all[0].followers, all[0].peak), (1, 1, 4, 9));
+    assert_eq!(all[0].visitors["Twitch"], 2);
+    let kick = &all[0].shares["Kick"];
+    assert_eq!((kick.messages, kick.people, kick.followers), (1, 1, 4));
     cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     let mut cx = VisualTestContext::from_window(handle, cx);
     assert!(cx.debug_bounds("stream-summary").is_some(), "el resumen sale solo");
+    assert!(cx.debug_bounds("stream-bitrate").is_some());
+    assert!(cx.debug_bounds("stream-platforms").is_some());
+    // Las vistas de Kick llegan después y se guardan.
+    streams.update(&mut cx, |s, cx| s.test_add_views(all[0].started, 20, cx));
+    assert_eq!(saved()[0].views["Kick"], 20);
+    // Una meta con el total del canal va al día, y sólo con lo conectado.
+    main.update(&mut cx, |m, cx| {
+        use crate::config::{GoalKind, GoalStyle, Platform, Source, SourceKind};
+        let goal = Source::new("Meta", SourceKind::Goal(GoalStyle { counts: GoalKind::Total, per_stream: false, ..Default::default() }), (1920, 1080));
+        m.config.active_scene_mut().sources.push(goal);
+        m.config.kick_channel = "canal".into();
+        m.set_follower_total(Platform::Kick, 120, cx);
+        m.set_follower_total(Platform::Twitch, 900, cx);
+        assert_eq!((m.config.followers_on(None), m.config.followers_on(Some(Platform::Twitch))), (120, 0));
+        assert_eq!(m.config.follower_counts(), [(Platform::Kick, Some(120))], "al elegir la meta, sólo lo conectado");
+        m.set_follower_total(Platform::Kick, 119, cx);
+        assert_eq!(m.config.followers_on(Some(Platform::Kick)), 119, "también baja");
+        m.add_to_goals(&[Entry::follow(Platform::Kick, "ana".into())], cx);
+        let Some(SourceKind::Goal(style)) = m.config.active_scene().sources.last().map(|s| &s.kind) else { panic!() };
+        assert_eq!(style.reached, 0.0, "no se cuenta dos veces");
+    });
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }

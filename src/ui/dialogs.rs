@@ -1,17 +1,18 @@
 //! Diálogos: añadir fuente, selector de pantalla/ventana/cámara, propiedades y renombrar.
 
-use super::main_view::{Devices, MainView};
+use super::main_view::{Devices, MainView, format_count};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     AlertEntrance, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, GoalKind, GoalLook, GoalStyle, Mask, Platform, SongLook, SongStyle, SourceKind,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, GoalKind, GoalLook, GoalStyle, GoalTitle, Mask, Platform, SongLook, SongStyle, SourceKind,
     TwitchAlertStyle, now_ms,
 };
+use crate::widgets::{Ranking, WidgetKind, WidgetStyle};
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -43,6 +44,7 @@ pub enum NewSource {
     Alerts,
     Song,
     Goal,
+    Widget(WidgetKind),
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -89,6 +91,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         }
         NewSource::Goal => {
             let id = m.add_source(tr("Meta", "Goal").into(), SourceKind::Goal(GoalStyle::default()), cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Widget(kind) => {
+            let id = m.add_source(kind.label().into(), SourceKind::Widget(WidgetStyle::new(kind)), cx);
             edit_source(m, id, window, cx);
         }
         // Se ve al elegir un mensaje en el panel de chat.
@@ -388,6 +394,9 @@ struct SourceEditor {
     alerts: Option<AlertFields>,
     song: Option<SongFields>,
     goal: Option<GoalFields>,
+    widget: Option<WidgetFields>,
+    /// Las opciones de la ruleta o el final de los créditos.
+    widget_text: Option<Entity<TextareaState>>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -564,11 +573,45 @@ struct CountdownInput {
     bg_opacity: f32,
 }
 
+/// Campos propios de una animación.
+struct WidgetFields {
+    title: Entity<InputState>,
+    size: Entity<InputState>,
+    radius: Entity<InputState>,
+    rgb: Entity<InputState>,
+    accent: Entity<InputState>,
+    bg_rgb: Entity<InputState>,
+    bg_opacity: Entity<SliderState>,
+}
+
+impl WidgetFields {
+    /// Vuelca los campos válidos; los inválidos no tocan el valor actual.
+    fn apply_to(&self, style: &mut WidgetStyle, cx: &App) {
+        let read = |state: &Entity<InputState>| state.read(cx).value().trim().replace(',', ".");
+        let number = |state, min: f32, max: f32| read(state).parse::<f32>().ok().filter(|v| (min..=max).contains(v));
+        if let Some(v) = number(&self.size, 8.0, 200.0) {
+            style.size = v;
+        }
+        if let Some(v) = number(&self.radius, 0.0, 400.0) {
+            style.radius = v;
+        }
+        for (state, value) in [(&self.rgb, &mut style.rgb), (&self.accent, &mut style.accent), (&self.bg_rgb, &mut style.bg_rgb)] {
+            if let Some(v) = parse_hex_color(&read(state)) {
+                *value = v;
+            }
+        }
+        style.title = self.title.read(cx).value().trim().to_string();
+        style.bg_opacity = self.bg_opacity.read(cx).value().start();
+    }
+}
+
 /// Campos propios de la fuente «Meta».
 struct GoalFields {
     label: Entity<InputState>,
     done: Entity<InputState>,
     goal: Entity<InputState>,
+    /// La meta de cada plataforma; vacía, la siguiente cifra redonda.
+    each: [(Platform, Entity<InputState>); 3],
     reached: Entity<InputState>,
     currency: Entity<InputState>,
     size: Entity<InputState>,
@@ -589,6 +632,13 @@ impl GoalFields {
         let number = |state, min: f64, max: f64| read(state).parse::<f64>().ok().filter(|v| (min..=max).contains(v));
         if let Some(v) = number(&self.goal, 1.0, GoalStyle::MAX) {
             style.goal = v;
+        }
+        for (platform, state) in &self.each {
+            if read(state).is_empty() {
+                style.each.remove(platform.label());
+            } else if let Some(v) = number(state, 1.0, GoalStyle::MAX) {
+                style.each.insert(platform.label().into(), v);
+            }
         }
         if let Some(v) = number(&self.reached, 0.0, GoalStyle::MAX).filter(|v| *v != self.seen.get()) {
             self.seen.set(v);
@@ -674,6 +724,7 @@ impl SourceEditor {
             SourceKind::TwitchAlerts(style) if !style.everywhere => Some(style.bg_opacity),
             SourceKind::NowPlaying(style) => Some(style.bg_opacity),
             SourceKind::Goal(style) => Some(style.bg_opacity),
+            SourceKind::Widget(style) => Some(style.bg_opacity),
             _ => None,
         }
         .map(|value| {
@@ -683,6 +734,19 @@ impl SourceEditor {
             }));
             slider
         });
+        let widget_text = match &source.kind {
+            SourceKind::Widget(style) if matches!(style.kind, WidgetKind::Wheel | WidgetKind::Credits) => {
+                let text = style.text.clone();
+                let state = cx.new(|cx| TextareaState::new(window, cx).rows(6).default_value(text));
+                subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.apply(window, cx);
+                    }
+                }));
+                Some(state)
+            }
+            _ => None,
+        };
         let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
             subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
@@ -695,6 +759,7 @@ impl SourceEditor {
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
         let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
         let (mut countdown, mut chat, mut alerts, mut song, mut goal) = (None, None, None, None, None);
+        let mut widget = None;
         let filters = filters_of(&source.effects, cx);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -767,11 +832,26 @@ impl SourceEditor {
                     bg_opacity,
                 });
             }
+            SourceKind::Widget(style) => {
+                widget = bg_opacity.take().map(|bg_opacity| WidgetFields {
+                    title: field(style.title.clone(), tr("Opcional", "Optional"), cx),
+                    size: field(format!("{:.0}", style.size), "30", cx),
+                    radius: field(format!("{:.0}", style.radius), "18", cx),
+                    rgb: field(format!("#{:06X}", style.rgb), "#RRGGBB", cx),
+                    accent: field(format!("#{:06X}", style.accent), "#RRGGBB", cx),
+                    bg_rgb: field(format!("#{:06X}", style.bg_rgb), "#RRGGBB", cx),
+                    bg_opacity,
+                });
+            }
             SourceKind::Goal(style) => {
                 goal = bg_opacity.take().map(|bg_opacity| GoalFields {
                     label: field(style.label.clone(), style.counts.label(), cx),
                     done: field(style.done.clone(), tr("Nada", "Nothing"), cx),
                     goal: field(style.goal.to_string(), "50", cx),
+                    each: [Platform::Twitch, Platform::YouTube, Platform::Kick].map(|platform| {
+                        let own = style.each.get(platform.label()).map(|goal| goal.to_string()).unwrap_or_default();
+                        (platform, field(own, tr("Automática", "Automatic"), cx))
+                    }),
                     reached: field(style.reached.to_string(), "0", cx),
                     currency: field(style.currency.clone(), "ARS", cx),
                     size: field(format!("{:.0}", style.size), "30", cx),
@@ -886,6 +966,8 @@ impl SourceEditor {
             alerts,
             song,
             goal,
+            widget,
+            widget_text,
             _ticker: ticker,
             _subs: subs,
         }
@@ -926,6 +1008,8 @@ impl SourceEditor {
         let alerts = self.alerts.as_ref();
         let song = self.song.as_ref();
         let goal = self.goal.as_ref();
+        let widget = self.widget.as_ref();
+        let widget_text = self.widget_text.as_ref().map(|s| s.read(cx).value().trim().to_string());
         let recropped = self
             .main
             .update(cx, |m, cx| {
@@ -969,6 +1053,14 @@ impl SourceEditor {
                         SourceKind::NowPlaying(style) => {
                             if let Some(fields) = song {
                                 fields.apply_to(style, cx);
+                            }
+                        }
+                        SourceKind::Widget(style) => {
+                            if let Some(fields) = widget {
+                                fields.apply_to(style, cx);
+                            }
+                            if let Some(text) = widget_text {
+                                style.text = text;
                             }
                         }
                         SourceKind::Goal(style) => {
@@ -1408,6 +1500,148 @@ impl SourceEditor {
         ]
     }
 
+    fn update_widget(&mut self, edit: impl FnOnce(&mut WidgetStyle), cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::Widget(style)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(style);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Da a la animación el tamaño que pide su letra, sin moverla de su centro.
+    fn fit_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                let (cw, ch) = m.canvas();
+                m.edit_source(id, |source| {
+                    if let SourceKind::Widget(style) = &source.kind {
+                        let (_, _, w, h) = style.rect(cw as f32, ch as f32);
+                        source.x = (source.x + (source.w - w) / 2.).round();
+                        source.y = (source.y + (source.h - h) / 2.).round();
+                        (source.w, source.h) = (w, h);
+                    }
+                });
+                m.scene_changed(cx);
+            })
+            .ok();
+        self.reload_rect(window, cx);
+        cx.notify();
+    }
+
+    fn widget_rows(&self, style: &WidgetStyle, cx: &Context<Self>) -> Vec<Div> {
+        let Some(f) = &self.widget else { return Vec::new() };
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
+        let editor = cx.entity().downgrade();
+        let font = picker("widget-font", CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(), style.font, move |font, _, cx| {
+            editor.update(cx, |this, cx| this.update_widget(|style| style.font = font, cx)).ok();
+        });
+        let mut rows = Vec::new();
+        let about = match style.kind {
+            WidgetKind::Wheel => tr(
+                "Se gira con el botón del panel Controles, un atajo, un canje de Twitch, el celular o «!ruleta» (moderadores).",
+                "Spin it with the button in the Controls panel, a shortcut, a Twitch reward, your phone or “!wheel” (moderators).",
+            ),
+            WidgetKind::Boss => tr("Su vida y quién ataca se eligen en Ajustes → Directo.", "Its health and who attacks are set in Settings → Live."),
+            WidgetKind::Leaders => tr("Cuenta lo de este directo; los puntos del bot son los de siempre.", "Counts this stream; bot points are all-time."),
+            WidgetKind::Vote => tr("Sale sola con las encuestas y predicciones de Twitch, y se va al terminar.", "Shows up by itself with Twitch polls and predictions, and leaves when they end."),
+            WidgetKind::Credits => tr("Ponla en tu escena de despedida: empieza al cambiar a ella.", "Put it in your ending scene: it starts when you switch to it."),
+            WidgetKind::Captions => tr("Escucha tu micrófono. Antes hay que descargar el reconocimiento de voz en Ajustes → Directo.", "Listens to your microphone. First download the speech recognition in Settings → Live."),
+            WidgetKind::Reaction => tr("La imagen de cada sonido se elige en Ajustes → Directo.", "Each sound's image is chosen in Settings → Live."),
+        };
+        rows.push(row("", unit(about), app));
+        match style.kind {
+            WidgetKind::Leaders => {
+                let editor = cx.entity().downgrade();
+                let rank = picker("widget-rank", Ranking::ALL.map(|v| (v.label(), v)).to_vec(), style.rank, move |rank, _, cx| {
+                    editor.update(cx, |this, cx| this.update_widget(|style| style.rank = rank, cx)).ok();
+                });
+                let editor = cx.entity().downgrade();
+                let count = picker("widget-rows", vec![("3", 3u32), ("5", 5), ("10", 10)], style.rows, move |rows, window, cx| {
+                    editor
+                        .update(cx, |this, cx| {
+                            this.update_widget(|style| style.rows = rows, cx);
+                            this.fit_widget(window, cx);
+                        })
+                        .ok();
+                });
+                rows.push(row(tr("Ordenar por", "Order by"), rank, app));
+                rows.push(row(tr("Puestos", "Places"), count, app));
+            }
+            WidgetKind::Credits => {
+                let editor = cx.entity().downgrade();
+                let options = vec![("20 s", 20u32), ("40 s", 40), ("1 min", 60), ("2 min", 120)];
+                let secs = picker("widget-secs", options, style.secs, move |secs, _, cx| {
+                    editor.update(cx, |this, cx| this.update_widget(|style| style.secs = secs, cx)).ok();
+                });
+                rows.push(row(tr("Duración", "Duration"), secs, app));
+            }
+            WidgetKind::Wheel => rows.push(row(
+                "",
+                Switch::new("widget-hide")
+                    .small()
+                    .label(tr("Verla sólo cuando gira", "Show it only while it spins"))
+                    .checked(style.hide)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_widget(|style| style.hide = on, cx);
+                    })),
+                app,
+            )),
+            _ => {}
+        }
+        if matches!(style.kind, WidgetKind::Wheel | WidgetKind::Credits)
+            && let Some(text) = &self.widget_text
+        {
+            let label = if style.kind == WidgetKind::Wheel { tr("Opciones", "Options") } else { tr("Al final", "At the end") };
+            let hint = if style.kind == WidgetKind::Wheel { tr("Una por línea, hasta 24.", "One per line, up to 24.") } else { "" };
+            rows.push(row(label, v_flex().gap_1().child(Textarea::new(text).h(px(130.))).when(!hint.is_empty(), |el| el.child(unit(hint))), app));
+        }
+        if style.kind == WidgetKind::Reaction {
+            return rows;
+        }
+        if !matches!(style.kind, WidgetKind::Wheel | WidgetKind::Captions) {
+            rows.push(row(tr("Título", "Title"), Input::new(&f.title), app));
+        }
+        rows.push(row(
+            tr("Letra", "Font"),
+            h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))).child(
+                Button::new("widget-fit").small().ghost().label(tr("Ajustar la caja", "Fit the box")).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.fit_widget(window, cx)),
+                ),
+            ),
+            app,
+        ));
+        rows.push(color_row(tr("Texto", "Text"), &f.rgb, app));
+        if !matches!(style.kind, WidgetKind::Wheel | WidgetKind::Captions) {
+            rows.push(color_row(tr("Detalles", "Accent"), &f.accent, app));
+        }
+        rows.push(row(
+            tr("Fondo", "Background"),
+            v_flex()
+                .gap_2()
+                .child(color_input(&f.bg_rgb, app))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(div().flex_1().child(Slider::new(&f.bg_opacity)))
+                        .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", style.bg_opacity * 100.))),
+                )
+                .when(style.kind != WidgetKind::Credits, |el| {
+                    el.child(Input::new(&f.radius).prefix(unit(tr("Radio", "Radius"))).suffix(unit("px")))
+                }),
+            app,
+        ));
+        rows
+    }
+
     fn update_goal(&mut self, edit: impl FnOnce(&mut GoalStyle), cx: &mut Context<Self>) {
         let id = self.source_id;
         self.main
@@ -1426,11 +1660,19 @@ impl SourceEditor {
         let id = self.source_id;
         self.main
             .update(cx, |m, cx| {
-                m.edit_source(id, |source| {
-                    if let SourceKind::Goal(style) = &source.kind {
-                        source.h = style.box_size().1;
+                let Some(SourceKind::Goal(mut style)) = m.source_mut(id).map(|s| s.kind.clone()) else { return };
+                m.config.count_goal(&mut style);
+                // En los dos lienzos: el dibujo es el mismo.
+                let tall = crate::config::Canvas::ALL.map(|canvas| m.config.canvas_size(canvas).1 as f32);
+                if let Some(source) = m.source_mut(id) {
+                    source.h = style.box_size().1;
+                    // Si creciendo se sale por abajo, sube lo justo.
+                    source.y = source.y.min(tall[0] - source.h).max(0.0);
+                    if let Some(vertical) = &mut source.vertical {
+                        vertical.h = source.h;
+                        vertical.y = vertical.y.min(tall[1] - source.h).max(0.0);
                     }
-                });
+                }
                 m.scene_changed(cx);
             })
             .ok();
@@ -1443,14 +1685,51 @@ impl SourceEditor {
         let app: &App = cx;
         let muted = app.theme().muted_foreground;
         let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
+        // Su alto depende de cuántas plataformas salen.
+        let by_platform = style.look.by_platform();
+        let only_each = style.only_each();
+        // La meta general, la de cada plataforma o las dos.
+        let shows = [(tr("General", "Overall"), GoalLook::Card), (GoalLook::Each.label(), GoalLook::Each), (GoalLook::Platforms.label(), GoalLook::Platforms)];
+        let shows = shows.into_iter().enumerate().map(|(i, (label, look))| {
+            let selected = if look == GoalLook::Card { !by_platform } else { style.look == look };
+            let button = Button::new(("goal-show", i)).small().outline().label(label).selected(selected).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    // Ya en la general, se queda con su aspecto.
+                    if !selected {
+                        this.update_goal(|style| style.look = look, cx);
+                        this.fit_goal(window, cx);
+                    }
+                },
+            ));
+            div().debug_selector(move || format!("goal-show-{i}")).child(button)
+        });
+        let hidden = style.title == GoalTitle::Hidden;
+        let titles = GoalTitle::ALL.into_iter().enumerate().map(|(i, side)| {
+            let button = Button::new(("goal-title", i)).small().outline().label(side.label()).selected(style.title == side).on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.update_goal(|style| style.title = side, cx);
+                    // Sin la general, el título tiene su propia línea: sin él sobra.
+                    if only_each {
+                        this.fit_goal(window, cx);
+                    }
+                }),
+            );
+            div().debug_selector(move || format!("goal-title-{i}")).child(button)
+        });
         let kinds = GoalKind::ALL.into_iter().enumerate().map(|(i, kind)| {
             let button = Button::new(("goal-kind", i)).small().outline().label(kind.label()).selected(style.counts == kind).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.update_goal(|style| style.counts = kind, cx)),
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.update_goal(|style| style.counts = kind, cx);
+                    if by_platform {
+                        this.fit_goal(window, cx);
+                    }
+                }),
             );
             div().debug_selector(move || format!("goal-kind-{i}")).child(button)
         });
-        let looks = GoalLook::ALL.into_iter().enumerate().map(|(i, look)| {
-            let button = Button::new(("goal-look", i)).small().outline().label(look.label()).selected(style.look == look).on_click(
+        let looks = GoalLook::GENERAL.into_iter().enumerate().map(|(i, look)| {
+            let selected = style.look == look || (by_platform && look == GoalLook::Card);
+            let button = Button::new(("goal-look", i)).small().outline().label(look.label()).selected(selected).on_click(
                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.update_goal(|style| style.look = look, cx);
                     this.fit_goal(window, cx);
@@ -1463,20 +1742,76 @@ impl SourceEditor {
             editor.update(cx, |this, cx| this.update_goal(|style| style.font = font, cx)).ok();
         });
         let money = style.counts == GoalKind::Money;
+        let total = style.counts == GoalKind::Total;
+        // Cuántos hay ya, para saber qué meta poner.
+        let now = self.main.upgrade().filter(|_| total).map(|main| {
+            let config = &main.read(app).config;
+            let counts = config.follower_counts();
+            let mut parts: Vec<String> = counts
+                .iter()
+                .map(|(platform, n)| {
+                    let n = n.map_or(tr("sin dato todavía", "no data yet").to_string(), format_count);
+                    format!("{}: {n}", platform.label())
+                })
+                .collect();
+            if counts.len() > 1 {
+                parts.push(format!("{}: {}", tr("Todas", "All"), format_count(config.followers_on(None))));
+            }
+            let text = match parts.is_empty() {
+                true => tr("Conecta una cuenta para ver cuántos seguidores tienes.", "Connect an account to see how many followers you have.").into(),
+                false => trf!("Ahora tienes: {}", "You have now: {}", parts.join(" · ")),
+            };
+            (text, config.followers_on(style.from))
+        });
         let narrow = |state| div().w(px(130.)).flex_none().child(Input::new(state));
+        let editor = cx.entity().downgrade();
+        let sources = [None, Some(Platform::Twitch), Some(Platform::YouTube), Some(Platform::Kick)]
+            .map(|from| (from.map_or(tr("Todas las conectadas", "All connected"), Platform::label), from));
+        let from = picker("goal-from", sources.to_vec(), style.from, move |from, window, cx| {
+            editor
+                .update(cx, |this, cx| {
+                    this.update_goal(|style| style.from = from, cx);
+                    if by_platform {
+                        this.fit_goal(window, cx);
+                    }
+                })
+                .ok();
+        });
         vec![
             row(tr("Cuenta", "Counts"), h_flex().flex_wrap().gap_1().children(kinds), app),
+            row(tr("Muestra", "Shows"), h_flex().gap_1().children(shows), app).when(!total, |el| el.hidden()),
             row(
-                tr("Meta", "Goal"),
+                if by_platform { tr("General", "Overall") } else { tr("Meta", "Goal") },
                 h_flex()
                     .gap_3()
                     .child(narrow(&f.goal))
-                    .child(unit(tr("Ya llevas", "So far")))
-                    .child(narrow(&f.reached))
+                    .when(!total, |el| el.child(unit(tr("Ya llevas", "So far"))).child(narrow(&f.reached)))
+                    .when(total, |el| el.child(unit(tr("De", "From"))).child(from))
                     .when(money, |el| el.child(div().w(px(80.)).flex_none().child(Input::new(&f.currency)))),
                 app,
-            ),
-            row(
+            )
+            .when(only_each, |el| el.hidden()),
+            match total {
+                true => row(
+                    "",
+                    v_flex()
+                        .gap_1()
+                        .when_some(now, |el, (text, now)| {
+                            el.child(div().debug_selector(|| "goal-now".into()).text_sm().child(text)).when(!only_each && now > 0 && style.goal <= now as f64, |el| {
+                                el.child(div().text_xs().text_color(super::palette::warn()).child(trf!(
+                                    "Ya llegaste a esta meta: pon más de {}.",
+                                    "You've already reached this goal: set more than {}.",
+                                    format_count(now)
+                                )))
+                            })
+                        })
+                        .child(unit(tr(
+                            "Twitch y Kick se actualizan en menos de un minuto; YouTube, cada 3 minutos en directo y cada 10 sin él, y a partir de 1.000 redondea.",
+                            "Twitch and Kick update in under a minute; YouTube, every 3 minutes while live and every 10 otherwise, and it rounds from 1,000 up.",
+                        ))),
+                    app,
+                ),
+                false => row(
                 "",
                 v_flex()
                     .gap_1()
@@ -1508,10 +1843,29 @@ impl SourceEditor {
                         )))
                     }),
                 app,
+                ),
+            },
+            row(
+                tr("Cada una", "Each one"),
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().gap_2().children(f.each.iter().map(|(platform, state)| {
+                        div().flex_1().min_w_0().child(Input::new(state).prefix(super::platform_logo_sized(*platform, 16., muted)))
+                    })))
+                    .child(unit(tr(
+                        "A cuántos quieres llegar en cada plataforma. Vacía, sube sola a la siguiente cifra redonda: 50, 100, 250…",
+                        "How many you want to reach on each platform. If empty, it moves up by itself to the next round number: 50, 100, 250…",
+                    ))),
+                app,
+            )
+            .when(!(total && by_platform && (only_each || style.from.is_none())), |el| el.hidden()),
+            row(
+                tr("Título", "Title"),
+                v_flex().gap_2().child(h_flex().gap_1().children(titles)).when(!hidden, |el| el.child(Input::new(&f.label))),
+                app,
             ),
-            row(tr("Título", "Title"), Input::new(&f.label), app),
-            row(tr("Al llegar", "When reached"), Input::new(&f.done), app),
-            row(tr("Aspecto", "Look"), h_flex().gap_1().children(looks), app),
+            row(tr("Al llegar", "When reached"), Input::new(&f.done), app).when(hidden, |el| el.hidden()),
+            row(tr("Aspecto", "Look"), h_flex().gap_1().children(looks), app).when(total && by_platform, |el| el.hidden()),
             row(
                 tr("Letra", "Font"),
                 h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))).child(
@@ -2396,19 +2750,9 @@ fn picker<T: Copy + PartialEq + 'static>(
 /// Muestra del color + campo hexadecimal (avisa si no es válido).
 fn color_input(state: &Entity<InputState>, cx: &App) -> Div {
     let valid = parse_hex_color(&state.read(cx).value());
-    let swatch: Option<Hsla> = valid.map(|v| rgb(v).into());
-    let theme = cx.theme();
     h_flex()
         .gap_2()
-        .child(
-            div()
-                .size(px(28.))
-                .flex_none()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .when_some(swatch, |el, c| el.bg(c)),
-        )
+        .child(super::color::ColorSwatch::new(state, 28.))
         .child(Input::new(state))
         .when(valid.is_none(), |el| el.child(div().text_xs().text_color(palette::warn()).child(tr("Usa #RRGGBB", "Use #RRGGBB"))))
 }
@@ -2467,6 +2811,10 @@ impl Render for SourceEditor {
             Some(SourceKind::NowPlaying(style)) => self.song_rows(style, cx),
             _ => Vec::new(),
         };
+        let widget_rows = match kind {
+            Some(SourceKind::Widget(style)) => self.widget_rows(style, cx),
+            _ => Vec::new(),
+        };
         let goal_rows = match kind {
             Some(SourceKind::Goal(style)) => self.goal_rows(style, cx),
             _ => Vec::new(),
@@ -2496,6 +2844,7 @@ impl Render for SourceEditor {
             .children(alert_rows)
             .children(song_rows)
             .children(goal_rows)
+            .children(widget_rows)
             .when_some(self.text.as_ref(), |el, text| {
                 el.child(row(tr("Texto", "Text"), Input::new(text), app)).child(div().text_xs().text_color(app.theme().muted_foreground).child(tr(
                     "Se pone al día solo con {ultimo_seguidor}, {ultimo_sub}, {ultima_donacion}, {seguidores}, {subs}, {espectadores} o una meta: «Faltan {faltan_seguidores:20} seguidores». Los seguidores y los subs cuentan desde que empieza el directo.",

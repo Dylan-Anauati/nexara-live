@@ -5,6 +5,7 @@ use crate::i18n::tr;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -52,6 +53,15 @@ pub fn tls_connect(
     port: u16,
     timeout: Duration,
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    connect(host, port, timeout, crate::engine::rtmp::tls_config())
+}
+
+fn connect(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     let addrs: Vec<_> =
         (host, port).to_socket_addrs().with_context(|| trf!("No se pudo resolver {host}", "Could not resolve {host}"))?.collect();
     let mut last_err = None;
@@ -75,7 +85,7 @@ pub fn tls_connect(
     sock.set_write_timeout(Some(timeout))?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!(tr("Nombre de servidor inválido para TLS", "Invalid server name for TLS")))?;
-    let conn = rustls::ClientConnection::new(crate::engine::rtmp::tls_config(), name)?;
+    let conn = rustls::ClientConnection::new(config, name)?;
     Ok(rustls::StreamOwned::new(conn, sock))
 }
 
@@ -121,14 +131,29 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
-    fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+    fetch(method, url, headers, body, MAX_RESPONSE, crate::engine::rtmp::tls_config(), &mut |_, _| {})
 }
 
 /// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
 /// `progress(recibido, total)` se llama tras cada lectura del cuerpo final (el
 /// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
 pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
-    let resp = fetch("GET", url, &[], Body::None, max, progress)?;
+    downloaded(url, fetch("GET", url, &[], Body::None, max, crate::engine::rtmp::tls_config(), progress)?)
+}
+
+/// Como la anterior, para algo cuyo contenido se comprueba después con su
+/// huella: también vale un certificado en el que confíe Windows. Los antivirus
+/// que revisan las conexiones ponen el suyo.
+pub fn download_to_check(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(windows)]
+    roots.add_parsable_certificates(platform_windows::secret::trusted_roots().into_iter().map(Into::into));
+    let config = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
+    downloaded(url, fetch("GET", url, &[], Body::None, max, config, progress)?)
+}
+
+fn downloaded(url: &str, resp: Response) -> Result<Vec<u8>> {
     if !resp.ok() {
         bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
     }
@@ -141,6 +166,7 @@ fn fetch(
     headers: &[(&str, &str)],
     body: Body,
     max: usize,
+    tls: Arc<rustls::ClientConfig>,
     progress: &mut dyn FnMut(usize, Option<usize>),
 ) -> Result<Response> {
     let (content_type, payload) = match body {
@@ -173,7 +199,7 @@ fn fetch(
         }
         head.push_str("\r\n");
 
-        let mut stream = tls_connect(host, port, TIMEOUT)?;
+        let mut stream = connect(host, port, TIMEOUT, tls.clone())?;
         stream.write_all(head.as_bytes())?;
         stream.write_all(&payload)?;
         stream.flush()?;

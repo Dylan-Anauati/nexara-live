@@ -32,6 +32,11 @@ pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Segundos del procesador del equipo, sumando sus núcleos: (ocupado, total). Aquí no se mide.
+pub fn system_cpu_secs() -> Option<(f64, f64)> {
+    None
+}
+
 /// Segundos de CPU (usuario + sistema) que lleva consumidos el proceso.
 pub fn cpu_time_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();

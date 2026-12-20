@@ -1,17 +1,24 @@
 //! Historial de directos: apunta lo que pasa en cada emisión, enseña el resumen
 //! al terminar y guarda los anteriores. Todo se queda en este equipo.
 
+use super::AppIcon;
 use super::activity::{Activity, Entry, Kind};
 use super::chat::{Badge, Chat, Incoming};
 use super::main_view::MainView;
+use super::twitch::lucide;
+use crate::bitrate::{Cause, Reading, Summary, Watch};
+use crate::engine::{DestState, Stats};
 use crate::i18n::{is_english, tr};
-use crate::streams::{self, MIN_SECS, Stream, total};
+use crate::config::Platform;
+use crate::streams::{self, MIN_SECS, Mark, Share, Stream, total};
 use chrono::{Datelike as _, Local, TimeZone as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,6 +34,13 @@ pub struct Streams {
     /// Del más antiguo al más reciente.
     all: Vec<Stream>,
     live: Option<Stream>,
+    /// El bitrate de cada destino en el directo en curso.
+    watches: HashMap<u64, (String, Watch)>,
+    /// Fotogramas que el PC no llegó a componer, hasta la última lectura.
+    lagged: u64,
+    /// Quiénes pasaron por el chat de Twitch en el directo en curso. Sólo en
+    /// memoria: se guarda cuántos, no quiénes.
+    visitors: HashSet<String>,
     _subs: [Subscription; 3],
 }
 
@@ -65,7 +79,7 @@ impl Streams {
                 (None, Vec::new())
             }
         };
-        Self { main, path, all, live: None, _subs: subs }
+        Self { main, path, all, live: None, watches: HashMap::new(), lagged: 0, visitors: HashSet::new(), _subs: subs }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -76,7 +90,50 @@ impl Streams {
         // Una emisión sólo de prueba no la ve nadie: no es un directo.
         let mut dests = m.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).peekable();
         let test = dests.peek().is_some() && dests.all(|d| d.test_mode());
+        let stats = m.stats.clone();
+        let fps = m.config.video.fps;
+        let names: HashMap<u64, String> = m.config.destinations.iter().map(|d| (d.id, d.name.clone())).collect();
         self.follow(secs, test, &counts, cx);
+        self.watch(&stats, fps, &names, cx);
+    }
+
+    /// Apunta el bitrate de cada destino y avisa si baja por un problema.
+    fn watch(&mut self, stats: &Stats, fps: u32, names: &HashMap<u64, String>, cx: &mut Context<Self>) {
+        let lagged = stats.frames_lagged.saturating_sub(std::mem::replace(&mut self.lagged, stats.frames_lagged));
+        let Some(live) = self.live.as_mut().filter(|_| stats.streaming) else { return };
+        if lagged > 0 {
+            log::info!("El PC no llegó a componer {lagged} fotogramas a los {} s; CPU {:.0} %", live.secs, stats.pc_cpu_percent);
+        }
+        let mut problems = Vec::new();
+        for dest in &stats.dests {
+            let Some(name) = names.get(&dest.id).filter(|_| dest.target_kbps > 0) else { continue };
+            let (_, watch) = self.watches.entry(dest.id).or_insert_with(|| (name.clone(), Watch::default()));
+            let on_air = dest.state == Some(DestState::Live);
+            let kbps = if on_air { dest.kbps } else { 0 };
+            let reading = Reading {
+                kbps,
+                target: dest.target_kbps,
+                live: on_air,
+                reduced: dest.reduced,
+                dropped: dest.dropped_frames,
+                frames: stats.render_fps / fps.max(1) as f32,
+                qp: dest.qp,
+            };
+            let problem = watch.read(name, live.secs, reading);
+            if watch.summary.secs > 0 {
+                live.bitrate.insert(name.clone(), watch.summary.clone());
+            }
+            problems.extend(problem.map(|cause| warning(name, cause, kbps, dest.target_kbps)));
+        }
+        if problems.is_empty() {
+            return;
+        }
+        let Some(home) = self.main.upgrade().and_then(|m| m.read(cx).window) else { return };
+        cx.defer(move |cx| {
+            let _ = home.update(cx, |_, window, cx| {
+                window.push_notification(gpui_kit::component::notification::Notification::warning(problems.join("\n")), cx);
+            });
+        });
     }
 
     /// Un segundo más: `secs`, lo que lleva la emisión, o `None` si no hay.
@@ -90,6 +147,7 @@ impl Streams {
             if test {
                 return;
             }
+            self.visitors.clear();
             self.live = Some(Stream { started: Local::now().timestamp() - secs as i64, ..Stream::default() });
         }
         let live = self.live.as_mut().expect("recién puesto");
@@ -102,10 +160,14 @@ impl Streams {
     }
 
     fn finish(&mut self, cx: &mut Context<Self>) {
+        for (name, mut watch) in self.watches.drain().map(|(_, w)| w) {
+            watch.write(&name);
+        }
         self.save();
         let Some(live) = self.live.take().filter(|s| s.secs >= MIN_SECS) else { return };
         let started = live.started;
         self.all.push(live.trimmed());
+        self.kick_views(started, &[20, 60, 180, 600], cx);
         cx.notify();
         let Some(main) = self.main.upgrade() else { return };
         let m = main.read(cx);
@@ -141,11 +203,75 @@ impl Streams {
         }
     }
 
-    fn remove(&mut self, started: i64, cx: &mut Context<Self>) {
-        self.all.retain(|s| s.started != started);
+    pub fn mark(&mut self, mark: Mark) {
+        if let Some(live) = &mut self.live {
+            live.marks.push(mark);
+        }
+    }
+
+    /// Las vistas en total que dice una plataforma del directo en curso.
+    pub fn seen(&mut self, platform: &str, views: u64) {
+        if let Some(live) = &mut self.live {
+            live.seen(platform, views);
+        }
+    }
+
+    /// Quienes están ahora en el chat de Twitch; `me`, el propio canal, no cuenta.
+    pub fn present(&mut self, logins: Vec<String>, me: &str) {
+        let Some(live) = &mut self.live else { return };
+        // Quien escribió y se fue entre dos consultas también pasó.
+        let wrote = live.chatters.keys().filter_map(|key| key.strip_prefix("Twitch:")).map(str::to_string);
+        let people = logins.into_iter().chain(wrote).map(|login| login.to_lowercase());
+        self.visitors.extend(people.filter(|login| !login.eq_ignore_ascii_case(me) && !super::show::BOTS.contains(&login.as_str())));
+        live.visitors.insert("Twitch".into(), self.visitors.len() as u64);
+    }
+
+    /// Kick sólo dice las vistas al terminar, y tarda un poco en tenerlas.
+    fn kick_views(&mut self, started: i64, waits: &'static [u64], cx: &mut Context<Self>) {
+        let missing = |s: &Self| s.all.iter().any(|s| s.started == started && s.platforms.contains_key("Kick") && !s.views.contains_key("Kick"));
+        let Some(main) = self.main.upgrade().filter(|_| !cfg!(test) && missing(self)) else { return };
+        let config = &main.read(cx).config;
+        let slug = match crate::kick::slug(&config.kick_channel) {
+            slug if slug.is_empty() => config.kick.as_ref().map(|k| k.slug.clone()).unwrap_or_default(),
+            slug => slug,
+        };
+        if slug.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for wait in waits {
+                cx.background_executor().timer(Duration::from_secs(*wait)).await;
+                let channel = slug.clone();
+                match super::twitch::blocking(move || crate::kick::views(&channel, started)).await {
+                    Ok(Some(views)) => {
+                        let _ = this.update(cx, |this, cx| this.add_views(started, "Kick", views, cx));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::warn!("Kick: no se pudieron leer las vistas: {e:#}"),
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn add_views(&mut self, started: i64, platform: &str, views: u64, cx: &mut Context<Self>) {
+        let Some(stream) = self.all.iter_mut().find(|s| s.started == started) else { return };
+        stream.seen(platform, views);
+        self.write_all();
+        cx.notify();
+    }
+
+    /// Los terminados y el que está en curso.
+    fn write_all(&self) {
         let mut all = self.all.clone();
         all.extend(self.live.as_ref().filter(|s| s.secs >= MIN_SECS).map(Stream::trimmed));
         self.write(&all);
+    }
+
+    fn remove(&mut self, started: i64, cx: &mut Context<Self>) {
+        self.all.retain(|s| s.started != started);
+        self.write_all();
         cx.notify();
     }
 
@@ -161,12 +287,22 @@ impl Streams {
     }
 
     #[cfg(test)]
+    pub fn test_watch(&mut self, stats: &Stats, names: &HashMap<u64, String>, cx: &mut Context<Self>) {
+        self.watch(stats, 60, names, cx);
+    }
+
+    #[cfg(test)]
+    pub fn test_add_views(&mut self, started: i64, views: u64, cx: &mut Context<Self>) {
+        self.add_views(started, "Kick", views, cx);
+    }
+
+    #[cfg(test)]
     pub fn all(&self) -> &[Stream] {
         &self.all
     }
 }
 
-fn is_owner(badges: &[Badge]) -> bool {
+pub(super) fn is_owner(badges: &[Badge]) -> bool {
     badges.iter().any(|badge| match badge {
         Badge::Owner => true,
         Badge::Twitch((set, _)) => set == "broadcaster",
@@ -176,14 +312,33 @@ fn is_owner(badges: &[Badge]) -> bool {
 
 fn add(stream: &mut Stream, entry: &Entry) {
     let count = u64::from(entry.count);
+    // Una donación de fuera no es de ninguna plataforma: sólo va al total.
+    let mut outside = Share::default();
+    let share = match entry.platform {
+        Platform::Custom => &mut outside,
+        platform => stream.shares.entry(platform.label().to_string()).or_default(),
+    };
     match entry.kind {
-        Kind::Follow => stream.followers += count,
-        Kind::Subscription | Kind::Resubscription => stream.subs += count,
-        Kind::Gift => stream.gifts += count,
-        Kind::Raid => stream.raids += count,
+        Kind::Follow => {
+            stream.followers += count;
+            share.followers += count;
+        }
+        Kind::Subscription | Kind::Resubscription => {
+            stream.subs += count;
+            share.subs += count;
+        }
+        Kind::Gift => {
+            stream.gifts += count;
+            share.gifts += count;
+        }
+        Kind::Raid => {
+            stream.raids += count;
+            share.raids += count;
+        }
         Kind::Reward => {}
         Kind::Money => {
-            if let Some((amount, currency)) = &entry.money {
+            if let Some((amount, currency)) = entry.money.as_ref().filter(|(n, _)| n.is_finite() && *n > 0.) {
+                *share.money.entry(currency.clone()).or_default() += amount;
                 stream.paid(*amount, currency);
             }
         }
@@ -253,7 +408,7 @@ pub fn open(streams: Entity<Streams>, started: Option<i64>, window: &mut Window,
         let sub = cx.observe(&streams, |_, _, cx| cx.notify());
         History { streams, year: Local::now().year(), shown: started, single: started.is_some(), deleting: false, _sub: sub }
     });
-    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(680.)).child(view.clone()));
 }
 
 struct History {
@@ -287,8 +442,10 @@ impl History {
         v_flex()
             .debug_selector(|| "stream-summary".into())
             .gap_4()
-            .child(heading(title, &date_label(stream), cx))
+            .child(heading(title, &format!("{} · {}", date_label(stream), duration(stream.secs)), cx))
             .child(body(stream, Some(stream.people), None, cx))
+            .when(!stream.bitrate.is_empty(), |el| el.child(bitrate(stream, cx)))
+            .when(!stream.marks.is_empty(), |el| el.child(marks(stream, cx)))
             .child(
                 h_flex()
                     .gap_2()
@@ -347,6 +504,7 @@ impl History {
                     .hover(|el| el.bg(super::palette::row_hover()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         (this.shown, this.deleting) = (Some(started), false);
+                        this.streams.update(cx, |s, cx| s.kick_views(started, &[0], cx));
                         cx.notify();
                     }))
                     .child(div().flex_1().text_sm().child(date_label(s)))
@@ -375,7 +533,12 @@ impl History {
                 ))),
                 false => el
                     .child(body(&total(of_year.iter().copied()), None, longest, cx))
-                    .child(div().max_h(px(220.)).overflow_y_scrollbar().child(v_flex().children(rows))),
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(section(tr("Cada directo", "Each stream")))
+                            .child(div().max_h(px(220.)).overflow_y_scrollbar().child(v_flex().children(rows))),
+                    ),
             })
             .child(div().text_xs().text_color(muted).child(tr(
                 "Se guarda solo en este equipo. No se envía a ninguna parte.",
@@ -390,63 +553,288 @@ fn heading(title: &'static str, detail: &str, cx: &App) -> Div {
         .child(div().text_sm().text_color(cx.theme().muted_foreground).child(detail.to_string()))
 }
 
-/// Las cifras de un directo o de un año: sólo las que tienen algo que contar.
-fn body(s: &Stream, people: Option<u64>, longest: Option<u64>, cx: &App) -> Div {
+fn warning(name: &str, cause: Cause, kbps: u32, target: u32) -> String {
+    let (kbps, target) = (number(kbps.into()), number(target.into()));
+    match cause {
+        Cause::Network => trf!(
+            "{name}: la conexión con la plataforma no da abasto. Se envían {kbps} de {target} kbps.",
+            "{name}: the connection to the platform can't keep up. Sending {kbps} of {target} kbps."
+        ),
+        Cause::Frames => trf!(
+            "{name}: el PC va justo y faltan fotogramas. Se envían {kbps} de {target} kbps.",
+            "{name}: the PC is struggling and frames are missing. Sending {kbps} of {target} kbps."
+        ),
+        Cause::Encoder | Cause::Calm => trf!(
+            "{name}: el bitrate bajó en plena acción y la imagen puede verse borrosa. Se envían {kbps} de {target} kbps.",
+            "{name}: the bitrate fell during action and the picture may look blurry. Sending {kbps} of {target} kbps."
+        ),
+    }
+}
+
+/// Por qué bajó el bitrate, en una frase.
+fn verdict(s: &Summary) -> String {
+    let time = |secs: u64| if secs < 60 { format!("{secs} s") } else { format!("{} min {} s", secs / 60, secs % 60) };
+    match s.problem() {
+        Some((Cause::Network, secs)) => trf!("La conexión no dio abasto durante {}", "The connection couldn't keep up for {}", time(secs)),
+        Some((Cause::Frames, secs)) => trf!("Al PC le faltaron fotogramas durante {}", "The PC missed frames for {}", time(secs)),
+        Some((_, secs)) => trf!("Bajó en plena acción durante {}", "It fell during action for {}", time(secs)),
+        None if s.calm > 0 => tr("Sin problemas: bajó cuando la imagen necesitaba menos", "No problems: it fell when the picture needed less").into(),
+        None => tr("Sin problemas", "No problems").into(),
+    }
+}
+
+fn section(title: &'static str) -> Div {
+    div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title)
+}
+
+/// La plataforma que se llama así; un destino con nombre propio no es de ninguna.
+fn platform(name: &str) -> Platform {
+    Platform::ALL.into_iter().find(|p| *p != Platform::Custom && name.starts_with(p.label())).unwrap_or(Platform::Custom)
+}
+
+/// Cómo fue la señal en cada destino: bien o qué pasó. Las cifras, al pasar el ratón.
+fn bitrate(stream: &Stream, cx: &App) -> Div {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
-    let mut figures = vec![(tr("En directo", "Live"), duration(s.secs))];
-    figures.extend(longest.map(|secs| (tr("El más largo", "Longest"), duration(secs))));
-    if let Some(average) = s.average() {
-        figures.push((tr("Pico de espectadores", "Peak viewers"), number(s.peak)));
-        figures.push((tr("Espectadores de media", "Average viewers"), number(average)));
-    }
-    let counts = [
-        (tr("Mensajes del chat", "Chat messages"), s.messages),
-        (tr("Personas en el chat", "People chatting"), people.unwrap_or(0)),
-        (tr("Seguidores nuevos", "New followers"), s.followers),
-        (tr("Suscripciones", "Subscriptions"), s.subs),
-        (tr("Suscripciones regaladas", "Gifted subscriptions"), s.gifts),
-        (tr("Raids recibidas", "Raids received"), s.raids),
-        (tr("Clips guardados", "Clips saved"), s.clips),
-    ];
-    figures.extend(counts.into_iter().filter(|(_, n)| *n > 0).map(|(label, n)| (label, number(n))));
-    figures.extend(s.money.iter().map(|(currency, amount)| (tr("Recibido", "Received"), money(*amount, currency))));
-    let only_time = s.average().is_none() && s.messages == 0;
-    let top = s.top(TOP);
+    let chips = stream.bitrate.iter().enumerate().map(|(ix, (name, s))| {
+        let (average, target, low) = (number(s.average()), number(s.target.into()), number(s.low.into()));
+        let at = streams::clock(s.low_at);
+        let tip = trf!(
+            "{}\nMedia: {average} de {target} kbps\nMínimo: {low} kbps, en {at}",
+            "{}\nAverage: {average} of {target} kbps\nLowest: {low} kbps, at {at}",
+            verdict(s)
+        );
+        let (icon, color) = match s.problem() {
+            Some(_) => (IconName::TriangleAlert, super::palette::warn()),
+            None => (IconName::Check, super::palette::ok()),
+        };
+        h_flex()
+            .id(("stream-signal", ix))
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(super::palette::panel())
+            .text_sm()
+            .child(super::platform_logo_sized(platform(name), 16., muted))
+            .child(name.clone())
+            .child(Icon::from(icon).with_size(px(14.)).text_color(color))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    });
+    let problems = stream.bitrate.iter().filter(|(_, s)| s.problem().is_some()).map(|(name, s)| format!("{name}: {}", verdict(s)));
     v_flex()
-        .gap_4()
-        .child(div().grid().grid_cols(3).gap_2().children(figures.into_iter().map(|(label, value)| {
+        .debug_selector(|| "stream-bitrate".into())
+        .gap_2()
+        .child(section(tr("Calidad de la señal", "Signal quality")))
+        .child(h_flex().flex_wrap().gap_2().children(chips))
+        .children(problems.map(|text| div().text_xs().text_color(super::palette::warn()).child(text)))
+}
+
+/// Los momentos apuntados, para copiarlos.
+fn marks(stream: &Stream, cx: &App) -> Div {
+    let list = streams::mark_list(&stream.marks);
+    let copied = list.clone();
+    v_flex()
+        .debug_selector(|| "stream-marks".into())
+        .gap_1()
+        .child(
+            h_flex()
+                .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("Momentos marcados", "Marked moments")))
+                .child(
+                    Button::new("stream-marks-copy")
+                        .outline()
+                        .xsmall()
+                        .label(tr("Copiar", "Copy"))
+                        .tooltip(tr("En la descripción de un vídeo de YouTube son sus capítulos", "In a YouTube video description they become its chapters"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            window.push_notification(gpui_kit::component::notification::Notification::info(tr("Momentos copiados", "Moments copied")), cx);
+                        }),
+                ),
+        )
+        .child(
+            div().max_h(px(140.)).overflow_y_scrollbar().child(
+                v_flex().text_sm().text_color(cx.theme().muted_foreground).children(list.lines().skip(1).map(|l| div().truncate().child(l.to_string()))),
+            ),
+        )
+}
+
+/// Una tarjeta por plataforma, la de más público primero, sólo con lo que tiene algo que contar.
+fn by_platform(s: &Stream, cx: &App) -> Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let shares = s.split();
+    let mut names: Vec<&String> = s.platforms.keys().chain(shares.keys()).collect::<BTreeSet<_>>().into_iter().collect();
+    names.sort_by_key(|name| std::cmp::Reverse(s.platforms.get(*name).copied().unwrap_or(0)));
+
+    let cards: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let share = shares.get(*name).cloned().unwrap_or_default();
+            let counts = [
+                (lucide("eye"), tr("Vistas", "Views"), s.views.get(*name).copied().unwrap_or(0)),
+                (AppIcon::Users.icon(), tr("Personas que pasaron", "People who came by"), s.visitors.get(*name).copied().unwrap_or(0)),
+                (AppIcon::MessageSquare.icon(), tr("Mensajes", "Messages"), share.messages),
+                (AppIcon::MessagesSquare.icon(), tr("Escribieron", "People chatting"), share.people),
+                (AppIcon::BadgeCheck.icon(), tr("Seguidores nuevos", "New followers"), share.followers),
+                (AppIcon::Star.icon(), tr("Suscripciones", "Subscriptions"), share.subs),
+                (AppIcon::Gift.icon(), tr("Regaladas", "Gifted"), share.gifts),
+                (AppIcon::Megaphone.icon(), tr("Raids", "Raids"), share.raids),
+            ];
+            let counts = counts.into_iter().filter(|(.., n)| *n > 0).map(|(icon, label, n)| (icon, label, number(n)));
+            let received = share.money.iter().map(|(currency, n)| (AppIcon::Sparkles.icon(), tr("Recibido", "Received"), money(*n, currency)));
+            let rows: Vec<_> = counts.chain(received).collect();
+            let peak = s.platforms.get(*name).map(|peak| {
+                let label = match s.average_on(name) {
+                    Some(average) => trf!("de pico · {} de media", "peak · {} on average", number(average)),
+                    None => tr("espectadores de pico", "peak viewers").to_string(),
+                };
+                h_flex()
+                    .items_baseline()
+                    .gap_1p5()
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(number(*peak)))
+                    .child(div().text_xs().text_color(muted).child(label))
+            });
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .p_3()
-                .gap_0p5()
+                .gap_2()
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
                 .bg(super::palette::panel())
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(value))
-                .child(div().text_xs().text_color(muted).child(label))
-        })))
-        .when(s.platforms.len() > 1, |el| {
-            let peaks = s.platforms.iter().map(|(name, n)| format!("{name} {}", number(*n))).collect::<Vec<_>>().join(" · ");
-            el.child(div().text_xs().text_color(muted).child(trf!("Pico en cada plataforma: {peaks}", "Peak on each platform: {peaks}")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(super::platform_logo_sized(platform(name), 18., muted))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name.to_string())),
+                )
+                .children(peak)
+                .children(rows.into_iter().map(|(icon, label, value)| {
+                    h_flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(icon.with_size(px(13.)).text_color(muted))
+                        .child(div().flex_1().min_w_0().truncate().text_color(muted).child(label))
+                        .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(value))
+                }))
         })
-        .when(!top.is_empty(), |el| {
+        .collect();
+
+    // Lo que no se ve y por qué, sólo para quien lo busque.
+    let missing = |name: &str| s.platforms.contains_key(name) && !s.views.contains_key(name);
+    let mut notes = Vec::new();
+    if missing("Twitch") {
+        notes.push(tr("Twitch no comparte sus vistas: están en tu panel de Twitch.", "Twitch doesn't share its views: see your Twitch dashboard."));
+    }
+    if missing("Kick") {
+        notes.push(tr("Kick da sus vistas unos minutos después de terminar.", "Kick gives its views a few minutes after the stream ends."));
+    }
+    if s.visitors.contains_key("Twitch") {
+        notes.push(tr("«Personas que pasaron» cuenta sólo a quienes tenían la sesión iniciada.", "“People who came by” only counts signed-in viewers."));
+    }
+    let known: u64 = shares.values().map(|s| s.followers + s.subs + s.gifts + s.raids).sum();
+    if known < s.followers + s.subs + s.gifts + s.raids {
+        notes.push(tr(
+            "Los directos antiguos no guardaban de dónde era cada seguidor: sólo el total.",
+            "Older streams didn't save where each follower came from: only the total.",
+        ));
+    }
+    let notes = notes.join("\n");
+    v_flex()
+        .debug_selector(|| "stream-platforms".into())
+        .gap_2()
+        .child(h_flex().gap_1p5().child(section(tr("Por plataforma", "By platform"))).when(!notes.is_empty(), |el| {
             el.child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("Quienes más escribieron", "Top chatters")))
-                    .children(top.into_iter().map(|c| {
-                        h_flex()
-                            .text_sm()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
-                            .child(div().text_xs().text_color(muted).child(match c.messages {
-                                1 => tr("1 mensaje", "1 message").to_string(),
-                                n => trf!("{} mensajes", "{} messages", number(n)),
-                            }))
-                    })),
+                div()
+                    .id("stream-notes")
+                    .child(Icon::from(IconName::Info).with_size(px(14.)).text_color(muted))
+                    .tooltip(move |window, cx| Tooltip::new(notes.clone()).build(window, cx)),
             )
+        }))
+        .child(h_flex().items_stretch().gap_2().children(cards))
+}
+
+/// Quienes más escribieron, con una barra que los compara.
+fn top_chatters(s: &Stream, cx: &App) -> Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let top = s.top(TOP);
+    let most = top.first().map_or(1, |(_, c)| c.messages.max(1));
+    v_flex().gap_2().child(section(tr("Quienes más escribieron", "Top chatters"))).children(top.into_iter().map(|(from, c)| {
+        h_flex()
+            .gap_2()
+            .text_sm()
+            .child(super::platform_logo_sized(platform(from), 14., muted))
+            .child(div().w(px(170.)).flex_none().truncate().child(c.name.clone()))
+            .child(
+                div().flex_1().h(px(6.)).rounded_full().bg(theme.muted).child(
+                    div().h_full().rounded_full().bg(super::palette::accent()).w(relative((c.messages as f32 / most as f32).max(0.02))),
+                ),
+            )
+            .child(div().w(px(48.)).flex_none().text_right().font_weight(FontWeight::SEMIBOLD).child(number(c.messages)))
+    }))
+}
+
+/// Lo de un directo o un año: primero lo de todas las plataformas y luego cada una.
+fn body(s: &Stream, people: Option<u64>, longest: Option<u64>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    // Icono, cifra, qué es y un detalle.
+    let mut figures: Vec<(Icon, String, &str, String)> = Vec::new();
+    if let Some(average) = s.average() {
+        let detail = trf!("{} de media", "{} on average", number(average));
+        figures.push((lucide("eye"), number(s.peak), tr("Pico de espectadores", "Peak viewers"), detail));
+    }
+    if s.messages > 0 {
+        let detail = people.map(|n| match n {
+            1 => tr("de 1 persona", "from 1 person").to_string(),
+            n => trf!("de {} personas", "from {} people", number(n)),
+        });
+        figures.push((AppIcon::MessageSquare.icon(), number(s.messages), tr("Mensajes del chat", "Chat messages"), detail.unwrap_or_default()));
+    }
+    let counts = [
+        (AppIcon::BadgeCheck, tr("Seguidores nuevos", "New followers"), s.followers),
+        (AppIcon::Star, tr("Suscripciones", "Subscriptions"), s.subs),
+        (AppIcon::Gift, tr("Suscripciones regaladas", "Gifted subscriptions"), s.gifts),
+        (AppIcon::Megaphone, tr("Raids recibidas", "Raids received"), s.raids),
+        (AppIcon::Film, tr("Clips guardados", "Clips saved"), s.clips),
+    ];
+    figures.extend(counts.into_iter().filter(|(.., n)| *n > 0).map(|(icon, label, n)| (icon.icon(), number(n), label, String::new())));
+    figures.extend(s.money.iter().map(|(currency, n)| (AppIcon::Sparkles.icon(), money(*n, currency), tr("Recibido", "Received"), String::new())));
+    if let Some(secs) = longest {
+        figures.push((AppIcon::Timer.icon(), duration(secs), tr("El directo más largo", "Longest stream"), String::new()));
+    }
+    let only_time = s.average().is_none() && s.messages == 0;
+    let split = !s.platforms.is_empty() || !s.shares.is_empty() || !s.chatters.is_empty();
+    v_flex()
+        .gap_4()
+        .when(!figures.is_empty(), |el| {
+            let columns = figures.len().min(3) as u16;
+            el.child(v_flex().gap_2().when(split, |el| el.child(section(tr("Todas las plataformas", "All platforms")))).child(
+                div().grid().grid_cols(columns).gap_2().children(figures.into_iter().map(|(icon, value, label, detail)| {
+                    h_flex()
+                        .items_start()
+                        .p_3()
+                        .gap_3()
+                        .rounded(theme.radius)
+                        .bg(super::palette::row_selected())
+                        .child(div().pt_1().child(icon.with_size(px(18.)).text_color(super::palette::accent())))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(div().text_xl().font_weight(FontWeight::BOLD).child(value))
+                                .child(div().text_xs().child(label))
+                                .when(!detail.is_empty(), |el| el.child(div().text_xs().text_color(muted).child(detail))),
+                        )
+                })),
+            ))
         })
+        .when(split, |el| el.child(by_platform(s, cx)))
+        .when(!s.chatters.is_empty(), |el| el.child(top_chatters(s, cx)))
         .when(only_time, |el| {
             el.child(div().text_xs().text_color(muted).child(tr(
                 "Para ver también espectadores y chat, conecta tus cuentas en Ajustes → Emisión.",
@@ -457,8 +845,7 @@ fn body(s: &Stream, people: Option<u64>, longest: Option<u64>, cx: &App) -> Div 
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Kind, Stream, add, duration, money, number};
-    use crate::config::Platform;
+    use super::{Entry, Kind, Platform, Stream, add, duration, money, number};
 
     #[test]
     fn counts_what_the_notices_say() {
@@ -479,6 +866,10 @@ mod tests {
         add(&mut s, &entry(Kind::Money, 1, None));
         assert_eq!((s.followers, s.gifts, s.subs), (3, 5, 1));
         assert_eq!(s.money["ARS"], 1500.);
+        add(&mut s, &Entry { platform: Platform::Custom, ..entry(Kind::Money, 1, Some((500., "ARS"))) });
+        let kick = &s.shares["Kick"];
+        assert_eq!((kick.followers, kick.gifts, kick.subs, kick.money["ARS"]), (3, 5, 1, 1500.));
+        assert_eq!((s.money["ARS"], s.shares.len()), (2000., 1), "lo de fuera sólo va al total");
         assert_eq!((duration(59), duration(3600), duration(5430)), ("0 min".into(), "1 h".into(), "1 h 30 min".into()));
         assert_eq!((money(1500., "ARS"), money(4.2, "USD")), ("1.500 ARS".into(), "4,20 USD".into()));
         assert_eq!((number(999), number(1_234_567)), ("999".into(), "1.234.567".into()));

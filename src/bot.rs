@@ -158,7 +158,7 @@ pub struct Brain {
     lines_since_timer: u32,
 }
 
-fn key(platform: Platform, author: &str) -> String {
+pub fn key(platform: Platform, author: &str) -> String {
     format!("{platform:?}:{author}")
 }
 
@@ -219,7 +219,7 @@ fn is_shouting(text: &str) -> bool {
 
 /// ¿Contiene alguna de las palabras (separadas por comas)? Enteras: prohibir
 /// «ana» no borra «mañana».
-fn has_blocked(text: &str, blocked: &str) -> bool {
+pub fn has_blocked(text: &str, blocked: &str) -> bool {
     let padded = |text: &str| {
         let words: Vec<String> = text
             .split(|c: char| !c.is_alphanumeric())
@@ -401,6 +401,23 @@ impl Brain {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         (z ^ (z >> 31)) % below.max(1)
+    }
+
+    /// Cobra `cost` puntos, si los tiene.
+    pub fn charge(&mut self, who: &str, cost: u64) -> bool {
+        match self.viewers.get_mut(who).filter(|v| v.points >= cost) {
+            Some(viewer) => {
+                viewer.points -= cost;
+                self.dirty = true;
+                true
+            }
+            None => cost == 0,
+        }
+    }
+
+    /// Algo que se escribe sin que nadie lo pida.
+    pub fn announce(&mut self, platform: Platform, text: &str, now: u64) -> Action {
+        self.say(platform, text, now)
     }
 
     fn points_of(&self, who: &str) -> u64 {

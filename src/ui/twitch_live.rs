@@ -411,6 +411,15 @@ impl TwitchLive {
 
     // ----- encuestas y predicciones -----
 
+    /// La votación más reciente: su id, título, opciones y si ya terminó.
+    pub fn vote(&self) -> Option<(String, String, Vec<(String, u64)>, bool)> {
+        let open = |v: &&Vote| v.is_open() || v.is_locked();
+        let all = || self.poll.iter().chain(&self.prediction);
+        let vote = all().find(open).or_else(|| all().max_by(|a, b| a.started_at.cmp(&b.started_at)))?;
+        let choices = vote.choices.iter().map(|c| (c.title.clone(), c.votes)).collect();
+        Some((vote.id.clone(), vote.title.clone(), choices, !open(&vote)))
+    }
+
     fn load_votes(&mut self, cx: &mut Context<Self>) {
         self.votes_asked = Some(Instant::now());
         self.ask(None, cx, |client, me| client.poll(me), |this, poll, _| this.poll = poll);
@@ -498,7 +507,7 @@ fn actions(main: &MainView) -> Vec<(String, Option<RewardAction>)> {
         (tr("Sólo avisar en Actividad", "Just note it in Activity").to_string(), None),
         (tr("Leer en voz alta lo que escriba", "Read aloud what they write").into(), Some(RewardAction::Speak)),
     ];
-    let shortcuts = super::settings::mouse_actions(&scenes).into_iter().filter(|(_, a)| *a != MouseAction::TwitchClip);
+    let shortcuts = super::settings::mouse_actions(&scenes, &main.config.show.sounds).into_iter().filter(|(_, a)| *a != MouseAction::TwitchClip);
     all.extend(shortcuts.map(|(label, action)| (label, Some(RewardAction::Do(action)))));
     all
 }

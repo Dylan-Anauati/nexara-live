@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "midulive"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -3990,6 +3990,7 @@ dependencies = [
  "log",
  "midulive-platform",
  "midulive-platform-windows",
+ "nexara-whisper",
  "nnnoiseless",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4001,6 +4002,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "parking_lot 0.13.0",
+ "qrcodegen",
  "raw-window-handle",
  "rustix",
  "rustls",
@@ -4188,6 +4190,13 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nexara-whisper"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "nnnoiseless"
@@ -5606,6 +5615,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"

@@ -56,3 +56,21 @@ mod tests {
         assert!(super::unprotect(&sealed).is_none());
     }
 }
+
+/// The root certificates this PC trusts (DER), as browsers see them. Antivirus
+/// programs that inspect HTTPS add their own here.
+pub fn trusted_roots() -> Vec<Vec<u8>> {
+    use windows::Win32::Security::Cryptography::{CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW};
+    let mut roots = Vec::new();
+    unsafe {
+        let Ok(store) = CertOpenSystemStoreW(None, windows::core::w!("ROOT")) else { return roots };
+        // Each call frees the previous certificate; the last one returns null.
+        let mut cert = CertEnumCertificatesInStore(store, None);
+        while let Some(c) = cert.as_ref() {
+            roots.push(std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize).to_vec());
+            cert = CertEnumCertificatesInStore(store, Some(cert));
+        }
+        let _ = CertCloseStore(Some(store), 0);
+    }
+    roots
+}

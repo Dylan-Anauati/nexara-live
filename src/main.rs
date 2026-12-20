@@ -22,6 +22,10 @@ mod followers;
 mod kick;
 mod logging;
 mod backup;
+mod bitrate;
+mod autoclip;
+mod captions;
+mod phone;
 mod obs_import;
 mod report;
 mod sealed;
@@ -32,6 +36,7 @@ mod tips;
 mod twitch;
 mod websocket;
 mod update;
+mod widgets;
 mod youtube;
 mod ui;
 

@@ -18,6 +18,8 @@ mod goal;
 mod now_playing;
 #[path = "twitch_alerts.rs"]
 mod twitch_alerts;
+#[path = "widget.rs"]
+mod widget;
 pub use twitch_alerts::alert_image;
 
 use crate::config::{
@@ -234,6 +236,7 @@ pub struct Compositor {
     songs: Arc<Vec<crate::engine::now_playing::Song>>,
     players: HashMap<u64, now_playing::Player>,
     goals: HashMap<u64, goal::Bar>,
+    widgets: HashMap<u64, widget::Shown>,
     /// Layers of the "Twitch alerts" sources, kept out of the shared output.
     twitch_layers: Vec<Layer>,
     /// Only test alerts among them: they go to the preview, not the stream.
@@ -280,6 +283,7 @@ impl Compositor {
             songs: Arc::default(),
             players: HashMap::new(),
             goals: HashMap::new(),
+            widgets: HashMap::new(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
@@ -320,6 +324,7 @@ impl Compositor {
             self.feeds.clear();
             self.players.clear();
             self.goals.clear();
+            self.widgets.clear();
         }
     }
 
@@ -346,6 +351,7 @@ impl Compositor {
         self.feeds.retain(|id, _| keep.get(id) == Some(&true));
         self.players.retain(|id, _| keep.get(id) == Some(&true));
         self.goals.retain(|id, _| keep.get(id) == Some(&true));
+        self.widgets.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
         // A new message comes in once the previous one has gone away; the same
         // message with new details (its picture arrived) just redraws.
@@ -393,6 +399,7 @@ impl Compositor {
                 self.feeds.remove(&source.id);
                 self.players.remove(&source.id);
                 self.goals.remove(&source.id);
+                self.widgets.remove(&source.id);
                 continue;
             }
             let content = match &source.kind {
@@ -460,6 +467,10 @@ impl Compositor {
                 }
                 SourceKind::Goal(style) => {
                     self.compose_goal(source, style, &mut layers);
+                    continue;
+                }
+                SourceKind::Widget(style) => {
+                    self.compose_widget(source, style, &mut layers);
                     continue;
                 }
             };

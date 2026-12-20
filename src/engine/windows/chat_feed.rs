@@ -471,10 +471,10 @@ fn message_card(
 
 /// The logos already decoded.
 #[derive(Default)]
-struct Logos(Vec<(Platform, Option<Image>)>);
+pub(super) struct Logos(Vec<(Platform, Option<Image>)>);
 
 impl Logos {
-    fn get(&mut self, platform: Platform) -> Option<Image> {
+    pub(super) fn get(&mut self, platform: Platform) -> Option<Image> {
         let copy = |image: &Image| Image {
             width: image.width,
             height: image.height,
@@ -486,6 +486,7 @@ impl Logos {
         let file: &[u8] = match platform {
             Platform::Twitch => include_bytes!("../../../resources/platforms/twitch.png"),
             Platform::YouTube => include_bytes!("../../../resources/platforms/youtube.png"),
+            Platform::Kick => include_bytes!("../../../resources/platforms/kick.png"),
             _ => return None,
         };
         let logo = platform::wic::decode(file).ok();

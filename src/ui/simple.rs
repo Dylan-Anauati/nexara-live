@@ -243,7 +243,7 @@ pub fn setup_body(main: &Entity<MainView>, m: &MainView, mic_menu: AnyElement, m
                             Switch::new("simple-hide")
                                 .small()
                                 .checked(m.config.ui.hide_window)
-                                .on_change(on(main, |m, on: &bool, window, cx| m.set_hide_window(*on, window, cx))),
+                                .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_window(*on, cx))),
                         ),
                     ),
                 cx,

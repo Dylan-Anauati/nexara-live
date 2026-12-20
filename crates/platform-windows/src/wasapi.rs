@@ -7,8 +7,10 @@
 //! Windows 10 2004) it falls back to the default output's loopback.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::CloseHandle;
@@ -270,16 +272,94 @@ fn processes() -> Result<HashMap<u32, Process>> {
     Ok(found)
 }
 
+/// Streams open or opening: what each one captures, what it is doing and since when.
+static OPEN: Mutex<BTreeMap<usize, (String, &'static str, Instant)>> = Mutex::new(BTreeMap::new());
+/// The program is closing: nothing else opens.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+/// Releasing a stream that takes longer than this is written down.
+const SLOW_CLOSE: Duration = Duration::from_millis(500);
+/// One stream opens or closes at a time: the Windows audio service has been
+/// seen to hang when several do it at once or the process dies with them open.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn open_streams() -> MutexGuard<'static, BTreeMap<usize, (String, &'static str, Instant)>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Counts a stream from before it opens until it is released.
+struct Counted(usize);
+
+impl Counted {
+    fn new(what: String) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        open_streams().insert(id, (what, "opening", Instant::now()));
+        Self(id)
+    }
+
+    fn doing(&self, what: &'static str) {
+        if let Some(stream) = open_streams().get_mut(&self.0) {
+            (stream.1, stream.2) = (what, Instant::now());
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        open_streams().remove(&self.0);
+    }
+}
+
+/// With `true`, no stream opens from now on: the program is closing.
+pub fn set_closing(closing: bool) {
+    CLOSING.store(closing, Ordering::SeqCst);
+}
+
+/// The turn to open a stream, unless the program is closing.
+fn turn_to_open() -> Result<MutexGuard<'static, ()>> {
+    let turn = turn();
+    // Looked at with the turn: it may have been long in coming.
+    if CLOSING.load(Ordering::SeqCst) {
+        return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+    }
+    Ok(turn)
+}
+
+/// Waits until every stream is released, at most `limit`. Returns those that
+/// remain and what each one was doing.
+pub fn wait_closed(limit: Duration) -> Vec<String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let open = open_streams();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        if Instant::now() >= deadline {
+            return open
+                .values()
+                .map(|(what, doing, since)| format!("{what}: {doing}, {} ms", since.elapsed().as_millis()))
+                .collect();
+        }
+        drop(open);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A running capture stream. Stops when dropped.
 pub struct Stream {
-    client: IAudioClient,
-    capture: IAudioCaptureClient,
+    client: ManuallyDrop<IAudioClient>,
+    capture: ManuallyDrop<IAudioCaptureClient>,
     device: Option<IMMDevice>,
     id: String,
     /// Captures the output that was the default when it opened, which Windows
     /// does not follow when the user picks another one.
     pinned: bool,
     checked: Instant,
+    counted: Counted,
 }
 
 // SAFETY: WASAPI objects are free-threaded in the multithreaded apartment that
@@ -289,6 +369,8 @@ unsafe impl Send for Stream {}
 impl Stream {
     /// Opens the microphone `id`, or the default one.
     pub fn microphone(id: Option<&str>) -> Result<Self> {
+        let counted = Counted::new("microphone".into());
+        let _turn = turn_to_open()?;
         join_mta();
         let device = match id {
             Some(id) => open_device(id)?,
@@ -296,11 +378,13 @@ impl Stream {
         };
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let id = device_id(&device)?;
-        Self::start(client, 0, Some(device), id, false)
+        Self::start(client, 0, Some(device), id, false, counted)
     }
 
     /// Opens what one process and those it started play.
     pub fn process(pid: u32) -> Result<Self> {
+        let counted = Counted::new(format!("process {pid}"));
+        let _turn = turn_to_open()?;
         join_mta();
         let client = process_loopback(pid, true)?;
         Self::start(
@@ -309,11 +393,14 @@ impl Stream {
             None,
             format!("process {pid}"),
             false,
+            counted,
         )
     }
 
     /// Opens everything the system plays except this process.
     pub fn system() -> Result<Self> {
+        let counted = Counted::new("system".into());
+        let _turn = turn_to_open()?;
         join_mta();
         match process_loopback(unsafe { GetCurrentProcessId() }, false) {
             Ok(client) => Self::start(
@@ -322,6 +409,7 @@ impl Stream {
                 None,
                 SYSTEM_ID.into(),
                 false,
+                counted,
             ),
             Err(e) => {
                 log::warn!("Process loopback unavailable ({e}); capturing the whole output");
@@ -333,6 +421,7 @@ impl Stream {
                     Some(device),
                     SYSTEM_ID.into(),
                     true,
+                    counted,
                 )
             }
         }
@@ -344,6 +433,7 @@ impl Stream {
         device: Option<IMMDevice>,
         id: String,
         pinned: bool,
+        counted: Counted,
     ) -> Result<Self> {
         let block = (CHANNELS * size_of::<f32>()) as u16;
         let format = WAVEFORMATEX {
@@ -362,13 +452,15 @@ impl Stream {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer, 0, &format, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
+            counted.doing("open");
             Ok(Self {
-                client,
-                capture,
+                client: ManuallyDrop::new(client),
+                capture: ManuallyDrop::new(capture),
                 device,
                 id,
                 pinned,
                 checked: Instant::now(),
+                counted,
             })
         }
     }
@@ -434,7 +526,20 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = unsafe { self.client.Stop() };
+        self.counted.doing("waiting to close");
+        let _turn = turn();
+        self.counted.doing("closing");
+        let started = Instant::now();
+        // SAFETY: nothing uses either of them after this; releasing them here
+        // keeps the whole close inside the turn.
+        unsafe {
+            let _ = self.client.Stop();
+            ManuallyDrop::drop(&mut self.capture);
+            ManuallyDrop::drop(&mut self.client);
+        }
+        if started.elapsed() >= SLOW_CLOSE {
+            log::info!("Audio capture {} took {} ms to close", self.id, started.elapsed().as_millis());
+        }
     }
 }
 
@@ -586,6 +691,26 @@ fn process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
 mod tests {
     use super::*;
 
+    /// Opens no device.
+    #[test]
+    fn waits_for_the_streams_to_be_released() {
+        let counted = Counted::new("test".into());
+        counted.doing("open");
+        let left = wait_closed(Duration::from_millis(20));
+        assert!(left.len() == 1 && left[0].starts_with("test: open, "), "{left:?}");
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(counted);
+        });
+        assert!(wait_closed(Duration::from_secs(5)).is_empty());
+        closing.join().unwrap();
+        // Closing, not even the ones already asked for open.
+        set_closing(true);
+        assert!(Stream::process(0).is_err() && Stream::microphone(None).is_err() && Stream::system().is_err());
+        set_closing(false);
+        assert!(wait_closed(Duration::ZERO).is_empty(), "a refused one doesn't count");
+    }
+
     #[test]
     fn default_microphone_is_listed() {
         let Some(default) = default_microphone() else {
@@ -605,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opens the real microphone: it can hang the Windows audio service"]
     fn microphone_delivers_stereo_frames() {
         if default_microphone().is_none() {
             return;
@@ -734,6 +860,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opens the real system audio: it can hang the Windows audio service"]
     fn system_audio_opens_and_reads() {
         let mut stream = Stream::system().expect("open system audio");
         assert_eq!(stream.id(), SYSTEM_ID);

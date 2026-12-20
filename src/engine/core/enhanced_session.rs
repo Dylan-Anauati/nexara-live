@@ -441,6 +441,8 @@ impl Engine {
                     detail: Some(format!("Twitch {}×{}", t.width, t.height)),
                 });
             }
+            let target: u32 = e.tracks.iter().map(|t| t.kbps).sum();
+            let current: u32 = e.tracks.iter().map(|t| t.encoder.bitrate_kbps()).sum();
             if let Some(b) = e.hub.broadcaster.read().as_ref() {
                 for status in b.statuses() {
                     let kbps = status.kbps.load(Ordering::Relaxed);
@@ -451,6 +453,10 @@ impl Engine {
                         kbps,
                         dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
                         total_frames: status.total_frames.load(Ordering::Relaxed),
+                        target_kbps: target + e.config.output.audio_bitrate_kbps,
+                        reduced: b.behind(status.id) || current < target * 95 / 100,
+                        // La calidad más alta es la primera.
+                        qp: e.tracks.first().and_then(|t| t.encoder.qp()),
                     });
                 }
             }
@@ -460,8 +466,7 @@ impl Engine {
                 id,
                 state: Some(DestState::Connecting),
                 kbps: 0,
-                dropped_frames: 0,
-                total_frames: 0,
+                ..DestStats::default()
             });
         }
         stats.enhanced = self.inner.enhanced.state.lock().clone();

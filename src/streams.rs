@@ -2,6 +2,7 @@
 //! (`directos.json`, junto a la configuración). No se envía a ninguna parte.
 
 use crate::config::Config;
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,47 @@ pub struct Chatter {
     pub messages: u64,
 }
 
+/// Un momento apuntado, para encontrarlo al editar.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    /// Segundos desde el principio.
+    pub at: u64,
+    pub name: String,
+}
+
+/// «1:05» o «1:23:45».
+pub fn clock(at: u64) -> String {
+    let (h, min, s) = (at / 3600, at / 60 % 60, at % 60);
+    if h > 0 { format!("{h}:{min:02}:{s:02}") } else { format!("{min}:{s:02}") }
+}
+
+/// «1:23:45 Ace en Oregón», una por línea. Con «0:00» al principio, YouTube las
+/// convierte en capítulos si se pegan en la descripción del vídeo.
+pub fn mark_list(marks: &[Mark]) -> String {
+    let mut marks: Vec<&Mark> = marks.iter().collect();
+    marks.sort_by_key(|m| m.at);
+    let mut out = format!("0:00 {}", tr("Inicio", "Start"));
+    for m in marks {
+        let time = clock(m.at);
+        let name = if m.name.is_empty() { tr("Marca", "Mark") } else { m.name.as_str() };
+        out.push_str(&format!("\n{time} {name}"));
+    }
+    out
+}
+
+/// Lo que aportó una plataforma a un directo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Share {
+    pub messages: u64,
+    pub people: u64,
+    pub followers: u64,
+    pub subs: u64,
+    pub gifts: u64,
+    pub raids: u64,
+    pub money: BTreeMap<String, f64>,
+}
+
 /// Un directo, o la suma de varios (`total`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +70,12 @@ pub struct Stream {
     pub peak: u64,
     /// Y en cada una; aparecen también las que no dicen cuántos hay.
     pub platforms: BTreeMap<String, u64>,
+    /// Suma y número de lecturas en cada una, para su media.
+    pub watched: BTreeMap<String, (u64, u64)>,
+    /// Vistas en total de las que lo dicen (Twitch, no).
+    pub views: BTreeMap<String, u64>,
+    /// Personas distintas que pasaron por el chat, escribieran o no (sólo lo dice Twitch).
+    pub visitors: BTreeMap<String, u64>,
     /// Suma y número de las lecturas de espectadores, para la media.
     pub viewers_sum: u64,
     pub viewers_reads: u64,
@@ -43,6 +91,12 @@ pub struct Stream {
     /// Por moneda: «ARS», «USD», «Bits», «Kicks»…
     pub money: BTreeMap<String, f64>,
     pub clips: u64,
+    /// Los momentos apuntados.
+    pub marks: Vec<Mark>,
+    /// Cómo fue el bitrate en cada destino.
+    pub bitrate: BTreeMap<String, crate::bitrate::Summary>,
+    /// Lo de cada plataforma. Los directos anteriores a la 0.7.0 no lo tienen: ver `split`.
+    pub shares: BTreeMap<String, Share>,
 }
 
 impl Stream {
@@ -62,17 +116,36 @@ impl Stream {
             all += n;
             let best = self.platforms.entry(name.to_string()).or_default();
             *best = n.max(*best);
+            let (sum, reads) = self.watched.entry(name.to_string()).or_default();
+            (*sum, *reads) = (*sum + n, *reads + 1);
         }
         self.peak = self.peak.max(all);
         self.viewers_sum += all;
         self.viewers_reads += 1;
     }
 
+    /// El total que dice una plataforma; nunca baja.
+    pub fn seen(&mut self, platform: &str, views: u64) {
+        if views > 0 {
+            let best = self.views.entry(platform.to_string()).or_default();
+            *best = views.max(*best);
+        }
+    }
+
+    /// Espectadores de media en una plataforma.
+    pub fn average_on(&self, platform: &str) -> Option<u64> {
+        let (sum, reads) = self.watched.get(platform).filter(|(_, reads)| *reads > 0)?;
+        Some((*sum as f64 / *reads as f64).round() as u64)
+    }
+
     pub fn message(&mut self, platform: &str, author: &str, name: &str) {
         self.messages += 1;
+        let share = self.shares.entry(platform.to_string()).or_default();
+        share.messages += 1;
         let chatter = self.chatters.entry(format!("{platform}:{author}")).or_default();
         if chatter.messages == 0 {
             self.people += 1;
+            share.people += 1;
         }
         chatter.name = name.to_string();
         chatter.messages += 1;
@@ -84,10 +157,25 @@ impl Stream {
         }
     }
 
-    /// Los que más escribieron, de más a menos.
-    pub fn top(&self, count: usize) -> Vec<&Chatter> {
-        let mut top: Vec<_> = self.chatters.values().collect();
-        top.sort_by(|a, b| b.messages.cmp(&a.messages).then_with(|| a.name.cmp(&b.name)));
+    /// Lo de cada plataforma. En un directo antiguo, el chat sale de quién escribió,
+    /// si la lista está entera; lo demás no se sabe.
+    pub fn split(&self) -> BTreeMap<String, Share> {
+        let mut shares = self.shares.clone();
+        if shares.is_empty() && self.chatters.len() as u64 == self.people {
+            for (key, chatter) in &self.chatters {
+                let Some((platform, _)) = key.split_once(':') else { continue };
+                let share = shares.entry(platform.to_string()).or_default();
+                share.messages += chatter.messages;
+                share.people += 1;
+            }
+        }
+        shares
+    }
+
+    /// Los que más escribieron, de más a menos, con su plataforma.
+    pub fn top(&self, count: usize) -> Vec<(&str, &Chatter)> {
+        let mut top: Vec<_> = self.chatters.iter().map(|(key, c)| (key.split_once(':').map_or("", |(platform, _)| platform), c)).collect();
+        top.sort_by(|(_, a), (_, b)| b.messages.cmp(&a.messages).then_with(|| a.name.cmp(&b.name)));
         top.truncate(count);
         top
     }
@@ -109,7 +197,7 @@ impl Stream {
     }
 }
 
-/// Suma de varios directos. `people` queda a 0: quien vino a dos contaría doble.
+/// Suma de varios directos. `people` y `visitors` quedan a 0: quien vino a dos contaría doble.
 pub fn total<'a>(streams: impl IntoIterator<Item = &'a Stream>) -> Stream {
     let mut sum = Stream::default();
     for s in streams {
@@ -127,8 +215,26 @@ pub fn total<'a>(streams: impl IntoIterator<Item = &'a Stream>) -> Stream {
             let best = sum.platforms.entry(name.clone()).or_default();
             *best = (*best).max(*n);
         }
+        for (name, (n, reads)) in &s.watched {
+            let all = sum.watched.entry(name.clone()).or_default();
+            *all = (all.0 + n, all.1 + reads);
+        }
+        for (name, n) in &s.views {
+            *sum.views.entry(name.clone()).or_default() += n;
+        }
         for (currency, amount) in &s.money {
             *sum.money.entry(currency.clone()).or_default() += amount;
+        }
+        for (name, share) in s.split() {
+            let all = sum.shares.entry(name).or_default();
+            all.messages += share.messages;
+            all.followers += share.followers;
+            all.subs += share.subs;
+            all.gifts += share.gifts;
+            all.raids += share.raids;
+            for (currency, amount) in share.money {
+                *all.money.entry(currency).or_default() += amount;
+            }
         }
         for (key, c) in &s.chatters {
             let chatter = sum.chatters.entry(key.clone()).or_default();
@@ -182,12 +288,22 @@ mod tests {
         a.viewers(&[("Twitch", Some(4)), ("Kick", Some(8))]);
         assert_eq!((a.peak, a.average()), (15, Some(14)));
         assert_eq!(a.platforms, BTreeMap::from([("Twitch".into(), 10), ("Kick".into(), 8)]));
+        assert_eq!((a.average_on("Twitch"), a.average_on("YouTube")), (Some(7), None));
+        (a.seen("Kick", 0), a.seen("YouTube", 40), a.seen("YouTube", 35));
+        assert_eq!(a.views, BTreeMap::from([("YouTube".into(), 40)]));
         for (who, name) in [("ana", "Ana"), ("luis", "Luis"), ("ana", "Ana")] {
             a.message("Twitch", who, name);
         }
         a.message("Kick", "ana", "Ana");
         assert_eq!((a.messages, a.people), (4, 3));
-        assert_eq!(a.top(1)[0].messages, 2);
+        assert_eq!(a.top(1)[0].1.messages, 2);
+        let chat = |s: &Stream, name: &str| s.split().get(name).map(|s| (s.messages, s.people));
+        assert_eq!((chat(&a, "Twitch"), chat(&a, "Kick"), chat(&a, "YouTube")), (Some((3, 2)), Some((1, 1)), None));
+        let mut old = a.clone();
+        old.shares.clear();
+        assert_eq!(old.split(), a.split(), "un directo antiguo lo saca de quién escribió");
+        old.people += 1;
+        assert!(old.split().is_empty(), "con la lista recortada no se inventa");
         a.paid(1500., "ARS");
         a.paid(500., "ARS");
         a.paid(f64::NAN, "ARS");
@@ -195,10 +311,20 @@ mod tests {
 
         let mut b = Stream { started: 2, secs: 60, peak: 40, followers: 2, ..Stream::default() };
         b.message("Twitch", "ana", "Ana");
+        b.seen("YouTube", 2);
         let year = total([&a, &b]);
+        assert_eq!((year.views["YouTube"], year.average_on("Twitch")), (42, Some(7)));
         assert_eq!((year.secs, year.peak, year.messages, year.followers), (3660, 40, 5, 2));
-        assert_eq!(year.top(1)[0], &Chatter { name: "Ana".into(), messages: 3 });
+        assert_eq!(chat(&year, "Twitch"), Some((4, 0)), "las personas no se suman");
+        assert_eq!(year.top(1)[0], ("Twitch", &Chatter { name: "Ana".into(), messages: 3 }));
         assert_eq!(year.money, BTreeMap::from([("ARS".into(), 2000.), ("USD".into(), 3.5)]));
+    }
+
+    #[test]
+    fn marks_can_be_pasted_as_chapters() {
+        let mark = |at, name: &str| Mark { at, name: name.into() };
+        let list = mark_list(&[mark(5025, "Ace en Oregón"), mark(65, "")]);
+        assert_eq!(list, "0:00 Inicio\n1:05 Marca\n1:23:45 Ace en Oregón");
     }
 
     #[test]
@@ -210,7 +336,7 @@ mod tests {
         s.message("Kick", "149", "149");
         let kept = s.trimmed();
         assert_eq!((kept.chatters.len(), kept.people, kept.messages), (MAX_CHATTERS, 150, 151));
-        assert_eq!(kept.top(1)[0].name, "149");
+        assert_eq!(kept.top(1)[0].1.name, "149");
     }
 
     #[test]

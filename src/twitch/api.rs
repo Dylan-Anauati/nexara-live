@@ -21,7 +21,10 @@ pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:
     moderator:manage:announcements moderator:manage:shoutouts channel:manage:raids \
     channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers \
     clips:edit channel:read:ads channel:manage:ads channel:manage:redemptions channel:manage:polls \
-    channel:manage:predictions";
+    channel:manage:predictions moderator:read:chatters";
+
+/// Para contar a quienes pasan por el directo. Sin él funciona todo lo demás.
+pub const READ_CHATTERS: &str = "moderator:read:chatters";
 
 /// Permisos de `SCOPES` que no concede el token.
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
@@ -31,6 +34,26 @@ pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
 /// Un 401 por falta de permisos no es un token caducado: renovar no lo arregla.
 fn missing_scope(resp: &Response) -> bool {
     resp.status == 401 && resp.error_message().to_lowercase().contains("scope")
+}
+
+/// Una página de quienes están en el chat y por dónde sigue.
+fn read_chatters(resp: &Response) -> Result<(Vec<String>, Option<String>)> {
+    #[derive(Deserialize)]
+    struct Item {
+        user_login: String,
+    }
+    #[derive(Default, Deserialize)]
+    struct Pagination {
+        cursor: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        data: Vec<Item>,
+        #[serde(default)]
+        pagination: Pagination,
+    }
+    let page: Page = resp.json()?;
+    Ok((page.data.into_iter().map(|c| c.user_login).collect(), page.pagination.cursor.filter(|c| !c.is_empty())))
 }
 
 /// La sesión ya no es válida (revocada o refresh token caducado): hay que volver a conectar.
@@ -323,17 +346,38 @@ impl Client {
         Ok(data.data.first().map(|s| s.viewer_count))
     }
 
-    /// Los seguidores más recientes.
-    pub fn followers(&self, broadcaster_id: &str) -> Result<Vec<Follower>> {
+    /// Los usuarios (`login`) conectados ahora al chat, escriban o no.
+    pub fn chatters(&self, broadcaster_id: &str) -> Result<Vec<String>> {
+        let id = http::encode(broadcaster_id);
+        let mut logins = Vec::new();
+        let mut after = String::new();
+        // De mil en mil; el tope es por no pasarse del límite de consultas.
+        for _ in 0..20 {
+            let path = format!("/chat/chatters?broadcaster_id={id}&moderator_id={id}&first=1000{after}");
+            let (page, cursor) = read_chatters(&self.helix("GET", &path, None)?)?;
+            logins.extend(page);
+            let Some(cursor) = cursor else { break };
+            after = format!("&after={}", http::encode(&cursor));
+        }
+        Ok(logins)
+    }
+
+    /// Los seguidores más recientes y cuántos hay en total.
+    pub fn followers(&self, broadcaster_id: &str) -> Result<(Vec<Follower>, u64)> {
         #[derive(Deserialize)]
         struct Item {
             user_id: String,
             user_name: String,
             followed_at: String,
         }
+        #[derive(Deserialize)]
+        struct Page {
+            data: Vec<Item>,
+            total: u64,
+        }
         let path = format!("/channels/followers?broadcaster_id={}&first=100", http::encode(broadcaster_id));
-        let data: Data<Item> = self.helix("GET", &path, None)?.json()?;
-        Ok(data.data.into_iter().map(|f| Follower { id: f.user_id, name: f.user_name, at: f.followed_at }).collect())
+        let page: Page = self.helix("GET", &path, None)?.json()?;
+        Ok((page.data.into_iter().map(|f| Follower { id: f.user_id, name: f.user_name, at: f.followed_at }).collect(), page.total))
     }
 
     pub fn channel(&self, broadcaster_id: &str) -> Result<ChannelInfo> {
@@ -576,6 +620,15 @@ mod tests {
         assert!(parse_tags("c++").is_err());
         assert!(parse_tags(&"a".repeat(26)).is_err());
         assert!(parse_tags("a b c d e f g h i j k").is_err());
+    }
+
+    #[test]
+    fn chatters_json() {
+        let read = |body: &str| read_chatters(&Response { status: 200, body: body.into() }).unwrap();
+        let one = r#"{"data":[{"user_id":"1","user_login":"ana","user_name":"Ana"}],"pagination":{"cursor":"abc"},"total":2}"#;
+        assert_eq!(read(one), (vec!["ana".to_string()], Some("abc".to_string())));
+        assert_eq!(read(r#"{"data":[],"pagination":{},"total":0}"#), (vec![], None));
+        assert!(SCOPES.split_whitespace().any(|s| s == READ_CHATTERS));
     }
 
     #[test]

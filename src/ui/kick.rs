@@ -13,6 +13,7 @@ use std::time::Duration;
 const TYPING: Duration = Duration::from_millis(900);
 
 pub struct Kick {
+    main: WeakEntity<super::main_view::MainView>,
     chat: Entity<Chat>,
     activity: Entity<Activity>,
     /// Canal que se sigue; vacío, ninguno.
@@ -24,8 +25,8 @@ pub struct Kick {
 }
 
 impl Kick {
-    pub fn new(chat: Entity<Chat>, activity: Entity<Activity>) -> Self {
-        Self { chat, activity, channel: String::new(), status: Status::Connecting, handle: None, task: None }
+    pub fn new(main: WeakEntity<super::main_view::MainView>, chat: Entity<Chat>, activity: Entity<Activity>) -> Self {
+        Self { main, chat, activity, channel: String::new(), status: Status::Connecting, handle: None, task: None }
     }
 
     /// Sigue el canal `text` (vacío: ninguno). `typing`: puede que falten letras.
@@ -95,6 +96,10 @@ impl Kick {
                 Event::Cleared => {
                     self.delete(&mut lines, |_| true, cx);
                     lines.push(Line::Notice(tr("Un moderador ha vaciado el chat de Kick", "A moderator cleared the Kick chat").into()));
+                    continue;
+                }
+                Event::FollowerTotal(total) => {
+                    self.main.update(cx, |m, cx| m.set_follower_total(Platform::Kick, total, cx)).ok();
                     continue;
                 }
                 Event::Followers(new) => {

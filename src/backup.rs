@@ -71,6 +71,7 @@ fn without_accounts(config: &Config) -> Config {
     config.donations.code.clear();
     config.donations.seen = None;
     config.control.key.clear();
+    config.phone.key.clear();
     config
 }
 
@@ -90,6 +91,8 @@ fn keep_accounts(config: &mut Config, here: &Config) {
     (config.donations.code, config.donations.seen) = (here.donations.code.clone(), here.donations.seen);
     config.control.key = here.control.key.clone();
     config.control.enabled &= !config.control.key.is_empty();
+    config.phone.key = here.phone.key.clone();
+    config.phone.enabled &= !config.phone.key.is_empty();
     config.last_version = here.last_version.clone();
     if !Path::new(&config.output.record_dir).is_dir() {
         config.output.record_dir = here.output.record_dir.clone();

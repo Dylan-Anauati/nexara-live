@@ -1,6 +1,6 @@
 [package]
 name = "midulive"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -49,10 +49,12 @@ rustix = { version = "1", features = ["event", "fs"] }
 [target.'cfg(windows)'.dependencies]
 platform_windows = { package = "midulive-platform-windows", path = "crates/platform-windows" }
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["gif"] }
+qrcodegen = "1.8"
+whisper = { package = "nexara-whisper", path = "crates/whisper" }
 
 [workspace]
-members = ["crates/platform", "crates/platform-windows"]
+members = ["crates/platform", "crates/platform-windows", "crates/whisper"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):

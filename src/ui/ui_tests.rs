@@ -9,6 +9,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext,
 
 mod canvases;
 mod editing;
+mod show;
 mod bench;
 
 /// Fuerza layout, prepaint y paint de un frame completo (detecta pánicos de render).
@@ -869,7 +870,7 @@ fn status_bar_numbers_keep_their_width(cx: &mut TestAppContext) {
     let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
     let mut layout = |cpu: f32, mem: f32, gpu: f32, fps: f32| {
         main.update(&mut vcx, |m, cx| {
-            m.stats.cpu_percent = cpu;
+            m.stats.pc_cpu_percent = cpu;
             m.stats.mem_mb = mem;
             m.stats.gpu.utilization = Some(gpu);
             m.stats.render_fps = fps;
@@ -879,7 +880,7 @@ fn status_bar_numbers_keep_their_width(cx: &mut TestAppContext) {
         ["fps-status", "gpu-status"].map(|selector| vcx.debug_bounds(selector).expect(selector))
     };
     let narrow = layout(1.1, 9., 1., 1.);
-    let wide = layout(188.8, 8888., 100., 60.);
+    let wide = layout(100., 8888., 100., 60.);
     assert_eq!(narrow, wide);
     main.update(&mut vcx, |m, _| m.engine.shutdown());
 }

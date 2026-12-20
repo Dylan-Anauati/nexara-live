@@ -61,12 +61,25 @@ Once reconnected with the new permissions, **Polls, rewards…** (Controls) open
 - The **Chat** source shows the latest Twitch and/or YouTube messages on the canvas, in one of several styles (bubbles, panel, transparent, light) with adjustable text, colors and spacing. Without a live chat, the preview shows sample messages that never go out on stream.
 - Messages removed by moderators disappear from the canvas too.
 
+## Live extras (Windows)
+
+Settings → Live:
+
+- **Phone control**: scan the QR code with a phone on the same Wi-Fi to get a page with scenes, mic, marks, clips and sounds. Off by default. The page is only served to addresses in your local network, and the code carries a key: don't show it on stream. **Change the code** locks out earlier phones.
+- **Chat sounds**: `!name` plays a sound, with an image or GIF if the scene has the **Sound GIFs** source. Each can cost bot points or be limited to mods and VIPs. They can also be a channel point reward or a shortcut.
+- **Marks**: the **Mark this moment** button, a shortcut or `!marca name` (mods) saves the time, minus a few seconds. Stream marks appear in its summary, ready to paste as YouTube chapters; recording marks go to a text file next to the video. On Twitch it also creates a stream marker.
+- **Raids**: change to a scene and back, greet in chat and give the official Twitch shoutout. Each part is separate, with a minimum of viewers.
+- **Automatic clips**: when you shout or the chat speeds up, it saves the replay, creates a Twitch clip, or both.
+- **Automatic captions**: the **Captions** source writes what you say. Speech recognition (whisper.cpp) runs on your PC; the model is downloaded once, 59 or 190 MB.
+
+Sources → + → Animations adds the **prize wheel**, **stream boss**, **leaderboard**, **Twitch vote**, **end credits**, **captions** and **sound GIFs**.
+
 ## Effects and sources
 
 - **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
 - **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Its sound goes to the stream and the recordings; turn it off per source (Windows).
-- **Goal**: a bar that fills with followers, subs or donations.
+- **Goal**: a bar that fills with your channel's total followers (live), new followers, subs or donations.
 - **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General. Windows can't keep its notifications out of a capture, so there the same row opens the Do not disturb settings: turn it on before you go live.
 
 ## Recording
@@ -76,6 +89,7 @@ Once reconnected with the new permissions, **Polls, rewards…** (Controls) open
 ## Staying live
 
 - **Adaptive bitrate**: if your upload can't keep up, the bitrate drops until the network recovers, then climbs back. A single slow destination drops frames without hurting the others.
+- **Bitrate watch**: the bitrate naturally falls when the picture is calm. If it falls because of the connection, missing frames or the encoder, a notice says so, and the stream summary shows the average, the lowest point and the cause for each destination. The log keeps one line per minute.
 - Cameras, microphones, screen and system audio captures reopen by themselves if macOS stops them or a device is unplugged. A lost encoder session is recreated without cutting the stream.
 - **Pre-flight checks** warn about a muted or silent mic, a black source or a destination without a key.
 - **Controls → Resync audio and video** flushes the send queues and restarts from a keyframe.

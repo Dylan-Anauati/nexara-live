@@ -495,6 +495,15 @@ impl YouTube {
                     self.status = status;
                 }
                 Event::Viewers(viewers) => self.set_viewers(viewers, cx),
+                Event::SubscriberTotal(total) => {
+                    self.main.update(cx, |m, cx| m.set_follower_total(Platform::YouTube, total, cx)).ok();
+                }
+                Event::Views(views) => {
+                    if let Some(main) = self.main.upgrade() {
+                        let streams = main.read(cx).streams.clone();
+                        streams.update(cx, |s, _| s.seen("YouTube", views));
+                    }
+                }
                 Event::Message(message) => {
                     entries.extend(message.amount.as_ref().map(|amount| activity::Entry {
                         platform: Platform::YouTube,

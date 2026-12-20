@@ -28,11 +28,12 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{AnimationSettings, AppVolume, 
-    Canvas, Config, Countdown, CountdownState, Formats, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, MicEffects, MouseAction, MouseBinding, Platform,
+    Canvas, Config, Countdown, CountdownState, Formats, CountdownStyle, Crop, Destination, DockPanel, Feed, FloatingPanel, GoalKind, MicEffects, MouseAction, MouseBinding, Platform,
     Rect, SavedBounds, Scene, Source,
     FRAME_RATES, STINGER_CUTS, SourceKind, Stinger, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
 use crate::control::{self, Order};
+use crate::widgets::{Stage, WidgetKind};
 use crate::engine::compositor;
 use crate::engine::devices::{self, DeviceInfo, ShareableContent};
 use crate::engine::enhanced::EnhancedState;
@@ -206,6 +207,11 @@ pub struct MainView {
     pub streams: Entity<super::streams::Streams>,
     /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
     pub values: super::bot::Values,
+    pub show: Entity<super::show::Show>,
+    /// Lo que enseñan las animaciones.
+    stage: Stage,
+    phone: Option<crate::phone::Server>,
+    pub phone_error: Option<String>,
     pub twitch_live: Entity<super::twitch_live::TwitchLive>,
     /// Modo estudio: la escena que sale, tal como estaba al pasarla al directo.
     pub on_air: Option<Scene>,
@@ -320,7 +326,7 @@ impl MainView {
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone(), activity.clone()));
         let twitch_live = cx.new(|cx| super::twitch_live::TwitchLive::new(weak.clone(), activity.clone(), cx));
         let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone(), activity.clone()));
-        let kick = cx.new(|_| Kick::new(chat.clone(), activity.clone()));
+        let kick = cx.new(|_| Kick::new(weak.clone(), chat.clone(), activity.clone()));
         let kick_account = cx.new(|_| KickAccount::new(weak.clone()));
         let tips = cx.new(|_| Tips::new(activity.clone()));
         let donations = cx.new(|_| super::donations::Donations::new(weak.clone(), activity.clone()));
@@ -340,6 +346,7 @@ impl MainView {
         .detach();
         let bot = cx.new(|cx| super::bot::Bot::new(weak.clone(), chat.clone(), &activity, cx));
         let streams = cx.new(|cx| super::streams::Streams::new(weak.clone(), &chat, &activity, cx));
+        let show = cx.new(|cx| super::show::Show::new(weak.clone(), &chat, &activity, cx));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -384,6 +391,10 @@ impl MainView {
             bot,
             streams,
             values: Default::default(),
+            show,
+            stage: Stage::default(),
+            phone: None,
+            phone_error: None,
             on_air: None,
             control: None,
             control_tx,
@@ -412,6 +423,7 @@ impl MainView {
         this.sync_app_sliders(cx);
         this.apply_mouse_buttons(cx);
         this.apply_control();
+        this.apply_phone();
         if this.config.ui.simple {
             this.refresh_devices(cx);
         }
@@ -436,9 +448,15 @@ impl MainView {
     }
 
     /// Saca la ventana de las capturas de pantalla, o la devuelve.
-    pub fn set_hide_window(&mut self, on: bool, window: &Window, cx: &mut Context<Self>) {
+    pub fn set_hide_window(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.ui.hide_window = on;
-        exclude_from_capture(window, on);
+        // Todas las de la app, no sólo aquella donde se pulsa; y cuando ésta ya
+        // se pueda tocar.
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| exclude_from_capture(window, on));
+            }
+        });
         self.settings_changed(cx);
     }
 
@@ -1000,7 +1018,9 @@ impl MainView {
             for source in &mut scene.sources {
                 match &mut source.kind {
                     SourceKind::Text { text, .. } => *text = self.values.fill(text),
+                    SourceKind::Goal(style) if style.counts == GoalKind::Total => self.config.count_goal(style),
                     SourceKind::Goal(style) => style.now = self.values.goal(style),
+                    SourceKind::Widget(style) => style.live = self.stage.live(style, &self.config.show.boss),
                     _ => {}
                 }
             }
@@ -1056,6 +1076,55 @@ impl MainView {
         self.on_air.as_ref().is_some_and(|s| s != self.config.active_scene())
     }
 
+    /// Las animaciones de la escena activa y de la que sale.
+    fn shown_widgets(&self) -> impl Iterator<Item = WidgetKind> + '_ {
+        let scenes = std::iter::once(self.config.active_scene()).chain(&self.on_air);
+        let canvases = [Canvas::Main, Canvas::Vertical];
+        scenes.flat_map(|s| &s.sources).filter(move |s| canvases.iter().any(|c| s.layout(*c).visible)).filter_map(|s| match &s.kind {
+            SourceKind::Widget(style) => Some(style.kind),
+            _ => None,
+        })
+    }
+
+    pub fn shows_widget(&self, kind: WidgetKind) -> bool {
+        self.shown_widgets().any(|k| k == kind)
+    }
+
+    /// ¿La hay en alguna escena?
+    pub fn has_widget(&self, kind: WidgetKind) -> bool {
+        self.config.scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(&s.kind, SourceKind::Widget(w) if w.kind == kind))
+    }
+
+    /// Lo que enseña ahora la animación de ese tipo.
+    #[cfg(test)]
+    pub fn test_widget(&self, kind: WidgetKind) -> Option<crate::widgets::Live> {
+        self.config.active_scene().sources.iter().find_map(|s| match &s.kind {
+            SourceKind::Widget(style) if style.kind == kind => Some(self.stage.live(style, &self.config.show.boss)),
+            _ => None,
+        })
+    }
+
+    /// Datos nuevos para las animaciones.
+    pub fn set_stage(&mut self, stage: Stage, cx: &mut Context<Self>) {
+        if self.stage == stage {
+            return;
+        }
+        self.stage = stage;
+        if self.shown_widgets().next().is_some() {
+            self.show_scene();
+            cx.notify();
+        }
+    }
+
+    /// El jefe ha cambiado: se guarda y se repinta.
+    pub fn boss_changed(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        if self.shows_widget(WidgetKind::Boss) {
+            self.show_scene();
+            cx.notify();
+        }
+    }
+
     pub fn set_values(&mut self, values: super::bot::Values, cx: &mut Context<Self>) {
         self.values = values;
         let shown = |s: &Source| match &s.kind {
@@ -1067,6 +1136,19 @@ impl MainView {
             self.show_scene();
         }
         cx.notify();
+    }
+
+    /// El total de seguidores que dice una plataforma, para las metas que lo enseñan.
+    pub fn set_follower_total(&mut self, platform: Platform, total: u64, cx: &mut Context<Self>) {
+        if self.config.follower_totals.insert(platform.label().to_string(), total) == Some(total) {
+            return;
+        }
+        self.dirty = true;
+        let shown = |s: &Source| matches!(&s.kind, SourceKind::Goal(style) if style.counts == GoalKind::Total);
+        if self.config.active_scene().sources.iter().chain(self.on_air.iter().flat_map(|s| &s.sources)).any(shown) {
+            self.show_scene();
+            cx.notify();
+        }
     }
 
     /// Suma lo que llega a las metas que siguen de un directo a otro. No es una
@@ -1450,12 +1532,21 @@ impl MainView {
             MouseAction::SaveReplay => self.save_replay(cx),
             MouseAction::TwitchClip => self.twitch_live.clone().update(cx, |t, cx| t.clip(cx)),
             MouseAction::GoOnAir => self.go_on_air(cx),
+            MouseAction::Marker => self.show_later(cx, |s, cx| s.mark("", false, cx)),
+            MouseAction::SpinWheel => self.show_later(cx, |s, cx| s.spin(cx)),
+            MouseAction::Sound(id) => self.show_later(cx, move |s, cx| s.play_sound(id, cx)),
             MouseAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
                     self.show_chat_highlight(None, cx);
                 }
             }
         }
+    }
+
+    /// `Show` lee esta vista: se espera a que termine lo que esté haciendo.
+    fn show_later(&self, cx: &mut Context<Self>, run: impl FnOnce(&mut super::show::Show, &mut Context<super::show::Show>) + 'static) {
+        let show = self.show.clone();
+        cx.defer(move |cx| show.update(cx, run));
     }
 
     /// Pulsación de un botón extra del ratón (llega del hilo del event tap).
@@ -1654,6 +1745,15 @@ impl MainView {
         let result = edit(&mut view);
         source.apply_view(canvas, view);
         Some(result)
+    }
+
+    /// El ojo de la lista: la oculta o la muestra en los dos lienzos a la vez.
+    pub fn toggle_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        let vertical = self.config.vertical.enabled;
+        if let Some(source) = self.source_mut(id) {
+            source.toggle_visible(vertical);
+            self.scene_changed(cx);
+        }
     }
 
     /// Vuelve a abrir la captura de una fuente (p. ej. recargar una página web).
@@ -2178,6 +2278,44 @@ impl MainView {
         self.settings_changed(cx);
     }
 
+    /// Enciende, apaga o reinicia la página del celular según los ajustes.
+    fn apply_phone(&mut self) {
+        // Suelta el puerto antes de volver a pedirlo.
+        self.phone = None;
+        self.phone_error = None;
+        let settings = &self.config.phone;
+        if !settings.enabled || settings.key.is_empty() {
+            return;
+        }
+        match crate::phone::Server::start(settings.port, settings.key.clone(), self.control_tx.clone()) {
+            Ok(server) => self.phone = Some(server),
+            Err(e) => {
+                log::warn!("Celular: no se pudo abrir el puerto {}: {e}", settings.port);
+                self.phone_error = Some(trf!(
+                    "No se pudo activar: otro programa usa el puerto {}.",
+                    "Couldn't turn it on: another program uses port {}.",
+                    settings.port
+                ));
+            }
+        }
+    }
+
+    pub fn set_phone(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.phone.enabled = on;
+        if on && self.config.phone.key.is_empty() {
+            self.config.phone.key = crate::phone::key().unwrap_or_default();
+        }
+        self.apply_phone();
+        self.settings_changed(cx);
+    }
+
+    /// Un código nuevo: los celulares de antes dejan de entrar.
+    pub fn renew_phone(&mut self, cx: &mut Context<Self>) {
+        self.config.phone.key = crate::phone::key().unwrap_or_default();
+        self.apply_phone();
+        self.settings_changed(cx);
+    }
+
     /// Cumple una orden de fuera y contesta cómo queda todo; `None` si no puede.
     pub(super) fn run_order(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         match order {
@@ -2193,6 +2331,27 @@ impl MainView {
             Order::Countdowns => self.run_mouse_action(MouseAction::ToggleCountdowns, cx),
             Order::Replay => self.run_mouse_action(MouseAction::SaveReplay, cx),
             Order::TwitchClip => self.run_mouse_action(MouseAction::TwitchClip, cx),
+            Order::Marker => {
+                if !self.engine.is_streaming() && !self.engine.is_recording() {
+                    return None;
+                }
+                self.run_mouse_action(MouseAction::Marker, cx);
+            }
+            Order::Wheel => {
+                if !self.shows_widget(WidgetKind::Wheel) {
+                    return None;
+                }
+                self.run_mouse_action(MouseAction::SpinWheel, cx);
+            }
+            Order::Effect(name) => {
+                let id = self.config.show.sounds.iter().find(|s| s.name == name.to_lowercase())?.id;
+                self.run_mouse_action(MouseAction::Sound(id), cx);
+            }
+            Order::GoLive => {
+                if !self.engine.is_streaming() {
+                    self.start_stream(window, cx);
+                }
+            }
             Order::Record(on) => {
                 if on != self.engine.is_recording() {
                     self.toggle_record(window, cx);
@@ -2212,6 +2371,14 @@ impl MainView {
                 "directo": self.engine.is_streaming(),
                 "grabando": self.engine.is_recording(),
                 "micro": self.config.audio.mic_enabled && !self.config.audio.mic_muted,
+                "sonido": self.config.audio.system_enabled && !self.config.audio.system_muted,
+                "segundos": self.engine.live_secs(),
+                "escenas": self.config.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                "efectos": self.config.show.sounds.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                "ruleta": self.shows_widget(WidgetKind::Wheel),
+                "clip": self.engine.is_streaming() && self.twitch_live.read(cx).is_ready(),
+                "repeticion": self.engine.replay_ready(),
+                "idioma": if crate::i18n::is_english() { "en" } else { "es" },
             })
             .to_string(),
         )
@@ -2335,9 +2502,15 @@ fn chat_panel_visible(main: &Entity<MainView>, cx: &App) -> bool {
     m.config.ui.twitch_panel && m.has_chat_accounts() && !m.side_panels(cx).is_empty()
 }
 
-/// Sólo la ventana principal: las páginas del navegador también son ventanas
+// Las ventanas que han recibido la opción, para los tests.
+#[cfg(test)]
+thread_local!(pub(super) static EXCLUDED: std::cell::RefCell<Vec<(gpui_kit::WindowId, bool)>> = const { std::cell::RefCell::new(Vec::new()) });
+
+/// Sólo las ventanas de la app: las páginas del navegador también son ventanas
 /// del proceso y tienen que poder capturarse.
 pub(super) fn exclude_from_capture(window: &Window, on: bool) {
+    #[cfg(test)]
+    EXCLUDED.with_borrow_mut(|all| all.push((window.window_handle().window_id(), on)));
     #[cfg(windows)]
     if let Some(hwnd) = native_window(window) {
         ::platform::process::exclude_from_capture(hwnd, on);
@@ -4479,7 +4652,16 @@ fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: 
         )
 }
 
-fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool) -> PopupMenu {
+fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool, on_canvases: Option<(bool, bool)>) -> PopupMenu {
+    let show_on = |label, canvas, shown: bool| {
+        menu_item(main, label, move |m, _, cx| {
+            if let Some(source) = m.source_mut(id) {
+                source.set_visible(canvas, !shown);
+                m.scene_changed(cx);
+            }
+        })
+        .checked(shown)
+    };
     menu.item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
         .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
         .separator()
@@ -4487,6 +4669,12 @@ fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste:
             m.focus_source(id, cx);
             dialogs::edit_source(m, id, window, cx);
         }))
+        .when_some(on_canvases, |menu, (horizontal, vertical)| {
+            menu.separator()
+                .item(show_on(tr("Se ve en horizontal", "Shown in horizontal"), Canvas::Main, horizontal))
+                .item(show_on(tr("Se ve en vertical", "Shown in vertical"), Canvas::Vertical, vertical))
+                .separator()
+        })
         .item(
             menu_item(main, tr("Eliminar", "Delete"), move |m, _, cx| {
                 m.focus_source(id, cx);
@@ -4605,6 +4793,18 @@ fn relayout_countdown(source: &mut Source, before: &Countdown, after: &Countdown
     true
 }
 
+fn widget_icon(kind: WidgetKind) -> Icon {
+    match kind {
+        WidgetKind::Wheel => AppIcon::RotateCcw.icon(),
+        WidgetKind::Boss => AppIcon::Flame.icon(),
+        WidgetKind::Leaders => AppIcon::Star.icon(),
+        WidgetKind::Vote => AppIcon::BadgeCheck.icon(),
+        WidgetKind::Credits => AppIcon::Clapperboard.icon(),
+        WidgetKind::Captions => AppIcon::Type.icon(),
+        WidgetKind::Reaction => AppIcon::Film.icon(),
+    }
+}
+
 fn source_icon(kind: &SourceKind) -> Icon {
     match kind {
         SourceKind::Display { .. } => AppIcon::Monitor.icon(),
@@ -4622,6 +4822,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
         SourceKind::NowPlaying(_) => Icon::default().path("midulive/music.svg"),
         SourceKind::Goal(_) => AppIcon::Target.icon(),
+        SourceKind::Widget(style) => widget_icon(style.kind),
     }
 }
 
@@ -4693,7 +4894,7 @@ impl Dock {
         let has_selection = m.selected.is_some();
         let weak = main.downgrade();
         let add = Button::new("source-add").ghost().xsmall().icon(IconName::Plus).tooltip(tr("Añadir fuente", "Add source")).dropdown_menu(
-            move |menu, _, _| {
+            move |menu, window, cx| {
                 let item = |label: &'static str, icon: Icon, kind: dialogs::NewSource| {
                     let weak = weak.clone();
                     PopupMenuItem::new(label).icon(icon.mr_1()).on_click(move |_, window, cx| {
@@ -4716,7 +4917,27 @@ impl Dock {
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
                     .when(cfg!(windows), |menu| {
-                        menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal))
+                        menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal)).submenu_with_icon(
+                            Some(AppIcon::Sparkles.icon().mr_1()),
+                            tr("Animaciones", "Animations"),
+                            window,
+                            cx,
+                            {
+                                let weak = weak.clone();
+                                move |menu, _, _| {
+                                    WidgetKind::ALL.into_iter().fold(menu, |menu, kind| {
+                                        let weak = weak.clone();
+                                        menu.item(PopupMenuItem::new(kind.label()).icon(widget_icon(kind).mr_1()).on_click(move |_, window, cx| {
+                                            if let Some(main) = weak.upgrade() {
+                                                in_main_window(&main, window, cx, |m, window, cx| {
+                                                    dialogs::add_source(m, dialogs::NewSource::Widget(kind), window, cx)
+                                                });
+                                            }
+                                        }))
+                                    })
+                                }
+                            },
+                        )
                     })
                     .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
@@ -4756,6 +4977,9 @@ impl Dock {
             let id = source.id;
             let selected = m.selected == Some(id);
             let visible = source.layout(editing).visible;
+            // Con los dos lienzos, dónde se ve: `(horizontal, vertical)`.
+            let on_canvases = m.config.vertical.enabled.then(|| (source.visible, source.layout(Canvas::Vertical).visible));
+            let shown = on_canvases.map_or(visible, |(main, vertical)| main || vertical);
             let dim = if visible { theme.foreground } else { theme.muted_foreground };
             let countdown = match &source.kind {
                 SourceKind::Countdown(c) => Some((c.is_running(now), c.state == CountdownState::Stopped)),
@@ -4830,17 +5054,18 @@ impl Dock {
                     Button::new(("source-eye", ix))
                         .ghost()
                         .xsmall()
-                        .icon(if visible { IconName::Eye } else { IconName::EyeOff })
-                        .tooltip(if visible { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") })
-                        .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                            if m.edit_source(id, |s| s.visible = !s.visible).is_some() {
-                                m.scene_changed(cx);
-                            }
-                        })),
+                        .icon(if shown { IconName::Eye } else { IconName::EyeOff })
+                        .tooltip(match on_canvases {
+                            Some((true, false)) => tr("Ocultar (solo se ve en horizontal)", "Hide (only shown in horizontal)"),
+                            Some((false, true)) => tr("Ocultar (solo se ve en vertical)", "Hide (only shown in vertical)"),
+                            _ if shown => tr("Ocultar", "Hide"),
+                            _ => tr("Mostrar", "Show"),
+                        })
+                        .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.toggle_source(id, cx))),
                 )
                 .context_menu({
                     let weak = main.downgrade();
-                    move |menu, _, _| source_menu(menu, &weak, id, can_paste)
+                    move |menu, _, _| source_menu(menu, &weak, id, can_paste, on_canvases)
                 })
         });
         let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
@@ -5600,6 +5825,30 @@ impl Dock {
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.save_replay(cx)));
                 body.child(div().w_full().debug_selector(|| "save-replay".into()).child(replay))
             })
+            .when(streaming || recording, |body| {
+                let mark = Button::new("mark-now")
+                    .w_full()
+                    .small()
+                    .outline()
+                    .icon(AppIcon::Star.icon())
+                    .label(tr("Marcar este momento", "Mark this moment"))
+                    .tooltip(tr(
+                        "Guarda el minuto, para encontrarlo al editar. También con un atajo: Ajustes → General",
+                        "Saves the time so you can find it when editing. Also with a shortcut: Settings → General",
+                    ))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::Marker, cx)));
+                body.child(div().w_full().debug_selector(|| "mark-now".into()).child(mark))
+            })
+            .when(m.shows_widget(WidgetKind::Wheel), |body| {
+                let spin = Button::new("spin-now")
+                    .w_full()
+                    .small()
+                    .outline()
+                    .icon(AppIcon::RotateCcw.icon())
+                    .label(tr("Girar la ruleta", "Spin the wheel"))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::SpinWheel, cx)));
+                body.child(div().w_full().debug_selector(|| "spin-now".into()).child(spin))
+            })
             .when(cfg!(windows) && !simple, |body| {
                 let on_now = m.engine.has_virtual_camera();
                 let camera = Button::new("virtual-camera")
@@ -5849,8 +6098,22 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         })
         .child(fps_status(main, cx))
         .child(super::gpu::status_item(main, cx))
-        .child(item(Some(Icon::new(IconName::Cpu)), steady(format!("{:.1} %", s.cpu_percent), "000.0 %"), muted))
-        .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted))
+        .child({
+            let tip = trf!(
+                "Procesador, todo el PC: {:.0} %\nSolo NEXARA LIVE: {:.1} %",
+                "Processor, whole PC: {:.0} %\nNEXARA LIVE alone: {:.1} %",
+                s.pc_cpu_percent,
+                s.cpu_percent
+            );
+            item(Some(Icon::new(IconName::Cpu)), steady(format!("CPU {:.0} %", s.pc_cpu_percent), "CPU 000 %"), muted)
+                .id("cpu-status")
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
+        .child(
+            item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted)
+                .id("mem-status")
+                .tooltip(|window, cx| Tooltip::new(tr("Memoria que usa NEXARA LIVE", "Memory NEXARA LIVE is using")).build(window, cx)),
+        )
 }
 
 /// Fps de la barra de estado: los que da el render y, al hacer clic, un menú
