@@ -54,7 +54,7 @@ qrcodegen = "1.8"
 whisper = { package = "nexara-whisper", path = "crates/whisper" }
 
 [workspace]
-members = ["crates/platform", "crates/platform-windows", "crates/whisper"]
+members = ["crates/phone", "crates/platform", "crates/platform-windows", "crates/whisper"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):

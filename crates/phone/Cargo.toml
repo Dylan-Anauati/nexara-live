@@ -1,0 +1,18 @@
+[package]
+name = "nexara-phone"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "El celular como cámara: recibir SRT, separar MPEG-TS, emparejar y decidir los cortes"
+
+[lib]
+name = "phone_camera"
+
+[dependencies]
+bytes = "1"
+getrandom = "0.3"
+hmac = "0.12"
+log = "0.4"
+sha2 = "0.10"
+srt-protocol = "=0.5.1"
