@@ -10,7 +10,9 @@ use crate::autoclip::{self, Burst, Shout};
 use crate::captions::{self, Heard, Listener, Model};
 use crate::config::{ChatSound, MouseAction, Platform, ShowSettings};
 use crate::engine::chime;
+use crate::engine::phone::Status;
 use crate::i18n::tr;
+use crate::phone_cut::{Action, Cut, Seen};
 use crate::streams::{Mark, mark_list};
 use crate::widgets::{Boss, Credits, Picture, Spin, Stage, WidgetKind, open_picture};
 use gpui_kit::component::WindowExt as _;
@@ -22,6 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// Cada cuánto se mira si hay señal del celular.
+const PHONE_PACE: Duration = Duration::from_millis(250);
 /// Sonidos en espera; los demás se ignoran.
 const SOUND_QUEUE: usize = 6;
 /// Lo que se queda una votación terminada.
@@ -57,6 +61,8 @@ pub struct Show {
     /// La votación que se enseña y cuándo se vio terminada.
     vote: Option<(String, Option<Instant>)>,
     welcome: Option<Welcome>,
+    /// Los cortes del celular.
+    cut: Cut,
     burst: Burst,
     shout: Shout,
     mic: Option<crossbeam_channel::Receiver<Vec<f32>>>,
@@ -129,6 +135,15 @@ impl Show {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PHONE_PACE).await;
+                if this.update(cx, |this, cx| this.watch_phone(Instant::now(), cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let (heard, said) = async_channel::bounded::<Heard>(8);
         cx.spawn(async move |this, cx| {
             while let Ok(text) = said.recv().await {
@@ -178,6 +193,7 @@ impl Show {
             was_live: false,
             vote: None,
             welcome: None,
+            cut: Cut::default(),
             burst: Burst::default(),
             shout: Shout::default(),
             mic: None,
@@ -311,6 +327,52 @@ impl Show {
         }
     }
 
+    // ----- cortes del celular -----
+
+    /// Si se corta en directo, pone la escena elegida; cuando vuelve, la quita. Si
+    /// no vuelve a tiempo, termina el directo.
+    pub fn watch_phone(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let m = main.read(cx);
+        let (phone, settings, scene) = (m.engine.phone(), &m.config.phone_camera, m.config.active_scene);
+        let seen = Seen {
+            streaming: m.engine.is_streaming(),
+            on_air: phone.on_air(),
+            studio: m.config.ui.studio,
+            last_image: phone.last_image(),
+            left_on_purpose: matches!(phone.status(), Status::Left { .. }),
+            scene,
+            cut_scene: settings.cut_scene.filter(|id| *id != scene && m.config.scenes.iter().any(|s| s.id == *id)),
+            end_after: (settings.end_after > 0).then(|| Duration::from_secs(u64::from(settings.end_after) * 60)),
+        };
+        let (window, minutes) = (m.window, settings.end_after);
+        let Some(action) = self.cut.step(now, seen) else { return };
+        log::info!("Celular: {action:?}");
+        let text = match action {
+            Action::Hide { scene } => {
+                if let Some(scene) = scene {
+                    main.update(cx, |m, cx| m.run_mouse_action(MouseAction::Scene(scene), cx));
+                }
+                tr("Se cortó el celular. Vuelve solo cuando haya señal.", "The phone dropped. It comes back by itself when there's signal.").to_string()
+            }
+            Action::Return { scene } => {
+                main.update(cx, |m, cx| m.run_mouse_action(MouseAction::Scene(scene), cx));
+                return;
+            }
+            Action::EndStream => {
+                main.update(cx, |m, cx| m.stop_stream(cx));
+                trf!(
+                    "Directo terminado: el celular no volvió en {minutes} minutos.",
+                    "Stream ended: the phone didn't come back in {minutes} minutes."
+                )
+            }
+        };
+        let Some(window) = window else { return };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.push_notification(Notification::warning(text), cx));
+        });
+    }
+
     // ----- raids -----
 
     /// Hace lo elegido para una raid. `test`: desde Ajustes, sin recomendar a nadie.
@@ -323,8 +385,9 @@ impl Show {
         }
         let (bot, twitch) = (m.bot.clone(), m.twitch.clone());
         let (now, until) = (m.config.active_scene, Instant::now() + Duration::from_secs(raid.secs.into()));
-        // En modo estudio cambiaría lo que se está preparando, no lo que sale.
-        let scene = raid.scene.filter(|id| !m.config.ui.studio && m.config.scenes.iter().any(|s| s.id == *id));
+        // En modo estudio cambiaría lo que se está preparando, no lo que sale. Y con
+        // el celular cortado, nadie volvería a poner su escena.
+        let scene = raid.scene.filter(|id| !m.config.ui.studio && !self.cut.hiding() && m.config.scenes.iter().any(|s| s.id == *id));
         match (scene, &mut self.welcome) {
             (Some(scene), Some(welcome)) if now == scene => welcome.until = until,
             (Some(scene), _) if now != scene => {

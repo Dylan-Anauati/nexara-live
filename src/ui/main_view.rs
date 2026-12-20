@@ -37,6 +37,7 @@ use crate::widgets::{Stage, WidgetKind};
 use crate::engine::compositor;
 use crate::engine::devices::{self, DeviceInfo, ShareableContent};
 use crate::engine::enhanced::EnhancedState;
+use crate::engine::phone::Status as PhoneStatus;
 use crate::engine::{DestState, DestStats, Engine, FrameHealth, Stats};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -187,7 +188,9 @@ pub struct MainView {
     pub(super) phone_slider_sub: Subscription,
     /// Ventanas que enseñan el código del celular: no salen en las capturas.
     pub(super) secret_windows: Vec<WindowId>,
-    phone_state: crate::engine::phone::Status,
+    phone_state: PhoneStatus,
+    /// Se le ha pedido a Windows que no se suspenda.
+    pub(super) awake: bool,
     /// Uno por programa con volumen propio, en el orden de la configuración.
     app_sliders: Vec<(String, Entity<SliderState>, Subscription)>,
     history: History,
@@ -393,6 +396,7 @@ impl MainView {
             phone_slider_sub,
             secret_windows: Vec::new(),
             phone_state: Default::default(),
+            awake: false,
             app_sliders: Vec::new(),
             history,
             displays_seen: Vec::new(),
@@ -682,6 +686,15 @@ impl MainView {
             || camera_silent != self.camera_silent
             || phone_state != self.phone_state;
         self.phone_state = phone_state;
+        // Dormido, se cortaría el directo o el celular no podría volver.
+        let awake = stats.streaming || matches!(phone_state, PhoneStatus::Connected { .. } | PhoneStatus::Lost { .. });
+        if awake != self.awake {
+            self.awake = awake;
+            #[cfg(windows)]
+            if !cfg!(test) && !::platform::process::keep_awake(awake) {
+                log::warn!("No se pudo evitar que el PC se suspenda");
+            }
+        }
         self.stats = stats;
         self.camera_silent = camera_silent;
         self.mics = mics;
@@ -2155,14 +2168,18 @@ impl MainView {
 
     // ----- emisión y grabación -----
 
+    pub fn stop_stream(&mut self, cx: &mut Context<Self>) {
+        self.engine.stop_stream();
+        self.stats = self.engine.stats();
+        self.viewers = Viewers::default();
+        cx.notify();
+    }
+
     /// Botón y atajo de emisión: al iniciar, antes revisa que todo esté en
     /// orden y, si algo no lo está, pregunta si emitir igualmente.
     pub fn toggle_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.is_streaming() {
-            self.engine.stop_stream();
-            self.stats = self.engine.stats();
-            self.viewers = Viewers::default();
-            cx.notify();
+            self.stop_stream(cx);
             return;
         }
         let problems = self.preflight();

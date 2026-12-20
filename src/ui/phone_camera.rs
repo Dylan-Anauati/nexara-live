@@ -24,6 +24,7 @@ pub fn state(status: Status) -> (String, bool) {
         Status::Waiting => (tr("Esperando al celular…", "Waiting for the phone…").into(), false),
         Status::Connected { .. } => (tr("Conectado · wifi", "Connected · Wi-Fi").into(), false),
         Status::Lost { .. } => (tr("Sin señal", "No signal").into(), true),
+        Status::Left { .. } => (tr("Desconectado", "Disconnected").into(), false),
         Status::PortBusy => (trf!("Otro programa usa el puerto {VIDEO_PORT}", "Another program is using port {VIDEO_PORT}"), true),
     }
 }

@@ -107,6 +107,16 @@ pub fn activate_other_instance() -> bool {
     true
 }
 
+/// Keeps the PC from going to sleep by itself, or lets it again. Windows ties it
+/// to the calling thread: always call it from the same one. The screen may still
+/// turn off.
+pub fn keep_awake(on: bool) -> bool {
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    let state = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    // SAFETY: plain call; it returns 0 when it fails.
+    unsafe { SetThreadExecutionState(state) }.0 != 0
+}
+
 /// Keeps a window of this process out of every screen capture (or lets it back
 /// in): what is behind it shows instead. `hwnd` is the raw window handle.
 pub fn exclude_from_capture(hwnd: isize, on: bool) -> bool {
@@ -525,6 +535,11 @@ impl Drop for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pc_is_kept_awake_and_let_go() {
+        assert!(keep_awake(true) && keep_awake(false));
+    }
 
     #[test]
     fn the_current_process_is_alive() {

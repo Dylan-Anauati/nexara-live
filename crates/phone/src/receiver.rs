@@ -27,7 +27,10 @@ const GREETING: Duration = Duration::from_secs(5);
 pub enum Event {
     Connected(SocketAddr),
     Unit(Unit),
+    /// Dejó de llegar.
     Lost,
+    /// El teléfono se despidió: se desconectó a propósito.
+    Left,
 }
 
 /// Las contraseñas: la de la app de NEXARA y la de las demás.
@@ -83,6 +86,7 @@ struct Phone {
     demuxer: Demuxer,
     heard: Instant,
     lost: bool,
+    left: bool,
 }
 
 struct Server {
@@ -167,7 +171,7 @@ impl Server {
                     self.send(&reply, to);
                 }
                 self.phone =
-                    Some(Phone { link: DuplexConnection::new(link), from, demuxer: Demuxer::new(), heard: now, lost: false });
+                    Some(Phone { link: DuplexConnection::new(link), from, demuxer: Demuxer::new(), heard: now, lost: false, left: false });
                 (self.sink)(Event::Connected(from));
             }
             _ => {}
@@ -178,7 +182,14 @@ impl Server {
     fn tend(&mut self, packet: Option<(Packet, SocketAddr)>) {
         let Some(phone) = &mut self.phone else { return };
         let now = Instant::now();
-        if packet.is_some() {
+        if matches!(&packet, Some((Packet::Control(c), _)) if matches!(c.control_type, ControlTypes::Shutdown))
+            && !phone.left
+            && !phone.lost
+        {
+            (phone.left, phone.lost) = (true, true);
+            (self.sink)(Event::Left);
+        }
+        if packet.is_some() && !phone.left {
             phone.heard = now;
             if std::mem::take(&mut phone.lost) {
                 (self.sink)(Event::Connected(phone.from));
@@ -424,6 +435,20 @@ pub(crate) mod tests {
         c.pump(Duration::from_millis(100), Some(Bytes::from_static(&[0; 188])));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Connected(_))));
         drop(r);
+    }
+
+    #[test]
+    fn leaving_on_purpose_is_not_a_loss() {
+        let (r, rx) = listen(50);
+        let mut c = Caller::call(r.port(), KEY, 0).unwrap();
+        c.stream(&mut Muxer::default(), 5);
+        c.link.on_peer_idle_timeout(Instant::now());
+        c.pump(Duration::from_millis(100), None);
+        std::thread::sleep(SILENCE + Duration::from_millis(300));
+        let events: Vec<Event> = rx.try_iter().filter(|e| !matches!(e, Event::Unit(_))).collect();
+        assert!(matches!(events[..], [Event::Connected(_), Event::Left]), "{events:?}");
+        Caller::call(r.port(), KEY, 0).expect("puede volver a entrar");
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Connected(_))));
     }
 
     #[test]

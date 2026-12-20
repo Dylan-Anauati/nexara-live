@@ -30,6 +30,7 @@ fn main() {
             }
             Ok(Event::Connected(_)) => println!("Conectado"),
             Ok(Event::Lost) => println!("Perdido"),
+            Ok(Event::Left) => println!("Se desconectó"),
             Err(_) => {}
         }
         if last.elapsed() > Duration::from_secs(5) {

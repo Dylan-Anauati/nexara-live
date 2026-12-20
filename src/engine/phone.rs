@@ -24,6 +24,8 @@ pub enum Status {
     Connected { since: Instant },
     /// Se perdió la señal.
     Lost { since: Instant },
+    /// Se desconectó a propósito.
+    Left { since: Instant },
     /// Otro programa usa el puerto.
     PortBusy,
 }
@@ -63,13 +65,24 @@ impl Phone {
         self.apply_mute();
     }
 
+    /// Si la fuente se ve en la escena en emisión.
+    pub fn on_air(&self) -> bool {
+        self.on_air.load(Ordering::Relaxed)
+    }
+
     /// Si ahora mismo se le oye.
     pub fn audible(&self) -> bool {
-        self.on_air.load(Ordering::Relaxed) && !self.muted.load(Ordering::Relaxed)
+        self.on_air() && !self.muted.load(Ordering::Relaxed)
     }
 
     fn apply_mute(&self) {
         self.audio.set_muted(!self.audible());
+    }
+
+    /// Como si hubiera llegado una imagen.
+    #[cfg(test)]
+    pub fn pretend_image(&self, at: Instant) {
+        *self.last_image.lock() = Some(at);
     }
 
     #[cfg(test)]
@@ -128,6 +141,9 @@ impl Drop for PhoneCapture {
 mod live {
     use super::*;
     use crate::engine::audio::SAMPLE_RATE;
+    use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
+    use crate::i18n::tr;
+    use crate::phone_cut::Signal;
     use phone_camera::pairing::{FIND_PORT, Finder, derive, other_app_password};
     use phone_camera::playout::Clock;
     use phone_camera::receiver::{Event, Passwords, Receiver};
@@ -189,9 +205,41 @@ mod live {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            player.cover(Instant::now());
             player.sound(Instant::now());
         }
         phone.audio.clear();
+    }
+
+    /// «Ya vuelvo», en un recuadro de ese tamaño.
+    pub fn be_right_back((width, height): (u32, u32)) -> Option<PixelBuffer> {
+        const BACK: [u8; 4] = [0x20, 0x18, 0x14, 0xFF];
+        let font = platform::text::Font { family: "Segoe UI".into(), weight: 700, size: width.min(height) as f32 * 0.12 };
+        let text = platform::text::render(tr("Ya vuelvo", "Be right back"), &font, 0xFFFFFF, None)
+            .inspect_err(|e| log::warn!("No se pudo dibujar «Ya vuelvo»: {e}"))
+            .ok()?;
+        let pool = BufferPool::new(width, height, platform::cv::formats::kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)?;
+        let mut image = pool.next_mut()?;
+        {
+            let mut lock = image.lock()?;
+            let plane = lock.plane_mut(0)?;
+            let (tw, th) = (text.width as usize, text.height as usize);
+            let (left, top) = ((width as usize).saturating_sub(tw) / 2, (height as usize).saturating_sub(th) / 2);
+            for (y, row) in plane.data.chunks_exact_mut(plane.stride).take(height as usize).enumerate() {
+                for (x, pixel) in row[..width as usize * 4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *pixel = BACK;
+                    if (left..left + tw).contains(&x) && (top..top + th).contains(&y) {
+                        let at = ((y - top) * tw + x - left) * 4;
+                        let ink = &text.data[at..at + 4];
+                        let rest = 255 - u32::from(ink[3]);
+                        for i in 0..3 {
+                            pixel[i] = (u32::from(ink[i]) + u32::from(BACK[i]) * rest / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        Some(image.into_shared())
     }
 
     pub struct Player<'a> {
@@ -204,6 +252,11 @@ mod live {
         waiting: VecDeque<(Instant, u32, Vec<f32>)>,
         /// Ya se avisó de un error, hasta que vuelva a ir bien.
         failing: bool,
+        signal: Signal,
+        /// En la fuente está puesto «Ya vuelvo».
+        covered: bool,
+        /// El tamaño de su imagen, para que «Ya vuelvo» ocupe lo mismo.
+        size: (u32, u32),
     }
 
     impl<'a> Player<'a> {
@@ -216,6 +269,9 @@ mod live {
                 audio: AudioDecoder::new()?,
                 waiting: VecDeque::new(),
                 failing: false,
+                signal: Signal::default(),
+                covered: false,
+                size: (1280, 720),
             })
         }
 
@@ -231,11 +287,18 @@ mod live {
                     log::info!("Se perdió la señal del celular");
                     *self.phone.status.lock() = Status::Lost { since: now };
                 }
+                Event::Left => {
+                    log::info!("El celular se desconectó");
+                    *self.phone.status.lock() = Status::Left { since: now };
+                }
                 Event::Unit(Unit::Video { pts, data }) => {
                     let decoded = self.video.decode(&data, pts);
                     self.note(&decoded);
                     for (pts, frame) in decoded.unwrap_or_default() {
-                        self.slot.schedule(self.clock.at(pts, now), frame);
+                        self.size = (frame.width() as u32, frame.height() as u32);
+                        if !self.covered {
+                            self.slot.schedule(self.clock.at(pts, now), frame);
+                        }
                         *self.phone.last_image.lock() = Some(now);
                     }
                 }
@@ -249,10 +312,27 @@ mod live {
             }
         }
 
+        /// Sin señal, tapa la última imagen con «Ya vuelvo»; con ella otra vez
+        /// seguida, la quita.
+        pub fn cover(&mut self, now: Instant) {
+            let left = matches!(self.phone.status(), Status::Left { .. });
+            let gone = self.signal.step(now, self.phone.last_image(), left);
+            if gone && !self.covered {
+                // Programada: quita de la cola lo que aún no se había visto.
+                if let Some(image) = be_right_back(self.size) {
+                    self.slot.schedule(now, image);
+                }
+            }
+            self.covered = gone;
+        }
+
         /// Da al mezclador el sonido que ya toca.
         pub fn sound(&mut self, now: Instant) {
             while self.waiting.front().is_some_and(|(at, ..)| *at <= now + SOUND_AHEAD) {
                 let Some((at, rate, samples)) = self.waiting.pop_front() else { return };
+                if self.covered {
+                    continue;
+                }
                 if rate == SAMPLE_RATE {
                     self.phone.audio.push_interleaved(&samples, 2, Some(at));
                 } else {
@@ -386,5 +466,34 @@ mod tests {
         player.event(Event::Lost, now);
         assert_eq!(phone.status(), Status::Lost { since: now });
         assert!(slot.get().is_some(), "se queda la última imagen");
+        let later = |ms| now + Duration::from_millis(ms);
+        player.cover(later(2900));
+        slot.present_through(later(2900));
+        assert!(slot.get().unwrap().is_planar());
+        player.cover(later(3000));
+        slot.present_through(later(3000));
+        let cover = slot.get().unwrap();
+        assert!(!cover.is_planar(), "«Ya vuelvo»");
+        assert_eq!((cover.width(), cover.height()), (640, 360));
+        let lock = cover.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        assert_eq!(plane.row(0, 4), [0x20, 0x18, 0x14, 0xFF]);
+        let white = (100..260).flat_map(|y| plane.row(y, 640 * 4).to_vec()).filter(|b| *b > 240).count();
+        assert!(white > 3000, "se lee el texto: {white}");
+    }
+
+    #[test]
+    fn a_goodbye_covers_at_once() {
+        let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
+        let mut player = Player::new(&phone, slot.clone()).unwrap();
+        let now = Instant::now();
+        player.event(Event::Left, now);
+        player.cover(now);
+        slot.present_through(now);
+        assert!(slot.get().is_none(), "sin haber dado imagen, no tapa nada");
+        *phone.last_image.lock() = Some(now);
+        player.cover(now);
+        slot.present_through(now);
+        assert!(slot.get().is_some());
     }
 }

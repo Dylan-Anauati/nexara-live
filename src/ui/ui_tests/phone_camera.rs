@@ -1,8 +1,8 @@
 //! El celular como cámara, con la app entera. No se escucha en la red: en las
 //! pruebas el motor sólo abre en 127.0.0.1.
 
-use super::{frame, open};
-use crate::config::SourceKind;
+use super::{frame, open, open_shell, test_config};
+use crate::config::{Platform, Scene, Source, SourceKind};
 use crate::ui::phone_camera::{self, Pairing};
 use crate::ui::{dialogs, main_view};
 use gpui_kit::component::WindowExt as _;
@@ -132,4 +132,45 @@ fn the_state_says_what_happens(cx: &mut TestAppContext) {
     assert_eq!(phone_camera::state(Status::Waiting).0, "Esperando al celular…");
     assert_eq!(phone_camera::state(Status::Connected { since: now }).0, "Conectado · wifi");
     assert_eq!(phone_camera::state(Status::Lost { since: now }).0, "Sin señal");
+}
+
+/// El directo entero: se corta, sale la escena elegida, una raid no la cambia,
+/// vuelve sola y, si no vuelve, termina.
+#[gpui_kit::test]
+fn a_cut_changes_the_scene_and_ends_the_stream(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let mut config = test_config();
+    let (mut street, cut, raid) = (Scene::new("Calle"), Scene::new("Vuelvo"), Scene::new("Raid"));
+    street.sources = vec![Source::new("Celular", SourceKind::Phone, (1920, 1080))];
+    let ids = (street.id, cut.id, raid.id);
+    (config.active_scene, config.scenes) = (ids.0, vec![street, cut, raid]);
+    (config.phone_camera.cut_scene, config.show.raid.scene) = (Some(ids.1), Some(ids.2));
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+    (dest.server, dest.key, dest.enabled) = ("rtmp://127.0.0.1:9/live".into(), "test".into(), true);
+    let (_, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let show = main.read_with(cx, |m, _| m.show.clone());
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let pass = |cx: &mut TestAppContext, secs: u64, image: bool| {
+        if image {
+            main.read_with(cx, |m, _| m.engine.phone().pretend_image(at(secs)));
+        }
+        show.update(cx, |s, cx| s.watch_phone(at(secs), cx));
+        cx.run_until_parked();
+        main.read_with(cx, |m, _| m.config.active_scene)
+    };
+    main.update(cx, |m, _| m.engine.start_stream(&m.config).unwrap());
+    assert_eq!(pass(cx, 0, true), ids.0);
+    assert_eq!(pass(cx, 4, false), ids.1, "sale la escena elegida");
+    show.update(cx, |s, cx| s.raid(Platform::Twitch, "Ana", 50, true, cx));
+    cx.run_until_parked();
+    assert_eq!(pass(cx, 5, false), ids.1, "una raid no la quita");
+    assert_eq!(pass(cx, 6, true), ids.1);
+    assert_eq!(pass(cx, 10, true), ids.0, "vuelve sola");
+    assert_eq!(pass(cx, 14, false), ids.1);
+    assert!(main.read_with(cx, |m, _| m.engine.is_streaming()));
+    pass(cx, 14 + 30 * 60, false);
+    assert!(!main.read_with(cx, |m, _| m.engine.is_streaming()), "a los 30 minutos termina");
+    main.update(cx, |m, _| m.engine.shutdown());
 }

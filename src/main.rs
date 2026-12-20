@@ -27,6 +27,7 @@ mod bitrate;
 mod autoclip;
 mod captions;
 mod phone;
+mod phone_cut;
 mod obs_import;
 mod report;
 mod sealed;
