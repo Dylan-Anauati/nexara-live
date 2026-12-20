@@ -16,8 +16,6 @@ const LINES_BETWEEN_TIMERS: u32 = 5;
 const ECHO_MS: u64 = MINUTE;
 const REPEAT_MS: u64 = 30_000;
 const REPEATS: usize = 3;
-/// Puntos por hablar, como mucho una vez por minuto.
-const POINTS: u64 = 10;
 /// Canciones en cola: en total y por persona.
 const SONGS: usize = 50;
 const SONGS_EACH: usize = 2;
@@ -259,7 +257,7 @@ impl Brain {
         }
         self.lines_since_timer += 1;
         if settings.points && live {
-            self.reward(&who, message.name, now);
+            self.reward(&who, message.name, settings.points_each, now);
         }
         let mut words = text.splitn(2, char::is_whitespace);
         let first = words.next().unwrap_or_default().to_lowercase();
@@ -576,7 +574,7 @@ impl Brain {
         }
     }
 
-    fn reward(&mut self, who: &str, name: &str, now: u64) {
+    fn reward(&mut self, who: &str, name: &str, points: u64, now: u64) {
         self.rewarded.retain(|_, at| now.saturating_sub(*at) < MINUTE);
         if self.rewarded.contains_key(who) {
             return;
@@ -584,7 +582,7 @@ impl Brain {
         self.rewarded.insert(who.to_string(), now);
         let viewer = self.viewers.entry(who.to_string()).or_default();
         viewer.name = name.trim_start_matches('@').to_string();
-        viewer.points += POINTS;
+        viewer.points += points;
         self.dirty = true;
     }
 

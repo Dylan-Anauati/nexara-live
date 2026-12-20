@@ -177,10 +177,20 @@ impl ShowForm {
     fn sounds_group(&self, s: &ShowSettings, points: bool, cx: &Context<Self>) -> Div {
         let mut rows = vec![row(
             tr("Dejar que el chat los active", "Let the chat trigger them"),
-            Some(tr("Escribiendo «!» y el nombre. Cada uno descansa 8 segundos.", "By typing “!” and the name. Each one rests for 8 seconds.")),
+            Some(tr("Escribiendo «!» y el nombre.", "By typing “!” and the name.")),
             self.switch("show-sounds", s.sounds_on, |s, on| s.sounds_on = on, cx),
             cx,
         )];
+        if s.sounds_on {
+            let label = |n: u32| if n == 0 { tr("Nada", "Nothing").to_string() } else { duration_label(n) };
+            let rests = [0u32, 5, 8, 15, 30, 60, 120, 300].map(|n| (label(n), n)).to_vec();
+            rows.push(row(
+                tr("Descanso de cada sonido", "Rest for each sound"),
+                Some(tr("Lo que tarda en poder sonar otra vez.", "How long before it can play again.")),
+                self.pick("show-sound-rest", rests, s.sound_rest, |s, v| s.sound_rest = v),
+                cx,
+            ));
+        }
         rows.extend(s.sounds.iter().map(|sound| self.sound_row(sound, points, cx)));
         let add = Button::new("show-sound-add")
             .outline()

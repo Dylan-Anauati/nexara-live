@@ -349,6 +349,8 @@ pub struct DestStats {
     pub state: Option<DestState>,
     pub kbps: u32,
     pub dropped_frames: u64,
+    /// De ésos, los que llegaron tarde del codificador (ver `DestStatus::late_frames`).
+    pub late_frames: u64,
     /// Fotogramas de vídeo que llegaron a este destino (enviados + descartados).
     pub total_frames: u64,
     /// Lo que debería enviar, con el sonido.
@@ -1958,6 +1960,7 @@ impl Engine {
                             state: Some(status.state()),
                             kbps,
                             dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+                            late_frames: status.late_frames.load(Ordering::Relaxed),
                             total_frames: status.total_frames.load(Ordering::Relaxed),
                             target_kbps: pipeline.info.video_kbps + pipeline.info.audio_kbps,
                             reduced: b.behind(status.id) || pipeline.encoder.bitrate_kbps() < pipeline.info.video_kbps * 95 / 100,

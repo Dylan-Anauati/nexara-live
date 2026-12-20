@@ -1089,6 +1089,36 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// En Ajustes → Bot, el lápiz pasa un comando a los campos y «Guardar» lo deja en su sitio.
+#[gpui_kit::test]
+fn bot_commands_can_be_edited(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.bot.commands =
+        ["uno", "dos"].map(|name| crate::config::BotCommand { name: name.into(), reply: "hola".into() }).to_vec();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 6, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let handle = settings_window(cx, &main);
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let click = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        main.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| frame(window, cx));
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+    };
+    click(&mut cx, "bot-command-edit-0");
+    cx.simulate_input(" y adiós");
+    click(&mut cx, "bot-command-add");
+    main.read_with(&cx, |m, _| {
+        let all: Vec<_> = m.config.bot.commands.iter().map(|c| (c.name.as_str(), c.reply.as_str())).collect();
+        assert_eq!(all, [("uno", "hola y adiós"), ("dos", "hola")]);
+    });
+}
+
 /// En Ajustes → Emisión cada destino es una fila: al pulsarla se despliega, su
 /// interruptor no la despliega y, sin clave, en vez de activarse se despliega.
 #[gpui_kit::test]

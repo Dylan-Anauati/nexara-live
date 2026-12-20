@@ -21,6 +21,7 @@ mod donations;
 mod followers;
 mod kick;
 mod logging;
+mod memory;
 mod backup;
 mod bitrate;
 mod autoclip;

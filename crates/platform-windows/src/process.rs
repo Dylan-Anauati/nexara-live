@@ -401,6 +401,40 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
     }
 }
 
+/// Memory of the whole PC that is still free, in bytes: physical, and what
+/// Windows can still promise (physical plus page file). Programs fail when
+/// either runs out.
+pub fn free_memory() -> Option<(u64, u64)> {
+    memory_status().map(|m| (m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// The `n` programs that use the most memory, adding up the processes of each
+/// one: its file name without «.exe» and its bytes. Those of other users or of
+/// Windows itself can't be read and are left out.
+pub fn biggest_programs(n: usize) -> Vec<(String, u64)> {
+    let mut used = std::collections::HashMap::<String, u64>::new();
+    for (pid, process) in crate::wasapi::processes().unwrap_or_default() {
+        // SAFETY: the handle is closed below and `counters` has the size passed.
+        let bytes = unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+            let mut counters = PROCESS_MEMORY_COUNTERS::default();
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let read = GetProcessMemoryInfo(handle, &mut counters, size);
+            let _ = CloseHandle(handle);
+            if read.is_err() {
+                continue;
+            }
+            counters.PagefileUsage as u64
+        };
+        let name = process.exe.strip_suffix(".exe").unwrap_or(&process.exe).to_string();
+        *used.entry(name).or_default() += bytes;
+    }
+    let mut used: Vec<_> = used.into_iter().collect();
+    used.sort_by(|a, b| b.1.cmp(&a.1));
+    used.truncate(n);
+    used
+}
+
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut status) }.ok().map(|()| status)

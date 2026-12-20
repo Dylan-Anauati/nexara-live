@@ -36,6 +36,8 @@ pub struct Streams {
     live: Option<Stream>,
     /// El bitrate de cada destino en el directo en curso.
     watches: HashMap<u64, (String, Watch)>,
+    /// Fotogramas perdidos y tardíos de cada destino, hasta la última lectura.
+    lost: HashMap<u64, (u64, u64)>,
     /// Fotogramas que el PC no llegó a componer, hasta la última lectura.
     lagged: u64,
     /// Quiénes pasaron por el chat de Twitch en el directo en curso. Sólo en
@@ -79,7 +81,7 @@ impl Streams {
                 (None, Vec::new())
             }
         };
-        Self { main, path, all, live: None, watches: HashMap::new(), lagged: 0, visitors: HashSet::new(), _subs: subs }
+        Self { main, path, all, live: None, watches: HashMap::new(), lost: HashMap::new(), lagged: 0, visitors: HashSet::new(), _subs: subs }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -103,6 +105,7 @@ impl Streams {
         let Some(live) = self.live.as_mut().filter(|_| stats.streaming) else { return };
         if lagged > 0 {
             log::info!("El PC no llegó a componer {lagged} fotogramas a los {} s; CPU {:.0} %", live.secs, stats.pc_cpu_percent);
+            live.lost(live.secs, "", lagged, true);
         }
         let mut problems = Vec::new();
         for dest in &stats.dests {
@@ -120,6 +123,12 @@ impl Streams {
                 qp: dest.qp,
             };
             let problem = watch.read(name, live.secs, reading);
+            let (lost, late) = self.lost.insert(dest.id, (dest.dropped_frames, dest.late_frames)).unwrap_or_default();
+            let late = dest.late_frames.saturating_sub(late);
+            let lost = dest.dropped_frames.saturating_sub(lost);
+            live.lost(live.secs, name, late, true);
+            live.lost(live.secs, name, lost.saturating_sub(late), false);
+            live.frames.insert(name.clone(), (dest.dropped_frames, dest.total_frames));
             if watch.summary.secs > 0 {
                 live.bitrate.insert(name.clone(), watch.summary.clone());
             }
@@ -160,6 +169,7 @@ impl Streams {
     }
 
     fn finish(&mut self, cx: &mut Context<Self>) {
+        self.lost.clear();
         for (name, mut watch) in self.watches.drain().map(|(_, w)| w) {
             watch.write(&name);
         }
@@ -630,6 +640,53 @@ fn bitrate(stream: &Stream, cx: &App) -> Div {
         .child(section(tr("Calidad de la señal", "Signal quality")))
         .child(h_flex().flex_wrap().gap_2().children(chips))
         .children(problems.map(|text| div().text_xs().text_color(super::palette::warn()).child(text)))
+        .when(!stream.frames.is_empty(), |el| el.child(lost_frames(stream, cx)))
+}
+
+/// Más de uno de cada cien perdidos se nota.
+const MANY_LOST: f64 = 1.0;
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole > 0 { part as f64 * 100. / whole as f64 } else { 0. }
+}
+
+/// Cuántos fotogramas se perdieron, cuándo y por qué.
+fn lost_frames(stream: &Stream, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let lagged: u64 = stream.losses.iter().filter(|l| l.name.is_empty()).map(|l| l.frames).sum();
+    let (lost, sent) = stream.frames.values().fold((lagged, 0), |sum, (lost, sent)| (sum.0 + lost, sum.1 + sent));
+    let worst = stream.frames.values().map(|(lost, sent)| percent(*lost, *sent)).fold(0., f64::max);
+    let (text, color) = if lost == 0 {
+        (tr("No se perdió ningún fotograma.", "No frames were dropped.").to_string(), super::palette::ok())
+    } else if worst < MANY_LOST {
+        let text = trf!(
+            "{} fotogramas perdidos de {}: no se nota.",
+            "{} frames dropped out of {}: not noticeable.",
+            number(lost),
+            number(sent)
+        );
+        (text, super::palette::ok())
+    } else {
+        let text = trf!("{} fotogramas perdidos de {}.", "{} frames dropped out of {}.", number(lost), number(sent));
+        (text, super::palette::warn())
+    };
+    let rows = stream.losses.iter().map(|l| {
+        let who: SharedString = if l.name.is_empty() { tr("Todas", "All").into() } else { l.name.clone().into() };
+        let why = if l.pc { tr("El PC no llegó a tiempo", "The PC couldn't keep up") } else { tr("La conexión", "The connection") };
+        h_flex()
+            .gap_3()
+            .text_xs()
+            .text_color(muted)
+            .child(div().w(px(56.)).flex_none().child(streams::clock(l.at)))
+            .child(div().w(px(90.)).flex_none().truncate().child(who))
+            .child(div().w(px(40.)).flex_none().text_right().child(number(l.frames)))
+            .child(div().flex_1().truncate().child(why))
+    });
+    v_flex()
+        .debug_selector(|| "stream-losses".into())
+        .gap_1()
+        .child(div().text_xs().text_color(color).child(text))
+        .when(!stream.losses.is_empty(), |el| el.child(div().max_h(px(96.)).overflow_y_scrollbar().child(v_flex().children(rows))))
 }
 
 /// Los momentos apuntados, para copiarlos.

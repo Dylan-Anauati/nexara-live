@@ -34,6 +34,8 @@ pub struct DestStatus {
     delivery: Mutex<Delivery>,
     video_bytes_sent: AtomicU64,
     pub dropped_frames: AtomicU64,
+    /// De los perdidos, los que el codificador entregó tarde: culpa del PC, no de la conexión.
+    pub late_frames: AtomicU64,
     /// Fotogramas de vídeo recibidos para este destino, enviados o descartados.
     pub total_frames: AtomicU64,
     pub kbps: AtomicU32,
@@ -89,6 +91,7 @@ impl DestStatus {
             delivery: Mutex::new(Delivery::new(DestState::Connecting)),
             video_bytes_sent: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
+            late_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             kbps: AtomicU32::new(0),
         }
@@ -326,6 +329,7 @@ impl Broadcaster {
                 if track == 0 {
                     out.status.total_frames.fetch_add(1, Ordering::Relaxed);
                     out.status.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    out.status.late_frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }

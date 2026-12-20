@@ -159,6 +159,10 @@ pub struct MainView {
     pub cameras: Vec<DeviceInfo>,
     /// La cámara del modo simple está elegida pero no da imagen.
     pub camera_silent: bool,
+    /// Falta memoria en el PC (ver `crate::memory`), cuánta queda y quién la usa.
+    memory: crate::memory::Watch,
+    memory_free: u64,
+    memory_users: Vec<(String, u64)>,
     /// La ventana principal: los diálogos se abren en ella también cuando se
     /// piden desde un panel flotante (ver `in_main_window`).
     pub window: Option<AnyWindowHandle>,
@@ -362,6 +366,9 @@ impl MainView {
             screens: Vec::new(),
             cameras: Vec::new(),
             camera_silent: false,
+            memory: Default::default(),
+            memory_free: 0,
+            memory_users: Vec::new(),
             window: None,
             settings_window: None,
             drag: None,
@@ -553,8 +560,42 @@ impl MainView {
         self.scene_changed(cx);
     }
 
+    /// Cada segundo: si falta memoria se ve abajo y, en directo, avisa.
+    fn watch_memory(&mut self, free: Option<(u64, u64)>, cx: &mut Context<Self>) {
+        let Some(free) = free else { return };
+        self.memory_free = free.0.min(free.1);
+        if !self.memory.read(free) {
+            return;
+        }
+        self.memory_users.clear();
+        cx.spawn(async move |this, cx| {
+            let users = cx.background_spawn(async { ::platform::process::biggest_programs(4) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.memory_users = users;
+                let (free, who) = (crate::memory::gigas(this.memory_free), crate::memory::culprits(&this.memory_users));
+                log::warn!("Poca memoria en el PC: quedan {free}; usan más: {who}");
+                let Some(home) = this.window.filter(|_| this.is_live()) else { return };
+                let text = memory_text(&free, &who);
+                cx.defer(move |cx| {
+                    let _ = home.update(cx, |_, window, cx| {
+                        window.push_notification(gpui_kit::component::notification::Notification::warning(text), cx);
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub fn test_memory(&mut self, free: (u64, u64), cx: &mut Context<Self>) {
+        self.watch_memory(Some(free), cx);
+    }
+
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
+        if !cfg!(test) {
+            self.watch_memory(::platform::process::free_memory(), cx);
+        }
         let stats = self.engine.stats();
         // Los dispositivos se consultan en segundo plano: AVFoundation puede
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
@@ -5538,8 +5579,11 @@ impl Dock {
                 tool("dest-config", IconName::Settings2, tr("Configurar destinos", "Set up destinations"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
             );
-        let rows: Vec<_> =
-            m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
+        // Los que tienen su clave, arriba: los demás pueden quedar fuera de la vista. No por
+        // encendidos: la fila se movería bajo el ratón al pulsar su interruptor.
+        let mut rows: Vec<_> = m.config.destinations.iter().enumerate().collect();
+        rows.sort_by_key(|(_, d)| !d.is_configured());
+        let rows: Vec<_> = rows.into_iter().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
         panel(DockPanel::Destinations, &self.main, actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
     }
 
@@ -5964,6 +6008,14 @@ fn hold_button(
         })
 }
 
+fn memory_text(free: &str, who: &str) -> String {
+    let start = trf!(
+        "Al PC le quedan {free} de memoria: podrían cerrarse el juego o NEXARA LIVE.",
+        "Your PC has {free} of memory left: the game or NEXARA LIVE could close."
+    );
+    if who.is_empty() { start } else { trf!("{start} La está usando {who}.", "{start} It's being used by {who}.") }
+}
+
 /// Barra de estado: emisión, grabación, avisos y rendimiento.
 fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
@@ -6073,6 +6125,20 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
                 palette::warn(),
             )
         }))
+        .when(m.memory.low(), |el| {
+            let free = crate::memory::gigas(m.memory_free);
+            let tip = memory_text(&free, &crate::memory::culprits(&m.memory_users));
+            el.child(
+                item(
+                    Some(Icon::new(IconName::TriangleAlert)),
+                    trf!("Poca memoria: quedan {free}", "Low memory: {free} left"),
+                    palette::warn(),
+                )
+                .id("low-memory")
+                .debug_selector(|| "low-memory".into())
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+            )
+        })
         // Sólo si se ha perdido alguno: a cero no dice nada.
         .when(dropped > 0, |el| {
             el.child(

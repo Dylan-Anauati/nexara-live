@@ -449,7 +449,12 @@ fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
     };
     let mut stats = crate::engine::Stats { streaming: true, render_fps: 60., dests: vec![dest], ..Default::default() };
     let names = std::collections::HashMap::from([(7, "Twitch".to_string())]);
+    // Al quinto segundo se pierden tres por la conexión y uno por el PC.
+    (stats.dests[0].total_frames, stats.frames_lagged) = (60, 0);
     for second in 0..25 {
+        if second == 5 {
+            (stats.dests[0].dropped_frames, stats.dests[0].late_frames, stats.dests[0].total_frames) = (4, 1, 1500);
+        }
         (stats.dests[0].kbps, stats.dests[0].qp) = if second < 15 { (8000, Some(24.)) } else { (5000, Some(10.)) };
         streams.update(cx, |s, cx| s.test_watch(&stats, &names, cx));
     }
@@ -464,6 +469,8 @@ fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
     assert_eq!(saved(), all);
     assert_eq!(all.len(), 1, "ni el de 0 segundos ni la prueba");
     let bitrate = &all[0].bitrate["Twitch"];
+    assert_eq!(all[0].frames["Twitch"], (4, 1500));
+    assert_eq!(all[0].losses.iter().map(|l| (l.frames, l.pc)).collect::<Vec<_>>(), [(1, true), (3, false)]);
     assert_eq!((bitrate.secs, bitrate.average(), bitrate.low, bitrate.calm, bitrate.problem()), (20, 6500, 5000, 10, None));
     assert_eq!((all[0].messages, all[0].people, all[0].followers, all[0].peak), (1, 1, 4, 9));
     assert_eq!(all[0].visitors["Twitch"], 2);
@@ -473,6 +480,14 @@ fn a_stream_is_remembered_and_summed_up(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(handle, cx);
     assert!(cx.debug_bounds("stream-summary").is_some(), "el resumen sale solo");
     assert!(cx.debug_bounds("stream-bitrate").is_some());
+    assert!(cx.debug_bounds("stream-losses").is_some());
+    // Sin memoria en el PC, se ve abajo hasta que se recupera.
+    for (free, seen) in [(1u64 << 29, true), (1 << 34, false)] {
+        main.update(&mut cx, |m, cx| (0..5).for_each(|_| m.test_memory((free, 1 << 35), cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| frame(window, cx));
+        assert_eq!(cx.debug_bounds("low-memory").is_some(), seen);
+    }
     assert!(cx.debug_bounds("stream-platforms").is_some());
     // Las vistas de Kick llegan después y se guardan.
     streams.update(&mut cx, |s, cx| s.test_add_views(all[0].started, 20, cx));

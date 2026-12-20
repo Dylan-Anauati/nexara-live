@@ -95,9 +95,9 @@ pub fn microphone_connected(id: &str) -> bool {
 }
 
 /// A running process: the one that started it and its executable.
-struct Process {
+pub(crate) struct Process {
     parent: u32,
-    exe: String,
+    pub(crate) exe: String,
 }
 
 /// Windows's own shell. It starts most programs, so capturing its tree would
@@ -250,7 +250,7 @@ fn session_processes() -> Result<Vec<u32>> {
     Ok(found.into_iter().collect())
 }
 
-fn processes() -> Result<HashMap<u32, Process>> {
+pub(crate) fn processes() -> Result<HashMap<u32, Process>> {
     let mut found = HashMap::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;

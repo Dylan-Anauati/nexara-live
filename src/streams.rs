@@ -59,6 +59,25 @@ pub struct Share {
     pub money: BTreeMap<String, f64>,
 }
 
+/// Fotogramas que no llegaron a una plataforma, seguidos o casi.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Loss {
+    /// Segundo del directo en el que empezó.
+    pub at: u64,
+    pub until: u64,
+    /// Destino; vacío, se perdieron antes de repartirlos: en todos.
+    pub name: String,
+    pub frames: u64,
+    /// Fue el PC; si no, la conexión.
+    pub pc: bool,
+}
+
+/// Las que se guardan de cada directo.
+const MAX_LOSSES: usize = 200;
+/// Con menos segundos entre medias, es la misma pérdida.
+const SAME_LOSS: u64 = 10;
+
 /// Un directo, o la suma de varios (`total`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,6 +114,9 @@ pub struct Stream {
     pub marks: Vec<Mark>,
     /// Cómo fue el bitrate en cada destino.
     pub bitrate: BTreeMap<String, crate::bitrate::Summary>,
+    /// Fotogramas perdidos y enviados en cada destino. Antes de la 0.7.0 no se guardaban.
+    pub frames: BTreeMap<String, (u64, u64)>,
+    pub losses: Vec<Loss>,
     /// Lo de cada plataforma. Los directos anteriores a la 0.7.0 no lo tienen: ver `split`.
     pub shares: BTreeMap<String, Share>,
 }
@@ -122,6 +144,20 @@ impl Stream {
         self.peak = self.peak.max(all);
         self.viewers_sum += all;
         self.viewers_reads += 1;
+    }
+
+    /// Se perdieron `frames` fotogramas.
+    pub fn lost(&mut self, at: u64, name: &str, frames: u64, pc: bool) {
+        if frames == 0 {
+            return;
+        }
+        let same = self.losses.iter_mut().rev().find(|l| l.name == name && l.pc == pc && at.saturating_sub(l.until) <= SAME_LOSS);
+        if let Some(loss) = same {
+            loss.frames += frames;
+            loss.until = at;
+        } else if self.losses.len() < MAX_LOSSES {
+            self.losses.push(Loss { at, until: at, name: name.into(), frames, pc });
+        }
     }
 
     /// El total que dice una plataforma; nunca baja.
@@ -318,6 +354,20 @@ mod tests {
         assert_eq!(chat(&year, "Twitch"), Some((4, 0)), "las personas no se suman");
         assert_eq!(year.top(1)[0], ("Twitch", &Chatter { name: "Ana".into(), messages: 3 }));
         assert_eq!(year.money, BTreeMap::from([("ARS".into(), 2000.), ("USD".into(), 3.5)]));
+    }
+
+    #[test]
+    fn losses_in_a_row_are_one() {
+        let mut s = Stream::default();
+        s.lost(60, "Kick", 0, false);
+        for at in [100, 101, 108] {
+            s.lost(at, "Kick", 3, false);
+        }
+        (s.lost(101, "", 2, true), s.lost(300, "Kick", 1, false));
+        let seen: Vec<_> = s.losses.iter().map(|l| (l.at, l.name.as_str(), l.frames, l.pc)).collect();
+        assert_eq!(seen, [(100, "Kick", 9, false), (101, "", 2, true), (300, "Kick", 1, false)]);
+        (0..1000).for_each(|n| s.lost(1000 + n * 60, "Kick", 1, false));
+        assert_eq!(s.losses.len(), MAX_LOSSES);
     }
 
     #[test]

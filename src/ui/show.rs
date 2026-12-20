@@ -22,8 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// Lo que tarda un sonido del chat en poder repetirse.
-const SOUND_REST: Duration = Duration::from_secs(8);
 /// Sonidos en espera; los demás se ignoran.
 const SOUND_QUEUE: usize = 6;
 /// Lo que se queda una votación terminada.
@@ -252,7 +250,7 @@ impl Show {
         if sound.trusted && !is_mod(&message.badges) && !is_vip(&message.badges) {
             return;
         }
-        if self.rests.get(&sound.id).is_some_and(|at| at.elapsed() < SOUND_REST) || self.sounds.is_full() {
+        if self.rests.get(&sound.id).is_some_and(|at| at.elapsed() < Duration::from_secs(settings.sound_rest.into())) || self.sounds.is_full() {
             return;
         }
         // Se cobra lo último: sólo si de verdad va a sonar.

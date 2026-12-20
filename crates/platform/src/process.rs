@@ -37,6 +37,16 @@ pub fn system_cpu_secs() -> Option<(f64, f64)> {
     None
 }
 
+/// Memoria libre del equipo. Aquí no se mide.
+pub fn free_memory() -> Option<(u64, u64)> {
+    None
+}
+
+/// Los programas que más memoria usan. Aquí no se mide.
+pub fn biggest_programs(_: usize) -> Vec<(String, u64)> {
+    Vec::new()
+}
+
 /// Segundos de CPU (usuario + sistema) que lleva consumidos el proceso.
 pub fn cpu_time_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();

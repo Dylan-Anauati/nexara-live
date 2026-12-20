@@ -3120,6 +3120,8 @@ pub struct ShowSettings {
     /// Los que se activan escribiendo «!nombre» en el chat.
     pub sounds: Vec<ChatSound>,
     pub sounds_on: bool,
+    /// Segundos que descansa cada sonido antes de volver a sonar.
+    pub sound_rest: u32,
     /// Lo que se resta a una marca: se pulsa cuando ya ha pasado.
     pub mark_back: u32,
     /// Los moderadores pueden escribir «!marca» y «!ruleta».
@@ -3139,6 +3141,7 @@ impl Default for ShowSettings {
         Self {
             sounds: Vec::new(),
             sounds_on: true,
+            sound_rest: 8,
             mark_back: 10,
             mods: true,
             raid: RaidSettings::default(),
@@ -3235,6 +3238,8 @@ pub struct BotSettings {
     /// Separadas por comas.
     pub blocked_words: String,
     pub points: bool,
+    /// Los que gana por minuto quien escribe.
+    pub points_each: u64,
     pub rewards: Vec<BotReward>,
     /// Lo que se escribe para entrar en un sorteo.
     pub raffle_word: String,
@@ -3255,6 +3260,7 @@ impl Default for BotSettings {
             block_repeats: false,
             blocked_words: String::new(),
             points: false,
+            points_each: 10,
             rewards: Vec::new(),
             raffle_word: "!participar".into(),
             songs: false,

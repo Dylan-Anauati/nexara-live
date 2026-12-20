@@ -5,7 +5,8 @@
 use super::activity::{Activity, Entry, Kind};
 use super::chat::{Badge, Chat, Incoming, Line, Message};
 use super::main_view::MainView;
-use super::settings::{footnote, group, row};
+use super::AppIcon;
+use super::settings::{choice, footnote, group, row};
 use crate::bot::{Action, Brain, CHATS, Viewer, fill};
 use crate::config::{BotCommand, BotReward, BotSettings, BotTimer, Config, GoalKind, GoalStyle, Platform};
 use crate::i18n::tr;
@@ -403,7 +404,65 @@ impl Bot {
 }
 
 type Fields = [Entity<InputState>; 2];
-type AddFn = fn(&mut BotSettings, String, String) -> bool;
+
+/// Cada lista que se puede rellenar a mano.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum List {
+    Commands,
+    Timers,
+    Rewards,
+}
+
+impl List {
+    fn add(self, s: &mut BotSettings, a: String, b: String) -> bool {
+        match self {
+            Self::Commands => add_command(s, a, b),
+            Self::Timers => add_timer(s, a, b),
+            Self::Rewards => add_reward(s, a, b),
+        }
+    }
+
+    fn remove(self, s: &mut BotSettings, ix: usize) {
+        match self {
+            Self::Commands => drop(s.commands.remove(ix)),
+            Self::Timers => drop(s.timers.remove(ix)),
+            Self::Rewards => drop(s.rewards.remove(ix)),
+        }
+    }
+
+    /// Lo que va en sus dos campos, si sigue ahí.
+    fn values(self, s: &BotSettings, ix: usize) -> Option<[String; 2]> {
+        match self {
+            Self::Commands => s.commands.get(ix).map(|c| [c.name.clone(), c.reply.clone()]),
+            Self::Timers => s.timers.get(ix).map(|t| [t.minutes.to_string(), t.text.clone()]),
+            Self::Rewards => s.rewards.get(ix).map(|r| [r.name.clone(), r.cost.to_string()]),
+        }
+    }
+
+    /// Cambia el de `ix` sin moverlo de su sitio. Si lo nuevo no vale, no toca nada.
+    fn replace(self, s: &mut BotSettings, ix: usize, a: String, b: String) -> bool {
+        let before = s.clone();
+        if self.values(s, ix).is_some() {
+            self.remove(s, ix);
+        }
+        if !self.add(s, a, b) {
+            *s = before;
+            return false;
+        }
+        // Se agrega al final: vuelve a su sitio.
+        fn back<T>(list: &mut [T], ix: usize) {
+            if let Some(tail) = list.get_mut(ix..) {
+                tail.rotate_right(tail.len().min(1));
+            }
+        }
+        match self {
+            Self::Commands => back(&mut s.commands, ix),
+            Self::Timers => back(&mut s.timers, ix),
+            Self::Rewards => back(&mut s.rewards, ix),
+        }
+        true
+    }
+}
 
 /// Ajustes → Bot.
 pub struct BotForm {
@@ -411,6 +470,8 @@ pub struct BotForm {
     command: Fields,
     timer: Fields,
     reward: Fields,
+    /// Lo que se está cambiando, en los campos de su lista.
+    editing: Option<(List, usize)>,
     blocked: Entity<InputState>,
     word: Entity<InputState>,
     _subs: Vec<Subscription>,
@@ -450,7 +511,7 @@ impl BotForm {
                 }
             }));
         }
-        Self { main, command, timer, reward, blocked, word, _subs: subs }
+        Self { main, command, timer, reward, editing: None, blocked, word, _subs: subs }
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut BotSettings)) {
@@ -467,20 +528,66 @@ impl BotForm {
         }))
     }
 
-    /// Fila de algo ya añadido, con su botón de quitar.
-    fn item(
-        &self,
-        id: (&'static str, usize),
-        title: String,
-        hint: String,
-        remove: fn(&mut BotSettings, usize),
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn fields(&self, list: List) -> &Fields {
+        match list {
+            List::Commands => &self.command,
+            List::Timers => &self.timer,
+            List::Rewards => &self.reward,
+        }
+    }
+
+    fn set_fields(&self, list: List, values: [String; 2], window: &mut Window, cx: &mut Context<Self>) {
+        for (field, value) in self.fields(list).iter().zip(values) {
+            field.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+    }
+
+    /// Pasa uno a los campos para cambiarlo.
+    fn edit(&mut self, list: List, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(values) = list.values(&self.main.read(cx).config.bot, ix) else { return };
+        self.stop_editing(window, cx);
+        self.editing = Some((list, ix));
+        self.set_fields(list, values, window, cx);
+        self.fields(list)[1].update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((list, _)) = self.editing.take() {
+            self.set_fields(list, Default::default(), window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Agrega lo escrito en los campos de `list`, o guarda el que se estaba cambiando.
+    fn save(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        let [a, b] = self.fields(list).each_ref().map(|f| f.read(cx).value().trim().to_string());
+        let editing = self.editing.filter(|(l, _)| *l == list).map(|(_, ix)| ix);
+        let mut saved = false;
+        self.change(cx, |s| {
+            saved = match editing {
+                Some(ix) => list.replace(s, ix, a, b),
+                None => list.add(s, a, b),
+            }
+        });
+        if saved {
+            if editing.is_some() {
+                self.editing = None;
+            }
+            self.set_fields(list, Default::default(), window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Fila de algo ya añadido, con sus botones de cambiar y quitar.
+    fn item(&self, list: List, id: (&'static str, usize), title: String, hint: String, cx: &Context<Self>) -> AnyElement {
         let ix = id.1;
+        let editing = self.editing == Some((list, ix));
         h_flex()
             .px_4()
             .py_2()
             .gap_3()
+            .when(editing, |el| el.bg(super::palette::row_selected()))
             .child(
                 v_flex()
                     .flex_1()
@@ -489,24 +596,44 @@ impl BotForm {
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint)),
             )
             .child(
-                Button::new(id)
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip(tr("Quitar", "Remove"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |s| remove(s, ix)))),
+                h_flex()
+                    .child(
+                        div().debug_selector(|| format!("{}-edit-{ix}", id.0)).child(
+                            Button::new((id.0, ix + 100_000))
+                                .ghost()
+                                .small()
+                                .icon(AppIcon::Pencil.icon())
+                                .tooltip(tr("Cambiar", "Edit"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.edit(list, ix, window, cx))),
+                        ),
+                    )
+                    .child(
+                        Button::new(id).ghost().small().icon(IconName::Close).tooltip(tr("Quitar", "Remove")).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                // Los demás cambian de número.
+                                if this.editing.is_some_and(|(l, _)| l == list) {
+                                    this.stop_editing(window, cx);
+                                }
+                                this.change(cx, |s| {
+                                    if list.values(s, ix).is_some() {
+                                        list.remove(s, ix);
+                                    }
+                                });
+                            },
+                        )),
+                    ),
             )
             .into_any_element()
     }
 
     /// Los dos campos para añadir algo; con `None`, el que ocupa lo que sobra.
-    fn adder(&self, id: &'static str, widths: [Option<f32>; 2], fields: &Fields, add: AddFn, cx: &Context<Self>) -> AnyElement {
-        let inputs = fields.clone();
+    fn adder(&self, id: &'static str, widths: [Option<f32>; 2], list: List, cx: &Context<Self>) -> AnyElement {
+        let editing = self.editing.is_some_and(|(l, _)| l == list);
         h_flex()
             .px_4()
             .py_3()
             .gap_2()
-            .children(fields.iter().zip(widths).map(|(input, width)| {
+            .children(self.fields(list).iter().zip(widths).map(|(input, width)| {
                 let field = match width {
                     Some(width) => div().w(px(width)).flex_none(),
                     None => div().flex_1().min_w_0(),
@@ -514,19 +641,28 @@ impl BotForm {
                 field.child(Input::new(input).small())
             }))
             .child(
-                Button::new(id).outline().small().icon(IconName::Plus).label(tr("Agregar", "Add")).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        let [a, b] = inputs.each_ref().map(|f| f.read(cx).value().trim().to_string());
-                        let mut added = false;
-                        this.change(cx, |s| added = add(s, a, b));
-                        if added {
-                            for field in &inputs {
-                                field.update(cx, |s, cx| s.set_value("", window, cx));
+                div().debug_selector(move || id.into()).child(
+                    Button::new(id)
+                        .small()
+                        .map(|b| {
+                            if editing {
+                                b.primary().icon(IconName::Check).label(tr("Guardar", "Save"))
+                            } else {
+                                b.outline().icon(IconName::Plus).label(tr("Agregar", "Add"))
                             }
-                        }
-                    },
-                )),
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save(list, window, cx))),
+                ),
             )
+            .when(editing, |el| {
+                el.child(
+                    Button::new((id, 1usize))
+                        .ghost()
+                        .small()
+                        .label(tr("Cancelar", "Cancel"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.stop_editing(window, cx))),
+                )
+            })
             .into_any_element()
     }
 }
@@ -570,22 +706,21 @@ impl Render for BotForm {
         let (raffle_open, entries) = (raffle.open, raffle.len());
         let mut commands: Vec<AnyElement> = Vec::new();
         for (ix, c) in s.commands.iter().enumerate() {
-            let remove = |s: &mut BotSettings, ix| drop(s.commands.remove(ix));
-            commands.push(self.item(("bot-command", ix), format!("!{}", c.name), c.reply.clone(), remove, cx));
+            commands.push(self.item(List::Commands, ("bot-command", ix), format!("!{}", c.name), c.reply.clone(), cx));
         }
-        commands.push(self.adder("bot-command-add", [Some(130.), None], &self.command, add_command, cx));
+        commands.push(self.adder("bot-command-add", [Some(130.), None], List::Commands, cx));
         let mut timers: Vec<AnyElement> = Vec::new();
         for (ix, t) in s.timers.iter().enumerate() {
             let title = trf!("Cada {} min", "Every {} min", t.minutes);
-            timers.push(self.item(("bot-timer", ix), title, t.text.clone(), |s, ix| drop(s.timers.remove(ix)), cx));
+            timers.push(self.item(List::Timers, ("bot-timer", ix), title, t.text.clone(), cx));
         }
-        timers.push(self.adder("bot-timer-add", [Some(60.), None], &self.timer, add_timer, cx));
+        timers.push(self.adder("bot-timer-add", [Some(60.), None], List::Timers, cx));
         let mut points = vec![
             row(
                 tr("Dar puntos por hablar", "Give points for chatting"),
                 Some(tr(
-                    "10 por minuto a quien escriba durante el directo. Se consultan con !puntos y !top.",
-                    "10 a minute to anyone who writes during the stream. Checked with !points and !top.",
+                    "Cada minuto, a quien escriba durante el directo. Se consultan con !puntos y !top.",
+                    "Every minute, to anyone who writes during the stream. Checked with !points and !top.",
                 )),
                 self.switch("bot-points", s.points, |s, on| s.points = on, cx),
                 cx,
@@ -593,11 +728,17 @@ impl Render for BotForm {
             .into_any_element(),
         ];
         if s.points {
+            let amounts = [1u64, 5, 10, 20, 50, 100].map(|n| (n.to_string(), n)).to_vec();
+            let pick = choice("bot-points-each", &self.main, amounts, s.points_each, false, |m, n, cx| {
+                m.config.bot.points_each = n;
+                m.settings_changed(cx);
+            });
+            points.push(row(tr("Puntos por minuto", "Points per minute"), None, pick, cx).into_any_element());
             for (ix, r) in s.rewards.iter().enumerate() {
                 let hint = trf!("{} puntos", "{} points", r.cost);
-                points.push(self.item(("bot-reward", ix), r.name.clone(), hint, |s, ix| drop(s.rewards.remove(ix)), cx));
+                points.push(self.item(List::Rewards, ("bot-reward", ix), r.name.clone(), hint, cx));
             }
-            points.push(self.adder("bot-reward-add", [None, Some(90.)], &self.reward, add_reward, cx));
+            points.push(self.adder("bot-reward-add", [None, Some(90.)], List::Rewards, cx));
         }
         points.push(
             row(
@@ -798,7 +939,7 @@ impl Render for BotForm {
 #[cfg(test)]
 mod tests {
     // Sin `super::*`: traería el `#[test]` de GPUI.
-    use super::{Entry, Kind, Values, add_command, add_reward, add_timer, counts_for, load_points, save_points};
+    use super::{Entry, Kind, List, Values, add_command, add_reward, add_timer, counts_for, load_points, save_points};
     use crate::bot::Viewer;
     use crate::config::{BotCommand, BotSettings, GoalKind, GoalStyle, Platform};
     use std::collections::HashMap;
@@ -851,6 +992,22 @@ mod tests {
         assert!(!add_command(&mut s, "dos palabras".into(), "a".into()) && !add_command(&mut s, "x".into(), String::new()));
         assert!(!add_timer(&mut s, "0".into(), "a".into()) && add_timer(&mut s, "5".into(), "a".into()));
         assert!(!add_reward(&mut s, "a".into(), "gratis".into()) && add_reward(&mut s, "a".into(), "5".into()));
+    }
+
+    #[test]
+    fn editing_keeps_the_place_and_never_loses_one() {
+        let mut s = BotSettings::default();
+        for name in ["a", "b", "c"] {
+            add_command(&mut s, name.into(), name.into());
+        }
+        let names = |s: &BotSettings| s.commands.iter().map(|c| format!("{}={}", c.name, c.reply)).collect::<Vec<_>>();
+        assert!(List::Commands.replace(&mut s, 0, "z".into(), "1".into()));
+        assert_eq!(names(&s), ["z=1", "b=b", "c=c"]);
+        assert!(!List::Commands.replace(&mut s, 1, "dos palabras".into(), "1".into()));
+        assert_eq!(names(&s), ["z=1", "b=b", "c=c"], "si no vale, sigue el de antes");
+        assert!(List::Commands.replace(&mut s, 2, "z".into(), "2".into()));
+        assert_eq!(names(&s), ["b=b", "z=2"], "con el nombre de otro, lo sustituye");
+        assert!(List::Commands.replace(&mut s, 9, "n".into(), "3".into()), "si ya no está, se agrega");
     }
 
     #[test]

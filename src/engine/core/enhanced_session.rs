@@ -452,6 +452,7 @@ impl Engine {
                         state: Some(status.state()),
                         kbps,
                         dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+                        late_frames: status.late_frames.load(Ordering::Relaxed),
                         total_frames: status.total_frames.load(Ordering::Relaxed),
                         target_kbps: target + e.config.output.audio_bitrate_kbps,
                         reduced: b.behind(status.id) || current < target * 95 / 100,
