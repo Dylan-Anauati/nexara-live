@@ -79,6 +79,7 @@ Sources → + → Animations adds the **prize wheel**, **stream boss**, **leader
 Sources → + → **Phone** shows a QR code. Scan it once with NEXARA LIVE for Android ("My PC") and the phone's camera and mic arrive as one more source, encrypted, over your home network. It finds the PC again if its address changes.
 
 - The rotate button on the phone switches between landscape and portrait, also while connected. A portrait image keeps its shape inside the source's box.
+- The phone hears everything around it: its voice filter (the waves button in the mixer, on by default) removes background noise and evens out the volume, like the PC microphone's noise reduction and voice processing.
 - The headphones button in the mixer plays the phone (or the microphone) on this PC, so you can check how it sounds. Only you hear it, even while it is muted. Use headphones to avoid feedback.
 - With a weak signal the phone lowers the quality by itself, down to 480p, and raises it again. The source keeps its size and crop.
 - If it drops for 3 seconds while live, the stream changes to the scene you chose, or the source shows "Be right back". It returns after 3 steady seconds. Changing scenes by hand leaves you in control.

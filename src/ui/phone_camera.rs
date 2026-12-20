@@ -68,6 +68,7 @@ impl MainView {
             (self.phone_slider, self.phone_slider_sub) = slider(volume, cx);
         }
         self.engine.phone().set_sound(volume, muted);
+        self.engine.phone().set_clean(self.config.phone_camera.clean);
         self.settings_changed(cx);
     }
 

@@ -5512,6 +5512,30 @@ impl Dock {
                                     .tooltip(if muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
                                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.mute_phone(!m.config.phone_camera.muted, cx))),
                             )
+                            .child({
+                                let clean = m.config.phone_camera.clean;
+                                let button = Button::new("clean-phone")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::default().path("midulive/audio-lines.svg"))
+                                    .when(clean, |b| b.text_color(palette::ok()))
+                                    .tooltip(if clean {
+                                        tr(
+                                            "Filtro de voz activado: quita el ruido de fondo e iguala el volumen. Pulsa para oír el sonido tal cual",
+                                            "Voice filter on: removes background noise and evens out the volume. Click to hear the raw sound",
+                                        )
+                                    } else {
+                                        tr(
+                                            "Filtro de voz desactivado. Pulsa para quitar el ruido de fondo e igualar el volumen",
+                                            "Voice filter off. Click to remove background noise and even out the volume",
+                                        )
+                                    })
+                                    .on_click(on(main, |m, _: &ClickEvent, _, cx| {
+                                        m.config.phone_camera.clean = !m.config.phone_camera.clean;
+                                        m.phone_sound_changed(cx);
+                                    }));
+                                div().debug_selector(|| "clean-phone".into()).child(button)
+                            })
                             .child(listen_button(main, "listen-phone", m, |m| m.engine.phone().audio.clone()))
                             .child(div().flex_1().child(Slider::new(&m.phone_slider))),
                     ),

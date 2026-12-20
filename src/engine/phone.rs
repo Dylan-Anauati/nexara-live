@@ -86,6 +86,12 @@ impl Phone {
         self.apply_mute();
     }
 
+    /// Reducción de ruido y compresor, como los del micrófono del PC.
+    pub fn set_clean(&self, on: bool) {
+        self.audio.set_noise_reduction(on);
+        self.audio.set_voice_processing(on);
+    }
+
     pub(super) fn set_on_air(&self, on: bool) {
         self.on_air.store(on, Ordering::Relaxed);
         self.apply_mute();
@@ -562,6 +568,15 @@ mod tests {
         assert_eq!(phone.status(), Status::Waiting);
         phone.set_image(new, Instant::now());
         assert!(phone.last_image().is_some());
+    }
+
+    #[test]
+    fn the_phone_sound_can_be_cleaned() {
+        let phone = Phone::default();
+        phone.set_clean(true);
+        assert!(phone.audio.cleaned());
+        phone.set_clean(false);
+        assert!(!phone.audio.cleaned());
     }
 
     #[test]

@@ -3090,11 +3090,13 @@ pub struct PhoneCamera {
     pub cut_scene: Option<u64>,
     pub volume: f32,
     pub muted: bool,
+    /// Quitar el ruido de fondo e igualar la voz: el micrófono del teléfono lo oye todo.
+    pub clean: bool,
 }
 
 impl Default for PhoneCamera {
     fn default() -> Self {
-        Self { key: String::new(), end_after: 30, cut_scene: None, volume: 1.0, muted: false }
+        Self { key: String::new(), end_after: 30, cut_scene: None, volume: 1.0, muted: false, clean: true }
     }
 }
 

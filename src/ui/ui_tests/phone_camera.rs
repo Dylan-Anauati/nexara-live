@@ -105,6 +105,10 @@ fn phone_volume_is_in_the_mixer(cx: &mut TestAppContext) {
     assert!(listened(&mut cx));
     cx.simulate_click(listen, Default::default());
     assert!(!listened(&mut cx));
+    let clean = cx.debug_bounds("clean-phone").expect("filtro de voz").center();
+    main.read_with(&cx, |m, _| assert!(m.config.phone_camera.clean, "de fábrica, con filtro"));
+    cx.simulate_click(clean, Default::default());
+    main.read_with(&cx, |m, _| assert!(!m.config.phone_camera.clean));
     main.update(&mut cx, |m, cx| {
         m.config.phone_camera.volume = 0.4;
         m.phone_sound_changed(cx);

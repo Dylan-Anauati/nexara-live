@@ -805,6 +805,7 @@ impl Engine {
         inner.phone.set_wanted(has_phone(&config.scenes));
         inner.mixer.add_input(&inner.phone.audio);
         inner.phone.set_sound(config.phone_camera.volume, config.phone_camera.muted);
+        inner.phone.set_clean(config.phone_camera.clean);
         inner.phone.set_link(config.phone_camera.link());
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
         // avisa al hilo de control y nunca espera a que termine ese ajuste.

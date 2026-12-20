@@ -239,6 +239,12 @@ impl AudioInput {
         self.voice_processing.store(on, Ordering::Relaxed);
     }
 
+    /// Lleva la reducción de ruido y el compresor.
+    #[cfg(test)]
+    pub fn cleaned(&self) -> bool {
+        self.noise_reduction.load(Ordering::Relaxed) && self.voice_processing.load(Ordering::Relaxed)
+    }
+
     pub fn set_noise_reduction(&self, on: bool) {
         self.noise_reduction.store(on, Ordering::Relaxed);
     }
