@@ -49,6 +49,8 @@ pub struct Plan {
     pub tracks: Vec<TrackPlan>,
     /// Aviso de Twitch que no impide emitir.
     pub warning: Option<String>,
+    /// Twitch acepta la pista de audio aparte para el vídeo guardado.
+    pub vod: bool,
 }
 
 impl Plan {
@@ -75,8 +77,8 @@ pub struct CanvasInfo {
 }
 
 /// Pide la configuración a Twitch (bloquea: llamar fuera del hilo de la UI).
-pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
-    let body = post_body(key, canvases);
+pub fn request(key: &str, canvases: &[CanvasInfo], vod: bool) -> Result<Plan> {
+    let body = post_body(key, canvases, vod);
     let response = http::request("POST", CONFIG_URL, &[], Body::Json(&body))
         .context(tr("No se pudo pedir la configuración a Twitch", "Could not request the configuration from Twitch"))?;
     if !response.ok() {
@@ -118,7 +120,8 @@ fn gpu_info() -> serde_json::Value {
     }])
 }
 
-fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
+/// `vod`: pide mandar aparte el audio del vídeo guardado (la mezcla sin la música).
+fn post_body(key: &str, canvases: &[CanvasInfo], vod: bool) -> serde_json::Value {
     let gpu = gpu_info();
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
@@ -181,7 +184,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         "preferences": {
             "maximum_aggregate_bitrate": null,
             "maximum_video_tracks": null,
-            "vod_track_audio": false,
+            "vod_track_audio": vod,
             "composition_gpu_index": 0,
             "audio_samples_per_sec": 48000,
             "audio_channels": 2,
@@ -207,6 +210,19 @@ struct Config {
     status: Option<Status>,
     ingest_endpoints: Vec<Endpoint>,
     encoder_configurations: Vec<EncoderConfiguration>,
+    audio_configurations: AudioConfigurations,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct AudioConfigurations {
+    vod: Vec<AudioConfiguration>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct AudioConfiguration {
+    track_id: u32,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -352,7 +368,9 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
         bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
     }
     let warning = (result == "warning").then_some(message).flatten();
-    Ok(Plan { server: server.to_string(), key, tracks, warning })
+    // La pista del vídeo guardado va como la 1 (la del directo es la 0).
+    let vod = config.audio_configurations.vod.iter().any(|a| a.track_id == 1);
+    Ok(Plan { server: server.to_string(), key, tracks, warning, vod })
 }
 
 /// Tipo de codificador que pide Twitch → el equivalente aquí. Sólo los de
@@ -584,7 +602,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn describe_este_equipo_y_no_una_mac() {
-        let body = post_body("k", &canvases());
+        let body = post_body("k", &canvases(), false);
         let caps = &body["capabilities"];
         assert_eq!(caps["system"]["name"], "Windows");
         assert!(caps["system"]["build"].as_u64().unwrap() > 10_000);
@@ -602,9 +620,22 @@ mod tests {
         assert_eq!(with_config_id("live_x", "live_x", ""), "live_x");
     }
 
+    /// Con la música sólo en directo se pide la pista del vídeo guardado, y se
+    /// manda sólo si Twitch la acepta.
+    #[test]
+    fn la_pista_del_video_guardado() {
+        assert_eq!(post_body("k", &canvases(), true)["preferences"]["vod_track_audio"], true);
+        assert_eq!(post_body("k", &canvases(), false)["preferences"]["vod_track_audio"], false);
+        let config: Config = serde_json::from_str(DUAL).unwrap();
+        assert!(!plan(config, "k", &canvases()).unwrap().vod, "\"vod\": []");
+        let with_vod = DUAL.replace(r#""vod": []"#, r#""vod": [{"codec": "aac", "track_id": 1, "channels": 2, "settings": {"bitrate": 160}}]"#);
+        let config: Config = serde_json::from_str(&with_vod).unwrap();
+        assert!(plan(config, "k", &canvases()).unwrap().vod);
+    }
+
     #[test]
     fn el_cuerpo_lleva_los_lienzos() {
-        let body = post_body("k", &canvases());
+        let body = post_body("k", &canvases(), false);
         assert_eq!(body["client"]["name"], "midulive");
         assert_eq!(body["preferences"]["canvases"][1]["height"], 1920);
         assert!(body["capabilities"]["memory"]["total"].as_u64().unwrap() > 0);

@@ -196,11 +196,11 @@ impl Engine {
             let offered = canvases(&dest, &config, fps);
             #[cfg(test)]
             let plan = {
-                let _ = (&offered, enhanced::CONFIG_URL, enhanced::request as fn(&str, &[CanvasInfo]) -> Result<Plan>);
+                let _ = (&offered, enhanced::CONFIG_URL, enhanced::request as fn(&str, &[CanvasInfo], bool) -> Result<Plan>);
                 engine.inner.enhanced.plan_for_tests.lock().clone().context("sin configuración de prueba")
             };
             #[cfg(not(test))]
-            let plan = enhanced::request(dest.key.trim(), &offered);
+            let plan = enhanced::request(dest.key.trim(), &offered, dest.vod_track);
             engine.install_enhanced(&dest, &config, plan, generation);
         });
         if let Err(e) = spawned {
@@ -348,7 +348,15 @@ impl Engine {
                 vertical_changed = true;
             }
         }
-        let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
+        if dest.vod_track && !plan.vod {
+            log::warn!("Twitch no aceptó la pista del vídeo guardado: la música quedará también en él");
+        }
+        let target = Destination {
+            server: plan.server.clone(),
+            key: plan.key.clone(),
+            vod_track: dest.vod_track && plan.vod,
+            ..dest.clone()
+        };
         let options = BroadcastOptions {
             // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
             hevc: false,
@@ -358,6 +366,7 @@ impl Engine {
             max_reconnect_attempts: Some(out.max_reconnect_attempts.min(6)),
             video_tracks: tracks.len(),
         };
+        let vod = target.vod_track.then(|| target.clone());
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -373,6 +382,9 @@ impl Engine {
         });
         self.inner.publish_encoders(Some(session));
         drop(guard);
+        if let Some(vod) = vod {
+            self.ensure_audio_tracks(std::slice::from_ref(&vod), config)?;
+        }
         if vertical_changed {
             self.inner.sync_captures();
         }
@@ -494,6 +506,8 @@ fn fallback_plan(dest: &Destination, config: &Config) -> Plan {
             divisor: 1,
         }],
         warning: None,
+        // Por la ingesta normal de Twitch también vale la pista del vídeo guardado.
+        vod: dest.vod_track,
     }
 }
 
@@ -701,6 +715,7 @@ pub(super) mod tests {
                 track(1080, 1920, EncoderKind::HevcHardware, 3000),
             ],
             warning: None,
+            vod: false,
         };
         *engine.inner.stream_started.lock() = Some(Instant::now());
         *engine.inner.enhanced.pending.lock() = Some(dest.id);
@@ -1082,6 +1097,60 @@ pub(super) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Twitch con la música sólo en directo recibe, con y sin Enhanced
+    /// Broadcasting, la pista 1 de audio para el vídeo guardado: su cabecera y
+    /// sus frames, como los manda OBS.
+    #[test]
+    fn twitch_gets_the_saved_video_track_with_and_without_enhanced() {
+        for enhanced in [false, true] {
+            let mut config = stream_config();
+            config.audio.system_enabled = true;
+            config.audio.music_apps = vec!["Spotify.exe".into()];
+            config.destinations.clear();
+            let (port, received) = fake_server();
+            let server = format!("rtmp://127.0.0.1:{port}/app");
+            let mut dest = Destination::new(Platform::Twitch);
+            (dest.server, dest.key, dest.enabled, dest.enhanced) = (server.clone(), "live_test".into(), true, enhanced);
+            config.destinations.push(dest);
+            let (engine, _preview) = Engine::new(&config);
+            if enhanced {
+                *engine.inner.enhanced.plan_for_tests.lock() = Some(Plan {
+                    server,
+                    key: "live_test".into(),
+                    tracks: vec![TrackPlan {
+                        canvas: Canvas::Main, width: 640, height: 360, kind: EncoderKind::H264Hardware,
+                        profile: H264Profile::High, kbps: 800, keyint_sec: 1, divisor: 1,
+                    }],
+                    warning: None,
+                    vod: true,
+                });
+            }
+            engine.start_stream(&config).unwrap();
+            let (mut header, mut frames, mut live) = (false, 0, 0);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !header || frames < 5 || live < 5 {
+                let m = received
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| panic!("enhanced {enhanced}: cabecera {header}, frames {frames}, directo {live}"));
+                if m.type_id != 8 {
+                    continue;
+                }
+                match m.payload.first() {
+                    Some(0x95) => {
+                        assert_eq!(&m.payload[2..7], b"mp4a\x01", "pista 1");
+                        assert!(header || m.payload[1] == 0, "enhanced {enhanced}: la cabecera llega antes que los frames");
+                        header |= m.payload[1] == 0;
+                        frames += usize::from(m.payload[1] == 1);
+                    }
+                    Some(0xAF) => live += usize::from(m.payload[1] == 1),
+                    other => panic!("audio inesperado: {other:?}"),
+                }
+            }
+            engine.stop_stream();
+            engine.shutdown();
+        }
+    }
+
     /// La repetición sale del directo sin parar nada, y es un MP4 con lo último.
     #[test]
     fn a_replay_is_saved_while_live() {
@@ -1176,6 +1245,7 @@ pub(super) mod tests {
                 profile: H264Profile::High, kbps: 800, keyint_sec: 1, divisor: 1,
             }],
             warning: None,
+            vod: false,
         };
         *engine.inner.enhanced.plan_for_tests.lock() = Some(plan(port, "live_test?clientConfigId=nueva"));
         *engine.inner.stream_started.lock() = Some(Instant::now());

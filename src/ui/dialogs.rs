@@ -95,9 +95,9 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             super::settings::open_tab(m, super::settings::ALERTS_TAB, window, cx);
         }
         NewSource::Song => {
-            // Si ya se dijo qué programa es la música, ése: así no sale en pantalla
-            // el título de un vídeo cualquiera del navegador.
-            let app = m.config.audio.music_app.trim_end_matches(".exe").to_string();
+            // Si ya se dijo qué programa es la música, el primero: así no sale en
+            // pantalla el título de un vídeo cualquiera del navegador.
+            let app = m.config.audio.music_apps.first().map_or("", |a| a.trim_end_matches(".exe")).to_string();
             let id = m.add_source(tr("Canción", "Song").into(), SourceKind::NowPlaying(SongStyle { app, ..SongStyle::default() }), cx);
             edit_source(m, id, window, cx);
         }

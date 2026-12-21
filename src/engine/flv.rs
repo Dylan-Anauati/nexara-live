@@ -371,6 +371,11 @@ pub fn audio_variant(rate: u32, clean: bool) -> u8 {
     audio_track(rate) | (u8::from(clean) << 1)
 }
 
+/// La mezcla sin la música ya preparada como segunda pista de audio de Twitch
+/// (ver [`vod_audio`]). No sale del codificador: se prepara al repartir. (El 3
+/// es la mezcla sin música a 44,1 kHz.)
+pub const VOD: u8 = 7;
+
 /// Pistas de la grabación con una sola parte del sonido. Ningún destino las recibe.
 pub const STEM_MIC: u8 = 4;
 pub const STEM_DESKTOP: u8 = 5;
@@ -402,6 +407,27 @@ pub fn header_at_rate(pkt: MediaPacket, rate: u32) -> MediaPacket {
         }
     };
     MediaPacket { data, ..pkt }
+}
+
+// Enhanced RTMP v2: cabecera extendida de audio.
+const AUDIO_EX_HEADER: u8 = 9 << 4;
+const AUDIO_MULTITRACK: u8 = 5;
+/// Pista del audio que Twitch guarda en el vídeo y los clips («VOD track»).
+const VOD_TRACK_ID: u8 = 1;
+
+/// Un paquete de audio AAC (cabecera o frame, a 48 kHz) como la segunda pista
+/// de audio de Twitch: la que guarda en el vídeo y en los clips. Así lo manda
+/// OBS desde la 30.2 (multipista de Enhanced RTMP).
+pub fn vod_audio(pkt: &MediaPacket) -> MediaPacket {
+    // Los clásicos: 0xAF, 0 (cabecera) o 1 (frame), y los datos.
+    let data = pkt.data.get(2..).unwrap_or_default();
+    let mut body = Vec::with_capacity(data.len() + 7);
+    body.push(AUDIO_EX_HEADER | AUDIO_MULTITRACK);
+    body.push(ONE_TRACK | if pkt.header { PACKET_SEQUENCE_START } else { PACKET_CODED_FRAMES });
+    body.extend_from_slice(b"mp4a");
+    body.push(VOD_TRACK_ID);
+    body.extend_from_slice(data);
+    MediaPacket { data: body.into(), track: VOD, ..pkt.clone() }
 }
 
 #[cfg(test)]
@@ -455,6 +481,19 @@ mod tests {
         assert_eq!(&pkt.data[..5], &[0x17, 1, 0, 0, 0]);
         let pkt = video_frame(&[0, 0, 0, 1, 0x41], false, 80, 33, false);
         assert_eq!(&pkt.data[..5], &[0x27, 1, 0, 0, 33]);
+    }
+
+    /// La pista de Twitch para el vídeo guardado, como la manda OBS: cabecera
+    /// extendida multipista (0x95), una pista, FourCC «mp4a» y la pista 1.
+    #[test]
+    fn vod_audio_layout() {
+        let header = vod_audio(&audio_sequence_header());
+        assert_eq!(&header.data[..], &[0x95, 0x00, b'm', b'p', b'4', b'a', 1, 0x11, 0x90]);
+        assert!(header.header && header.kind == PacketKind::Audio && header.track == VOD);
+        let frame = vod_audio(&audio_frame_track(&[7, 8, 9], 1234, audio_variant(48_000, true)));
+        assert_eq!(&frame.data[..], &[0x95, 0x01, b'm', b'p', b'4', b'a', 1, 7, 8, 9]);
+        assert_eq!((frame.ts_ms, frame.header, frame.track), (1234, false, VOD));
+        assert_ne!(VOD, audio_variant(48_000, true), "no se confunde con la mezcla de la que sale");
     }
 
     /// Formato multipista de la especificación Enhanced RTMP v2 (github.com/veovera/enhanced-rtmp).

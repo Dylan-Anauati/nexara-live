@@ -260,7 +260,19 @@ fn programs_get_their_own_volume(cx: &mut TestAppContext) {
     main.update(cx, |m, cx| {
         m.set_app_volume("Discord.exe", Some(1.0), cx);
         m.set_app_volume("discord.exe", Some(0.3), cx);
-        m.config.set_music_app("Spotify.exe".into());
+        m.config.toggle_music_app("Spotify.exe");
+        // Twitch: sólo en directo de fábrica; «Siempre» y «Nunca» se guardan.
+        let before = std::mem::replace(&mut m.config.destinations, vec![crate::config::Destination::new(crate::config::Platform::Twitch)]);
+        let id = m.config.destinations[0].id;
+        let mode = |m: &crate::ui::main_view::MainView| (m.config.destinations[0].no_music, m.config.destinations[0].vod_music);
+        assert_eq!(mode(m), (false, false));
+        m.set_twitch_music(id, (false, true), cx);
+        assert_eq!(mode(m), (false, true));
+        m.set_twitch_music(id, (true, true), cx);
+        assert_eq!(mode(m), (true, false), "«Nunca» no deja «Siempre» guardado");
+        m.set_twitch_music(id, (false, false), cx);
+        assert_eq!(mode(m), (false, false));
+        m.config.destinations = before;
         assert_eq!(m.config.audio.app_volumes.len(), 1);
         assert_eq!(m.config.audio.app_volumes[0].volume, 0.3);
         assert_eq!(m.config.audio.apart(), ["Spotify.exe", "Discord.exe"]);

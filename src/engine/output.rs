@@ -146,6 +146,8 @@ struct Output {
     capacity: usize,
     /// Audio que recibe (ver `flv::audio_variant`).
     audio_track: u8,
+    /// Twitch: recibe también la mezcla sin la música como pista del vídeo guardado.
+    vod: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +241,11 @@ impl Broadcaster {
         broadcaster
     }
 
+    /// ¿Algún destino recibe la pista del vídeo guardado (ver `flv::vod_audio`)?
+    pub fn wants_vod(&self) -> bool {
+        self.outputs.iter().any(|o| o.vod)
+    }
+
     /// Empieza a enviar a otro destino (también en pleno directo: arranca en
     /// el siguiente keyframe, como al reconectar).
     pub fn add(&mut self, dest: &Destination) {
@@ -257,6 +264,7 @@ impl Broadcaster {
             auto_reconnect: self.options.auto_reconnect,
             max_attempts: self.options.max_reconnect_attempts,
             audio_rate: dest.platform.audio_rate(),
+            vod: dest.vod_track,
             capacity,
             rx: rx.clone(),
             status: status.clone(),
@@ -281,7 +289,7 @@ impl Broadcaster {
             }
         }
         let audio_track = flv::audio_variant(dest.platform.audio_rate(), dest.no_music);
-        self.outputs.push(Output { tx, rx, status, stop, capacity, audio_track });
+        self.outputs.push(Output { tx, rx, status, stop, capacity, audio_track, vod: dest.vod_track });
     }
 
     /// Deja de enviar a un destino (el cierre de red sigue en segundo plano).
@@ -359,10 +367,22 @@ impl Broadcaster {
         }
         let is_video_frame = pkt.kind == PacketKind::Video && !pkt.header;
         let is_audio_frame = pkt.kind == PacketKind::Audio && !pkt.header;
+        // La mezcla sin la música, para el vídeo guardado de Twitch. Se prepara
+        // una vez, sólo si algún destino la quiere. La cabecera va al conectar.
+        let clean = is_audio_frame && pkt.track == flv::audio_variant(48_000, true);
+        let vod = (clean && self.outputs.iter().any(|o| o.vod)).then(|| flv::vod_audio(pkt));
         for out in &self.outputs {
-            if is_audio_frame && pkt.track != out.audio_track {
-                continue;
-            }
+            let pkt = match &vod {
+                Some(vod) if out.vod => vod,
+                _ if is_audio_frame && pkt.track == flv::VOD => {
+                    if !out.vod {
+                        continue;
+                    }
+                    pkt
+                }
+                _ if is_audio_frame && pkt.track != out.audio_track => continue,
+                _ => pkt,
+            };
             let mut delivery = out.status.delivery.lock();
             if delivery.state != DestState::Live {
                 continue;
@@ -465,6 +485,8 @@ struct Worker {
     auto_reconnect: bool,
     max_attempts: Option<u32>,
     audio_rate: u32,
+    /// Manda también la pista de audio del vídeo guardado (Twitch).
+    vod: bool,
     capacity: usize,
     rx: Receiver<Msg>,
     status: Arc<DestStatus>,
@@ -633,6 +655,9 @@ impl Worker {
         let all = headers.metadata.iter().chain(&headers.video).chain(&headers.audio);
         for pkt in all {
             client.queue_media(&flv::header_at_rate(pkt.clone(), self.audio_rate));
+        }
+        if self.vod {
+            client.queue_media(&flv::vod_audio(&flv::audio_sequence_header()));
         }
         if let Err(e) = client.flush_pending() {
             return Exit::Error(friendly_io_error(&e));
@@ -813,6 +838,63 @@ mod tests {
         }
     }
 
+    /// Twitch con la música sólo en directo: la mezcla con música como siempre y,
+    /// aparte, la pista 1 sin ella para el vídeo guardado, con su cabecera al conectar.
+    #[test]
+    fn twitch_gets_a_saved_video_track_without_the_music() {
+        let (port, received) = crate::engine::core::fake_server();
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.server = format!("rtmp://127.0.0.1:{port}/app");
+        dest.key = "local".into();
+        dest.vod_track = true;
+        let (ready, live) = bounded(1);
+        let workers = OutputWorkers::default();
+        let mut headers = Headers::default();
+        headers.update(&flv::audio_sequence_header());
+        let broadcaster = Broadcaster::start(
+            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            headers, Arc::new(move |_, _| { ready.try_send(()).ok(); }),
+        );
+        live.recv_timeout(Duration::from_secs(3)).unwrap();
+        broadcaster.push(&flv::video_frame(&[1], true, 0, 0, false));
+        broadcaster.push(&flv::audio_frame_track(&[1], 10, flv::audio_variant(48_000, false)));
+        broadcaster.push(&flv::audio_frame_track(&[2], 10, flv::audio_variant(48_000, true)));
+        broadcaster.push(&flv::audio_frame_track(&[3], 10, flv::audio_variant(44_100, false)));
+        broadcaster.stop();
+        workers.wait();
+        let audio: Vec<_> = received.iter().filter(|m| m.type_id == 8).map(|m| m.payload.to_vec()).collect();
+        assert_eq!(audio, [
+            vec![0xAF, 0, 0x11, 0x90],
+            vec![0x95, 0x00, b'm', b'p', b'4', b'a', 1, 0x11, 0x90],
+            vec![0xAF, 1, 1],
+            vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 2],
+        ]);
+    }
+
+    /// Sin esa pista, nada cambia: la mezcla sin música no le llega.
+    #[test]
+    fn without_the_saved_video_track_only_the_usual_mix_goes() {
+        let (port, received) = crate::engine::core::fake_server();
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.server = format!("rtmp://127.0.0.1:{port}/app");
+        dest.key = "local".into();
+        let (ready, live) = bounded(1);
+        let workers = OutputWorkers::default();
+        let broadcaster = Broadcaster::start(
+            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            Headers::default(), Arc::new(move |_, _| { ready.try_send(()).ok(); }),
+        );
+        live.recv_timeout(Duration::from_secs(3)).unwrap();
+        broadcaster.push(&flv::video_frame(&[1], true, 0, 0, false));
+        broadcaster.push(&flv::audio_frame_track(&[1], 10, flv::audio_variant(48_000, false)));
+        broadcaster.push(&flv::audio_frame_track(&[2], 10, flv::audio_variant(48_000, true)));
+        broadcaster.push(&flv::vod_audio(&flv::audio_frame_track(&[2], 10, flv::audio_variant(48_000, true))));
+        broadcaster.stop();
+        workers.wait();
+        let audio: Vec<_> = received.iter().filter(|m| m.type_id == 8).map(|m| m.payload.to_vec()).collect();
+        assert_eq!(audio, [vec![0xAF, 1, 1]]);
+    }
+
     #[test]
     fn closing_does_not_wait_for_a_destination_stuck_connecting() {
         // Acepta la conexión pero nunca responde al handshake (10 s de plazo).
@@ -868,7 +950,7 @@ mod tests {
         );
         let status = Arc::new(DestStatus::new(&Destination::new(Platform::Twitch)));
         let (tx, rx) = bounded(1);
-        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 1, audio_track: 0 });
+        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 1, audio_track: 0, vod: false });
         (broadcaster, status, rx)
     }
 
@@ -955,7 +1037,7 @@ mod tests {
         use crate::engine::flv::{audio_frame, video_frame};
         let (mut broadcaster, status, _) = output_with_one_slot();
         let (tx, rx) = unbounded();
-        broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64, audio_track: 0 };
+        broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64, audio_track: 0, vod: false };
         status.set(DestState::Live);
         // Nadie lee (red atascada): el vídeo para al llenarse su parte de la cola.
         broadcaster.push(&video_frame(&[], true, 0, 0, false));

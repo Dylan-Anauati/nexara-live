@@ -272,9 +272,17 @@ pub struct Destination {
     /// la publica ni avisa a los seguidores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bandwidth_test: bool,
-    /// Recibe el audio sin el programa de la música (`AudioSettings::music_app`).
+    /// Recibe el audio sin los programas de la música (`AudioSettings::music_apps`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_music: bool,
+    /// Twitch: la música queda también en el vídeo guardado y en los clips. De
+    /// fábrica no: se oye en directo y el vídeo guardado lleva la pista sin ella.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vod_music: bool,
+    /// Al conectar: manda a Twitch la pista sin la música para el vídeo
+    /// guardado (ver [`Config::for_stream`]).
+    #[serde(skip)]
+    pub vod_track: bool,
 }
 
 impl Destination {
@@ -292,6 +300,8 @@ impl Destination {
             enhanced_qhd: false,
             bandwidth_test: false,
             no_music: false,
+            vod_music: false,
+            vod_track: false,
         }
     }
 
@@ -777,9 +787,10 @@ pub struct AudioSettings {
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
-    /// Ejecutable de la música («Spotify.exe»), que no se envía a los destinos
-    /// con `no_music`. Vacío: no se separa.
-    pub music_app: String,
+    /// Ejecutables de la música («Spotify.exe»), que no se envían a los destinos
+    /// con `no_music`. Vacío: no se separa. Antes era uno solo (`music_app`).
+    #[serde(alias = "music_app", deserialize_with = "one_or_many")]
+    pub music_apps: Vec<String>,
     /// Programas con su propio volumen. Vacío: todos al del sistema.
     pub app_volumes: Vec<AppVolume>,
     /// Lo que baja solo mientras hablas: un ejecutable o `DUCK_ALL`. Vacío: nada.
@@ -883,6 +894,17 @@ impl AudioSettings {
         !self.duck_app.is_empty() && self.duck_app != DUCK_ALL
     }
 
+    /// `exe` es uno de los programas de la música.
+    #[cfg(test)]
+    pub fn is_music(&self, exe: &str) -> bool {
+        self.music_apps.iter().any(|m| m.eq_ignore_ascii_case(exe))
+    }
+
+    /// Hay música que separar: algún programa elegido y el audio del sistema activado.
+    pub fn separates_music(&self) -> bool {
+        self.system_enabled && !self.music_apps.is_empty()
+    }
+
     /// ¿Hace falta separar los programas para oírlos como se pide?
     pub fn splits_apps(&self) -> bool {
         !self.app_volumes.is_empty() || self.ducks_one()
@@ -892,7 +914,7 @@ impl AudioSettings {
     pub fn apart(&self) -> Vec<String> {
         let mut apps: Vec<String> = Vec::new();
         let ducked = self.ducks_one().then_some(&self.duck_app);
-        for app in std::iter::once(&self.music_app).chain(self.app_volumes.iter().map(|v| &v.app)).chain(ducked) {
+        for app in self.music_apps.iter().chain(self.app_volumes.iter().map(|v| &v.app)).chain(ducked) {
             if !app.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
                 apps.push(app.clone());
             }
@@ -917,7 +939,7 @@ impl Default for AudioSettings {
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
-            music_app: String::new(),
+            music_apps: Vec::new(),
             app_volumes: Vec::new(),
             duck_app: String::new(),
             duck_to: 0.25,
@@ -4000,11 +4022,16 @@ impl Config {
         of_platform.find(|d| d.canvas == Canvas::Main).or(first)
     }
 
-    /// Separa la música de `app` (vacío: deja de separarla). De entrada sólo
-    /// YouTube se queda sin ella: puede cortar un directo por la música.
-    pub fn set_music_app(&mut self, app: String) {
-        let (off, first) = (app.is_empty(), self.audio.music_app.is_empty());
-        self.audio.music_app = app;
+    /// Cuenta `app` como música, o deja de contarlo si ya lo era. De entrada
+    /// sólo YouTube se queda sin ella: puede cortar un directo por la música.
+    pub fn toggle_music_app(&mut self, app: &str) {
+        let first = self.audio.music_apps.is_empty();
+        let before = self.audio.music_apps.len();
+        self.audio.music_apps.retain(|m| !m.eq_ignore_ascii_case(app));
+        if self.audio.music_apps.len() == before && !app.is_empty() {
+            self.audio.music_apps.push(app.to_string());
+        }
+        let off = self.audio.music_apps.is_empty();
         for dest in &mut self.destinations {
             if off {
                 dest.no_music = false;
@@ -4012,6 +4039,21 @@ impl Config {
                 dest.no_music = dest.platform == Platform::YouTube;
             }
         }
+    }
+
+    /// Deja de separar la música.
+    pub fn clear_music_apps(&mut self) {
+        for app in self.audio.music_apps.clone() {
+            self.toggle_music_app(&app);
+        }
+    }
+
+    /// El destino tal como se conecta (ver [`Destination::for_stream`]), y si
+    /// Twitch recibe aparte la pista sin la música para el vídeo guardado.
+    pub fn for_stream(&self, dest: &Destination) -> Destination {
+        let mut dest = dest.for_stream();
+        dest.vod_track = dest.platform == Platform::Twitch && !dest.no_music && !dest.vod_music && self.audio.separates_music();
+        dest
     }
 
     /// La segunda señal de YouTube, la del vertical, que va con su propia clave.
@@ -4170,6 +4212,21 @@ impl Config {
     }
 }
 
+/// Una lista, o un solo texto de una versión anterior (vacío: ninguno).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) if s.is_empty() => Vec::new(),
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -4243,14 +4300,49 @@ mod tests {
     fn separating_the_music_starts_with_youtube_only() {
         let mut config = Config { destinations: [Platform::Twitch, Platform::YouTube, Platform::Kick].map(Destination::new).into(), ..Config::default() };
         let without = |c: &Config| c.destinations.iter().filter(|d| d.no_music).map(|d| d.platform).collect::<Vec<_>>();
-        config.set_music_app("Spotify.exe".into());
+        config.toggle_music_app("Spotify.exe");
         assert_eq!(without(&config), [Platform::YouTube]);
-        // Cambiar de programa respeta lo elegido después.
+        // Añadir otro programa respeta lo elegido después.
         config.destinations[2].no_music = true;
-        config.set_music_app("foobar2000.exe".into());
+        config.toggle_music_app("chrome.exe");
+        assert_eq!(config.audio.music_apps, ["Spotify.exe", "chrome.exe"]);
         assert_eq!(without(&config), [Platform::YouTube, Platform::Kick]);
-        config.set_music_app(String::new());
-        assert!(without(&config).is_empty());
+        assert!(config.audio.is_music("SPOTIFY.EXE") && !config.audio.is_music("Discord.exe"));
+        config.toggle_music_app("spotify.exe");
+        assert_eq!(config.audio.music_apps, ["chrome.exe"], "quitar uno deja los demás");
+        assert_eq!(without(&config), [Platform::YouTube, Platform::Kick]);
+        config.clear_music_apps();
+        assert!(config.audio.music_apps.is_empty() && without(&config).is_empty());
+    }
+
+    #[test]
+    fn the_old_single_music_program_still_loads() {
+        let old: AudioSettings = serde_json::from_str(r#"{"music_app":"Spotify.exe"}"#).unwrap();
+        assert_eq!(old.music_apps, ["Spotify.exe"]);
+        let none: AudioSettings = serde_json::from_str(r#"{"music_app":""}"#).unwrap();
+        assert!(none.music_apps.is_empty());
+        let new: AudioSettings = serde_json::from_str(r#"{"music_apps":["a.exe","b.exe"]}"#).unwrap();
+        assert_eq!(new.music_apps, ["a.exe", "b.exe"]);
+        let saved = serde_json::to_string(&new).unwrap();
+        assert!(saved.contains("\"music_apps\":[\"a.exe\",\"b.exe\"]"), "{saved}");
+    }
+
+    #[test]
+    fn twitch_keeps_the_music_out_of_its_saved_video() {
+        let mut config = Config { destinations: [Platform::Twitch, Platform::Kick].map(Destination::new).into(), ..Config::default() };
+        config.audio.system_enabled = true;
+        let vod = |c: &Config| c.destinations.iter().map(|d| c.for_stream(d).vod_track).collect::<Vec<_>>();
+        assert_eq!(vod(&config), [false, false], "sin música que separar no hace falta");
+        config.toggle_music_app("Spotify.exe");
+        assert_eq!(vod(&config), [true, false], "de fábrica, en Twitch sólo en directo; Kick no tiene esa pista");
+        config.destinations[0].vod_music = true;
+        assert_eq!(vod(&config), [false, false], "también en el vídeo guardado");
+        config.destinations[0].vod_music = false;
+        config.destinations[0].no_music = true;
+        assert_eq!(vod(&config), [false, false], "sin música no hay nada que quitar");
+        config.destinations[0].no_music = false;
+        config.audio.system_enabled = false;
+        assert_eq!(vod(&config), [false, false]);
     }
 
     #[test]

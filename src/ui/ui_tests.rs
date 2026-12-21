@@ -394,6 +394,12 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let mut config = test_config();
     config.vertical.enabled = true;
     config.add_vertical_destination(Platform::YouTube);
+    // La música separada en dos programas: Twitch con su elección de tres y los demás con su interruptor.
+    config.audio.system_enabled = true;
+    config.audio.music_apps = vec!["Spotify.exe".into(), "chrome.exe".into()];
+    for dest in &mut config.destinations {
+        dest.enabled = true;
+    }
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
@@ -1219,7 +1225,7 @@ fn song_source_looks(cx: &mut TestAppContext) {
     let id = cx
         .update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| {
-                m.config.audio.music_app = "Spotify.exe".into();
+                m.config.audio.music_apps = vec!["Spotify.exe".into()];
                 dialogs::add_source(m, dialogs::NewSource::Song, window, cx);
             });
             frame(window, cx);

@@ -354,7 +354,7 @@ impl Bot {
         let Some(main) = self.main.upgrade() else { return };
         let Some(ix) = self.brain.songs.iter().position(|s| s.id == id) else { return };
         let Some(song) = self.brain.songs.remove(ix) else { return };
-        let spotify = main.read(cx).config.audio.music_app.to_lowercase().contains("spotify");
+        let spotify = main.read(cx).config.audio.music_apps.iter().any(|a| a.to_lowercase().contains("spotify"));
         cx.open_url(&song.url(spotify));
         // Un enlace en pantalla no dice nada: quién la pidió, sí.
         let shown = if song.text.contains("://") { trf!("pedida por {}", "requested by {}", song.name) } else { song.text };

@@ -801,7 +801,8 @@ struct AppInput {
 struct Apart {
     /// ¿Se están capturando? Si no, todo sale de `Mixer::system`.
     on: bool,
-    music: String,
+    /// Los programas de la música (ver `AudioSettings::music_apps`).
+    music: Vec<String>,
     volumes: Vec<AppVolume>,
     /// Lo que baja al hablar (ver `AudioSettings::duck_app`) y a cuánto.
     duck: String,
@@ -1162,7 +1163,7 @@ impl Mixer {
             let own = app.exe.as_ref().and_then(|exe| apart.volumes.iter().find(|v| v.app.eq_ignore_ascii_case(exe)));
             input.set_volume(volume * own.map_or(1.0, |v| v.volume));
             input.set_muted(muted || own.is_some_and(|v| v.muted));
-            let is_music = app.exe.as_ref().is_some_and(|exe| exe.eq_ignore_ascii_case(&apart.music));
+            let is_music = app.exe.as_ref().is_some_and(|exe| apart.music.iter().any(|m| exe.eq_ignore_ascii_case(m)));
             add(&input, if is_music { &mut music } else { &mut apps }, apart.ducks(app.exe.as_deref()));
             true
         });
@@ -1253,7 +1254,7 @@ impl Mixer {
     pub fn set_apart(&self, on: bool, audio: &AudioSettings) {
         *self.apart.lock() = Apart {
             on,
-            music: audio.music_app.clone(),
+            music: audio.music_apps.clone(),
             volumes: audio.app_volumes.clone(),
             duck: audio.duck_app.clone(),
             duck_to: audio.duck_to,
@@ -1745,7 +1746,7 @@ mod tests {
             mixer.add_app(input, exe.map(str::to_string));
         }
         let audio = AudioSettings {
-            music_app: "spotify.exe".into(),
+            music_apps: vec!["spotify.exe".into()],
             app_volumes: vec![AppVolume { app: "discord.exe".into(), volume: 0.25, muted: false }],
             ..Default::default()
         };

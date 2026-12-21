@@ -71,6 +71,13 @@ impl Hub {
     }
 
     fn forward(&self, pkt: &MediaPacket) {
+        if pkt.track == flv::VOD && pkt.kind == flv::PacketKind::Audio {
+            // La pista del vídeo guardado de Twitch: sólo para la emisión.
+            if let Some(b) = self.broadcaster.read().as_ref() {
+                b.push(pkt);
+            }
+            return;
+        }
         if pkt.header {
             self.headers.lock().update(pkt);
         }
@@ -127,10 +134,19 @@ impl AudioFanout {
         }
         if pkt.track != 0 {
             // A otra frecuencia o sin la música: sólo para los destinos que la piden, nunca para la
-            // grabación ni para Enhanced Broadcasting.
-            for hub in self.hubs.read().iter().filter(|h| h.interleaver.is_none()) {
-                if let Some(b) = hub.broadcaster.read().as_ref() {
-                    b.push(&pkt);
+            // grabación. A Enhanced Broadcasting, sólo la mezcla sin música como pista del vídeo
+            // guardado (en orden con su vídeo: pasa por el intercalado).
+            let vod = (!pkt.header && pkt.track == flv::audio_variant(SAMPLE_RATE, true)).then(|| flv::vod_audio(&pkt));
+            for hub in self.hubs.read().iter() {
+                if hub.interleaver.is_none() {
+                    if let Some(b) = hub.broadcaster.read().as_ref() {
+                        b.push(&pkt);
+                    }
+                } else if let Some(vod) = &vod {
+                    let wanted = hub.broadcaster.read().as_ref().is_some_and(Broadcaster::wants_vod);
+                    if wanted {
+                        hub.push(vod);
+                    }
                 }
             }
             return;
@@ -1202,7 +1218,7 @@ impl Engine {
         let mixer = &self.inner.mixer;
         let mut sessions = self.inner.audio_sessions.lock();
         let audio = sessions.settings.clone();
-        let needed = audio.splits_apps() || (!audio.music_app.is_empty() && mixer.needs_music_apart());
+        let needed = audio.splits_apps() || (!audio.music_apps.is_empty() && mixer.needs_music_apart());
         let want = (audio.system_enabled && needed).then(|| audio.apart());
         if want.as_ref() != sessions.apps.as_ref().map(|(apps, _)| apps) {
             sessions.apps = want.and_then(|apps| {
@@ -1331,8 +1347,13 @@ impl Engine {
     /// Codifica el audio también como lo pide cada destino: a otra frecuencia
     /// (ver `Platform::audio_rate`) o sin la música. Necesita la sesión ya creada.
     fn ensure_audio_tracks(&self, destinations: &[Destination], config: &Config) -> Result<()> {
-        for (rate, clean) in
-            destinations.iter().map(|d| (d.platform.audio_rate(), d.no_music)).filter(|v| *v != (SAMPLE_RATE, false))
+        // Twitch con la música sólo en directo: también la mezcla sin ella, para el vídeo guardado.
+        let vod = destinations.iter().filter(|d| d.vod_track).map(|_| (SAMPLE_RATE, true));
+        for (rate, clean) in destinations
+            .iter()
+            .map(|d| (d.platform.audio_rate(), d.no_music))
+            .chain(vod)
+            .filter(|v| *v != (SAMPLE_RATE, false))
         {
             let Some(audio) = self.inner.session.lock().as_ref().map(|s| s.audio.clone()) else { return Ok(()) };
             self.inner.mixer.add_track(rate, if clean { Bus::Clean } else { Bus::Full }, config.output.audio_bitrate_kbps, Box::new(move |pkt| audio.push(pkt)))?;
@@ -1347,7 +1368,7 @@ impl Engine {
         let wanted = [
             (Bus::Mic, audio.mic_enabled),
             (Bus::Desktop, audio.system_enabled),
-            (Bus::Music, audio.system_enabled && !audio.music_app.is_empty()),
+            (Bus::Music, audio.separates_music()),
         ];
         for (bus, _) in wanted.into_iter().filter(|(_, on)| *on) {
             let Some(fanout) = self.inner.session.lock().as_ref().map(|s| s.audio.clone()) else { return Ok(()) };
@@ -1571,7 +1592,7 @@ impl Engine {
             return Ok(());
         }
         let destinations: Vec<_> =
-            config.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(Destination::for_stream).collect();
+            config.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(|d| config.for_stream(d)).collect();
         if destinations.is_empty() {
             bail!(tr(
                 "No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.",
@@ -1662,7 +1683,7 @@ impl Engine {
         if !dest.is_configured() {
             bail!("{}", trf!("{}: falta el servidor o la clave", "{}: missing server or stream key", dest.name));
         }
-        let dest = &dest.for_stream();
+        let dest = &config.for_stream(dest);
         if dest.uses_enhanced(config) {
             self.start_enhanced(dest, config);
             return Ok(());
@@ -2968,7 +2989,7 @@ fn a_recording_can_carry_separate_audio_tracks() {
     let mut cfg = Config::default();
     // En las pruebas no se abre ningún dispositivo: son pistas en silencio.
     (cfg.audio.mic_enabled, cfg.audio.system_enabled) = (true, true);
-    cfg.audio.music_app = "Spotify.exe".into();
+    cfg.audio.music_apps = vec!["Spotify.exe".into()];
     cfg.output.record_dir = files.path().to_str().unwrap().to_owned();
     cfg.output.record_tracks = true;
     let (engine, _preview) = Engine::new(&cfg);

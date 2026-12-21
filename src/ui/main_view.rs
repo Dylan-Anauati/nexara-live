@@ -1430,6 +1430,15 @@ impl MainView {
     }
 
     /// Volumen propio de un programa; `None` lo deja como los demás.
+    /// Twitch: la música siempre `(false, true)`, sólo en directo `(false, false)`
+    /// o nunca `(true, _)` (`no_music`, `vod_music`).
+    pub fn set_twitch_music(&mut self, id: u64, (no_music, vod_music): (bool, bool), cx: &mut Context<Self>) {
+        if let Some(d) = self.config.destinations.iter_mut().find(|d| d.id == id) {
+            (d.no_music, d.vod_music) = (no_music, vod_music && !no_music);
+            self.settings_changed(cx);
+        }
+    }
+
     pub fn set_app_volume(&mut self, app: &str, volume: Option<f32>, cx: &mut Context<Self>) {
         let volumes = &mut self.config.audio.app_volumes;
         match (volumes.iter_mut().find(|v| v.app.eq_ignore_ascii_case(app)), volume) {

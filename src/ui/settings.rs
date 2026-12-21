@@ -2018,32 +2018,47 @@ impl SettingsView {
             .when(cfg!(windows), |el| el.child(self.music_group(cx)).child(self.duck_group(cx)).child(self.volumes_group(cx)))
     }
 
-    /// Qué programa es la música y en qué destinos se oye.
+    /// Qué programas son la música y en qué destinos se oye.
     fn music_group(&self, cx: &App) -> AnyElement {
         let main = &self.main;
         let m = main.read(cx);
-        let app = m.config.audio.music_app.clone();
+        let apps = m.config.audio.music_apps.clone();
         let system_on = m.config.audio.system_enabled;
         let streaming = m.engine.is_streaming();
         let name = app_name;
-        let label = if app.is_empty() { tr("No separar", "Don't separate").into() } else { name(&app) };
-        let (weak, current) = (main.downgrade(), app.clone());
+        let label = if apps.is_empty() {
+            tr("No separar", "Don't separate").to_string()
+        } else {
+            apps.iter().map(|a| name(a)).collect::<Vec<_>>().join(", ")
+        };
+        let (weak, current) = (main.downgrade(), apps.clone());
         let picker = Button::new("music-app").outline().small().label(label).dropdown_caret(true).disabled(!system_on).dropdown_menu(
             move |mut menu, _, _| {
                 // Se leen al abrir: los programas con sonido cambian a cada rato.
-                let mut apps = crate::engine::list_audio_apps();
-                for exe in ["Spotify.exe", current.as_str()] {
-                    if !exe.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(exe)) {
-                        apps.insert(0, exe.to_string());
+                let mut found = crate::engine::list_audio_apps();
+                for exe in std::iter::once("Spotify.exe").chain(current.iter().map(String::as_str)) {
+                    if !found.iter().any(|a| a.eq_ignore_ascii_case(exe)) {
+                        found.insert(0, exe.to_string());
                     }
                 }
-                let none = (tr("No separar", "Don't separate").to_string(), String::new());
-                for (label, exe) in std::iter::once(none).chain(apps.into_iter().map(|exe| (name(&exe), exe))) {
+                let weak_none = weak.clone();
+                menu = menu.item(PopupMenuItem::new(tr("No separar", "Don't separate")).checked(current.is_empty()).on_click(
+                    move |_, _, cx| {
+                        weak_none
+                            .update(cx, |m, cx| {
+                                m.config.clear_music_apps();
+                                m.audio_changed(cx);
+                            })
+                            .ok();
+                    },
+                ));
+                // Cada uno se marca o desmarca: puede haber varios (Spotify y el navegador).
+                for exe in found {
                     let weak = weak.clone();
-                    let checked = exe.eq_ignore_ascii_case(&current);
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                    let checked = current.iter().any(|c| c.eq_ignore_ascii_case(&exe));
+                    menu = menu.item(PopupMenuItem::new(name(&exe)).checked(checked).on_click(move |_, _, cx| {
                         weak.update(cx, |m, cx| {
-                            m.config.set_music_app(exe.clone());
+                            m.config.toggle_music_app(&exe);
                             m.audio_changed(cx);
                         })
                         .ok();
@@ -2053,11 +2068,11 @@ impl SettingsView {
             },
         );
         let mut rows = vec![row(
-            tr("Programa de la música", "Music program"),
+            tr("Programas de la música", "Music programs"),
             Some(if system_on {
                 tr(
-                    "Elige en qué plataformas se oye. Las grabaciones la llevan siempre.",
-                    "Choose which platforms hear it. Recordings always include it.",
+                    "Marca uno o varios y elige en qué plataformas se oyen. Las grabaciones la llevan siempre.",
+                    "Tick one or more and choose which platforms hear them. Recordings always include it.",
                 )
             } else {
                 tr("Activa el audio del sistema para separarla.", "Turn on system audio to separate it.")
@@ -2065,31 +2080,37 @@ impl SettingsView {
             picker,
             cx,
         )];
-        if !app.is_empty() {
+        if !apps.is_empty() {
             for (ix, dest) in m.config.destinations.iter().enumerate().filter(|(_, d)| d.enabled) {
                 let id = dest.id;
+                let twitch = dest.platform == Platform::Twitch;
                 let hint = match () {
                     _ if streaming => Some(tr("Se puede cambiar al terminar el directo.", "You can change it once the stream ends.")),
                     _ if dest.no_music && dest.enhanced => Some(tr(
                         "Sin música, Twitch recibe la emisión normal: sin Enhanced Broadcasting ni vertical.",
                         "Without music, Twitch gets the regular stream: no Enhanced Broadcasting or vertical.",
                     )),
+                    _ if twitch && !dest.no_music && !dest.vod_music => Some(tr(
+                        "Se oye en el directo, pero el vídeo guardado y los clips van sin ella.",
+                        "Heard live, but the saved video and clips go without it.",
+                    )),
                     _ => None,
                 };
-                rows.push(row(
-                    trf!("Se oye en {}", "Heard on {}", dest.name),
-                    hint,
-                    Switch::new(("music-on", ix)).checked(!dest.no_music).disabled(streaming).on_change(on(
-                        main,
-                        move |m, on: &bool, _, cx| {
+                let control = if twitch {
+                    music_choice(main, ix, id, dest, streaming).into_any_element()
+                } else {
+                    Switch::new(("music-on", ix))
+                        .checked(!dest.no_music)
+                        .disabled(streaming)
+                        .on_change(on(main, move |m, on: &bool, _, cx| {
                             if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
                                 d.no_music = !*on;
                                 m.settings_changed(cx);
                             }
-                        },
-                    )),
-                    cx,
-                ));
+                        }))
+                        .into_any_element()
+                };
+                rows.push(row(trf!("Se oye en {}", "Heard on {}", dest.name), hint, control, cx));
             }
         }
         group(tr("Música", "Music"), rows, cx).into_any_element()
@@ -2107,7 +2128,7 @@ impl SettingsView {
             DUCK_ALL => tr("Todo el sonido del equipo", "All computer sound").to_string(),
             exe => app_name(exe),
         };
-        let music = if audio.music_app.is_empty() { "Spotify.exe".to_string() } else { audio.music_app.clone() };
+        let music = audio.music_apps.first().cloned().unwrap_or_else(|| "Spotify.exe".to_string());
         let weak = main.downgrade();
         let picker = Button::new("duck-app").outline().small().label(name(&current)).dropdown_caret(true).disabled(!system_on).dropdown_menu({
             let current = current.clone();
@@ -2867,6 +2888,34 @@ pub(super) fn app_menu(
         }
         menu
     }
+}
+
+/// Twitch: la música siempre, sólo en el directo (el vídeo guardado y los
+/// clips sin ella) o nunca.
+fn music_choice(main: &Entity<MainView>, ix: usize, id: u64, dest: &Destination, streaming: bool) -> impl IntoElement {
+    let label = |no_music: bool, vod_music: bool| match (no_music, vod_music) {
+        (true, _) => tr("Nunca", "Never"),
+        (false, true) => tr("Siempre", "Always"),
+        (false, false) => tr("Sólo en directo", "Live only"),
+    };
+    let current = (dest.no_music, dest.vod_music);
+    let weak = main.downgrade();
+    Button::new(("music-twitch", ix))
+        .outline()
+        .small()
+        .label(label(current.0, current.1))
+        .dropdown_caret(true)
+        .disabled(streaming)
+        .dropdown_menu(move |mut menu, _, _| {
+            for choice in [(false, false), (false, true), (true, false)] {
+                let weak = weak.clone();
+                let checked = choice == (current.0, current.1 && !current.0);
+                menu = menu.item(PopupMenuItem::new(label(choice.0, choice.1)).checked(checked).on_click(move |_, _, cx| {
+                    weak.update(cx, |m, cx| m.set_twitch_music(id, choice, cx)).ok();
+                }));
+            }
+            menu
+        })
 }
 
 /// «Discord.exe» → «Discord».
