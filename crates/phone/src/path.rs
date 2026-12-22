@@ -220,6 +220,13 @@ mod tests {
     }
 
     #[test]
+    fn same_signature_as_the_phone() {
+        let session = [1, 2, 3, 4, 5, 6, 7, 8];
+        let hex: String = sign(&"0".repeat(64), PROBE, session, 7).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "5001020304050607080000000741e2c4f1af281197e296b1727302e98e");
+    }
+
+    #[test]
     fn signed_packets_are_checked() {
         let p = sign(KEY, ALIVE, [1; 8], 9);
         assert_eq!(check(KEY, &p), Some((ALIVE, [1; 8], 9)));
