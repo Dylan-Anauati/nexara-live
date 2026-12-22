@@ -199,7 +199,8 @@ mod tests {
     fn an_old_probe_is_ignored() {
         let b = socket();
         let b_at = b.local_addr().unwrap();
-        let until = Instant::now() + Duration::from_millis(1500);
+        // Con margen: con toda la batería a la vez, este hilo puede tardar en arrancar.
+        let until = Instant::now() + Duration::from_secs(4);
         let listener = std::thread::spawn(move || punch(&[b], KEY, &[], until));
         let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
         raw.set_read_timeout(Some(Duration::from_millis(300))).unwrap();

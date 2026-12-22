@@ -30,8 +30,28 @@ pub enum Status {
     PortBusy,
 }
 
+/// Por dónde llega el celular.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Route {
+    /// Por la red de casa.
+    #[default]
+    Local,
+    /// Por internet, con camino directo (llega a través del puente, desde este mismo equipo).
+    Direct,
+}
+
+impl Route {
+    pub fn of(from: std::net::SocketAddr) -> Route {
+        if from.ip().is_loopback() { Route::Direct } else { Route::Local }
+    }
+}
+
+/// El servicio de encuentro. En pruebas, otro con `NEXARA_MEET_URL`.
+pub const MEET_URL: &str = "https://encuentro.nexara.lat";
+
 #[derive(Default)]
 pub struct Phone {
+    route: Mutex<Route>,
     link: Mutex<Option<LinkSettings>>,
     status: Mutex<Status>,
     last_image: Mutex<Option<Instant>>,
@@ -51,6 +71,11 @@ pub struct Phone {
 impl Phone {
     pub fn status(&self) -> Status {
         *self.status.lock()
+    }
+
+    /// Por dónde llegó la última vez que se conectó.
+    pub fn route(&self) -> Route {
+        *self.route.lock()
     }
 
     /// Cuándo llegó la última imagen.
@@ -181,7 +206,10 @@ mod live {
     use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
     use crate::i18n::tr;
     use crate::phone_cut::Signal;
-    use phone_camera::pairing::{FIND_PORT, Finder, derive, other_app_password};
+    use phone_camera::candidates::STUN_SERVERS;
+    use phone_camera::pairing::{CONTROL_PORT, FIND_PORT, Finder, derive, other_app_password};
+    use phone_camera::street::{STREET_PORT, Street, StreetSettings};
+    use std::net::ToSocketAddrs;
     use phone_camera::playout::Clock;
     use phone_camera::receiver::{Event, Passwords, Receiver};
     use phone_camera::ts::Unit;
@@ -227,6 +255,21 @@ mod live {
         // Sin él, el teléfono sólo prueba con la dirección del código.
         let _finder = Finder::start((home, FIND_PORT).into(), &link.key, link.port, phone.seen_live.clone())
             .inspect_err(|e| log::warn!("El celular no podrá buscar este equipo: {e}"));
+        // Por internet: en pruebas sólo con un servicio de encuentro de mentira.
+        let meet_url = std::env::var("NEXARA_MEET_URL").ok().or_else(|| (!cfg!(test)).then(|| MEET_URL.to_string()));
+        let _street = meet_url.map(|meet_url| {
+            let stun = STUN_SERVERS.iter().filter_map(|s| s.to_socket_addrs().ok()?.find(|a| a.is_ipv4())).collect();
+            Street::start(StreetSettings {
+                meet_url,
+                key: link.key.clone(),
+                bind: home.into(),
+                port: if home.is_loopback() { 0 } else { STREET_PORT },
+                video: (Ipv4Addr::LOCALHOST, link.port).into(),
+                control: (Ipv4Addr::LOCALHOST, CONTROL_PORT).into(),
+                stun,
+                router: !home.is_loopback(),
+            })
+        });
         let mut player = match Player::new(phone, slot, turn) {
             Ok(player) => player,
             Err(e) => {
@@ -314,8 +357,10 @@ mod live {
 
         pub fn event(&mut self, event: Event, now: Instant) {
             match event {
-                Event::Connected(_) => {
-                    log::info!("Celular conectado");
+                Event::Connected(from) => {
+                    let route = Route::of(from);
+                    log::info!("Celular conectado ({route:?})");
+                    *self.phone.route.lock() = route;
                     self.clock = Clock::new(MARGIN);
                     self.waiting.clear();
                     self.phone.set_status(self.turn, Status::Connected { since: now });
@@ -441,6 +486,13 @@ mod tests {
         engine.set_scene(&cfg.scenes[0]);
         assert!(!phone.audible(), "oculto no suena");
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_phone_through_the_bridge_is_direct() {
+        assert_eq!(Route::of("127.0.0.1:5000".parse().unwrap()), Route::Direct);
+        assert_eq!(Route::of("192.168.1.20:5000".parse().unwrap()), Route::Local);
+        assert_eq!(Phone::default().route(), Route::Local);
     }
 
     #[test]

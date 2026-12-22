@@ -10,6 +10,9 @@ description = "El celular como cámara: recibir SRT, separar MPEG-TS, emparejar 
 name = "phone_camera"
 
 [dependencies]
+base64 = "0.22"
+serde_json = "1"
+tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
 aes-gcm = "0.10"
 bytes = "1"
 getrandom = "0.3"

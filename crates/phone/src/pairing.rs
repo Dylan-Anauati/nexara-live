@@ -15,6 +15,8 @@ use std::time::Duration;
 pub const FIND_PORT: u16 = 4547;
 /// Por donde llega el vídeo.
 pub const VIDEO_PORT: u16 = 4548;
+/// El mando del celular, en UDP (en la red de casa y detrás del puente).
+pub const CONTROL_PORT: u16 = 4549;
 /// Cómo se presenta la app de NEXARA al conectar; las demás usan otra clave.
 pub const STREAM: &str = "celular";
 
