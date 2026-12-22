@@ -297,7 +297,8 @@ mod live {
         // Por internet: en pruebas sólo con un servicio de encuentro de mentira.
         let meet_url = std::env::var("NEXARA_MEET_URL").ok().or_else(|| (!cfg!(test)).then(|| MEET_URL.to_string()));
         let _street = meet_url.map(|meet_url| {
-            let stun = STUN_SERVERS.iter().filter_map(|s| s.to_socket_addrs().ok()?.find(|a| a.is_ipv4())).collect();
+            let stun: phone_camera::street::Stun =
+                Arc::new(|| STUN_SERVERS.iter().filter_map(|s| s.to_socket_addrs().ok()?.find(|a| a.is_ipv4())).collect());
             Street::start(StreetSettings {
                 meet_url,
                 key: link.key.clone(),

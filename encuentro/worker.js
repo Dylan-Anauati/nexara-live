@@ -33,18 +33,25 @@ export class Sala extends DurableObject {
       for (const viejo of this.ctx.getWebSockets()) viejo.close(4000, "otro PC");
       const [cliente, servidor] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(servidor);
+      // Para elegir siempre el más reciente, aunque el viejo tarde en irse.
+      servidor.serializeAttachment({ desde: Date.now() });
       return new Response(null, { status: 101, webSocket: cliente });
     }
     if (request.method !== "POST") return respuesta(405);
     if (Number(request.headers.get("content-length") ?? 0) > MAX) return respuesta(413);
     const cuerpo = new Uint8Array(await request.arrayBuffer());
     if (cuerpo.length > MAX) return respuesta(413);
+    // El PC más reciente: uno viejo medio muerto puede seguir en la lista un rato.
+    const pc = this.ctx
+      .getWebSockets()
+      .filter((ws) => ws.readyState === 1)
+      .sort((a, b) => (b.deserializeAttachment()?.desde ?? 0) - (a.deserializeAttachment()?.desde ?? 0))[0];
+    if (!pc) return respuesta(404, "el PC no está esperando");
+    // Sólo cuentan las tarjetas con el PC presente: al volver, el celular entra enseguida.
     const ahora = Date.now();
     this.tarjetas = this.tarjetas.filter((t) => ahora - t < MINUTO);
     if (this.tarjetas.length >= POR_SALA) return respuesta(429);
     this.tarjetas.push(ahora);
-    const [pc] = this.ctx.getWebSockets();
-    if (!pc) return respuesta(404, "el PC no está esperando");
     const id = this.siguiente++;
     const vuelta = new Promise((listo) => {
       this.esperando.set(id, listo);

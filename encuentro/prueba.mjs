@@ -71,6 +71,14 @@ try {
   // cuerpo_grande_413
   assert.equal((await tarjeta(sala(1), "x".repeat(2049), "5.5.5.5")).status, 413);
 
+  // sin_pc_no_gasta_el_limite: mientras el PC no está, las tarjetas no cuentan
+  const vacias = [];
+  for (let i = 0; i < 7; i++) vacias.push((await tarjeta(sala(7), "x", `8.8.8.${i}`)).status);
+  assert.deepEqual(vacias, [404, 404, 404, 404, 404, 404, 404]);
+  const septima = await pc(sala(7));
+  assert.equal((await tarjeta(sala(7), "x", "8.8.9.1")).status, 200, "al volver el PC, el celular entra");
+  septima.close();
+
   // muchas_tarjetas_429 (por sala: 6 por minuto)
   const quinta = await pc(sala(5));
   const estados = [];

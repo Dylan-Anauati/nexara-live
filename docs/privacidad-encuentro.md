@@ -11,4 +11,4 @@ Cuando el teléfono no encuentra al PC en la red de casa, los dos se ponen en co
 - Mientras se conectan, el servicio, Cloudflare y los servidores STUN públicos que usan los equipos para saber su dirección de internet **ven las direcciones de internet** del PC y del teléfono. No se guardan en disco: la sala desaparece cuando el PC deja de esperar.
 - Para que el PC pueda recibir desde la calle, puede pedirle a tu router que abra un puerto (UPnP), como ya hace con el vídeo.
 - Cloudflare puede guardar registros técnicos de las conexiones (dirección de internet, fecha y hora) según su propia política de privacidad.
-- Si no usas el celular fuera de casa, el PC sigue conectándose al servicio para esperar al teléfono mientras la fuente «Celular» está en una escena; puedes evitarlo desactivando «En la calle» en las propiedades de la fuente.
+- Mientras la fuente «Celular» está en una escena, el PC se mantiene conectado al servicio para esperar al teléfono, aunque no salgas de casa. Para evitarlo, quita la fuente «Celular» de tus escenas.

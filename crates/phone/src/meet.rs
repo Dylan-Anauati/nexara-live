@@ -19,7 +19,7 @@ use crate::seal::{open, seal};
 pub const MAX_ADDRS: usize = 8;
 /// Una tarjeta de hace más de esto no vale.
 const FRESH_MS: u64 = 60_000;
-const PING: Duration = Duration::from_secs(30);
+const PING: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
 const MOST_WAIT: Duration = Duration::from_secs(60);
 
 /// El nombre de la sala en el servicio: un resumen de la clave, que no la deja ver.
@@ -153,10 +153,16 @@ fn serve(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, key: &str, answer: &mut A
         _ => Ok(()),
     };
     let mut pinged = Instant::now();
+    // Un «ping» sin «pong» en todo un intervalo: la conexión está medio muerta; se vuelve a llamar.
+    let mut unanswered: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             let _ = ws.close(None);
             let _ = ws.flush();
+            return;
+        }
+        if unanswered.is_some_and(|at| at.elapsed() >= PING) {
+            log::info!("El servicio de encuentro no contesta: se vuelve a llamar");
             return;
         }
         if pinged.elapsed() >= PING {
@@ -164,8 +170,10 @@ fn serve(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, key: &str, answer: &mut A
                 return;
             }
             pinged = Instant::now();
+            unanswered.get_or_insert(pinged);
         }
         match ws.read() {
+            Ok(Message::Text(text)) if text.as_str() == "pong" => unanswered = None,
             Ok(Message::Text(text)) => {
                 if let Some(reply) = handle(text.as_str(), key, answer) {
                     if ws.send(Message::text(reply)).is_err() {
@@ -255,7 +263,10 @@ pub(crate) mod tests {
                     if ws.send(tungstenite::Message::text(text)).is_err() { break; }
                     loop {
                         match ws.read() {
-                            Ok(tungstenite::Message::Text(t)) if t.as_str() == "ping" => continue,
+                            Ok(tungstenite::Message::Text(t)) if t.as_str() == "ping" => {
+                                let _ = ws.send(tungstenite::Message::text("pong"));
+                                continue;
+                            }
                             Ok(tungstenite::Message::Text(t)) => { let _ = back.send(t.to_string()); break; }
                             _ => break,
                         }
@@ -297,6 +308,27 @@ pub(crate) mod tests {
             if answers == 2 { break; }
         }
         assert_eq!((connections, answers), (2, 2), "vuelve a conectar y contesta la segunda");
+    }
+
+    #[test]
+    fn a_silent_service_is_left_and_called_again() {
+        // Una conexión medio muerta: acepta, pero nunca contesta «pong».
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (Ok(s), tx) = (s, tx.clone()) else { continue };
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(s) else { return };
+                    let _ = tx.send(());
+                    while ws.read().is_ok() {}
+                });
+            }
+        });
+        let _meet = Meet::start(&url, KEY, Box::new(|_| None));
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        rx.recv_timeout(Duration::from_secs(4)).expect("sin «pong», cuelga y vuelve a llamar");
     }
 
     #[test]

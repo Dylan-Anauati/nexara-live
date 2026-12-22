@@ -3,7 +3,7 @@
 //! cola que el control externo. La página web de control no cambia.
 
 use crate::control::{Order, Request};
-use phone_camera::remote::{Remote, Reply, State};
+use phone_camera::remote::{Handled, Remote, Reply, State};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +62,15 @@ impl Server {
             let mut buf = [0u8; 4096];
             while !stopped.load(Ordering::Relaxed) {
                 let Ok((len, from)) = socket.recv_from(&mut buf) else { continue };
-                let Some((path, seal)) = remote.handle(&buf[..len]) else { continue };
+                let (path, seal) = match remote.handle(&buf[..len]) {
+                    Some(Handled::New(path, seal)) => (path, seal),
+                    // Se perdió la respuesta: se contesta lo mismo sin repetir la orden.
+                    Some(Handled::Again(sealed)) => {
+                        let _ = socket.send_to(&sealed, from);
+                        continue;
+                    }
+                    None => continue,
+                };
                 let body = match order(&path) {
                     Some(order) => {
                         let (tx, rx) = sync_channel(1);
@@ -71,7 +79,9 @@ impl Server {
                     }
                     None => None,
                 };
-                let _ = socket.send_to(&seal(reply(body)), from);
+                let sealed = seal(reply(body));
+                remote.kept(&sealed);
+                let _ = socket.send_to(&sealed, from);
             }
         })?;
         Ok(Self { stop, address, thread: Some(thread) })

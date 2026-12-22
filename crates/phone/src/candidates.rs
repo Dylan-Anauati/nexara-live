@@ -118,6 +118,14 @@ impl RouterPort {
     pub fn public(&self) -> SocketAddr {
         self.public
     }
+
+    /// Alarga el permiso del router (vence a las 2 h). Sin soltar el puerto.
+    pub fn renew(&self) -> bool {
+        let Some(IpAddr::V4(local)) = route((Ipv4Addr::new(192, 0, 2, 1), 9).into()) else { return false };
+        self.gateway
+            .add_port(igd_next::PortMappingProtocol::UDP, self.port, SocketAddr::new(local.into(), self.port), Self::LEASE, "NEXARA LIVE")
+            .is_ok()
+    }
 }
 
 impl Drop for RouterPort {

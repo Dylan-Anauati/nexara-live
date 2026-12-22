@@ -153,11 +153,97 @@ pub fn punch(sockets: &[Arc<UdpSocket>], key: &str, theirs: &[SocketAddr], until
     won.map(|(c, _)| c)
 }
 
+/// Como `punch`, pero sin elegir: el PC sigue al celular. Sondea para abrir sus puertas,
+/// contesta los sondeos y se queda con la puerta y la dirección del primer «sigo aquí»
+/// firmado que llegue: así los dos usan siempre el mismo camino (IPv4 o IPv6).
+pub fn follow(sockets: &[Arc<UdpSocket>], key: &str, theirs: &[SocketAddr], until: Instant) -> Option<Chosen> {
+    let mut session = [0u8; 8];
+    getrandom::fill(&mut session).ok()?;
+    let befores: Vec<_> = sockets.iter().map(|s| s.read_timeout().ok().flatten()).collect();
+    for s in sockets {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(5)));
+    }
+    let (mut fresh, mut alive) = (Fresh::default(), Fresh::default());
+    let mut sent: HashMap<u32, Instant> = HashMap::new();
+    let mut rtts: HashMap<SocketAddr, Duration> = HashMap::new();
+    let (mut counter, mut next) = (0u32, Instant::now());
+    let mut buf = [0u8; 2048];
+    let mut found = None;
+    'outer: while Instant::now() < until {
+        let now = Instant::now();
+        if now >= next {
+            next = now + EVERY;
+            for s in sockets {
+                let v6 = s.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+                for to in theirs.iter().filter(|t| t.is_ipv6() == v6) {
+                    counter += 1;
+                    sent.insert(counter, now);
+                    let _ = s.send_to(&sign(key, PROBE, session, counter), to);
+                }
+            }
+            sent.retain(|_, at| now.duration_since(*at) < Duration::from_secs(5));
+        }
+        for s in sockets {
+            let Ok((n, from)) = s.recv_from(&mut buf) else { continue };
+            let data = &buf[..n];
+            if answer(key, s, data, from, &mut fresh, session) {
+                continue;
+            }
+            match check(key, data) {
+                Some((REPLY, sess, c)) if sess == session => {
+                    if let Some(at) = sent.get(&c) {
+                        rtts.entry(from).or_insert(now.duration_since(*at));
+                    }
+                }
+                Some((ALIVE, sess, c)) if sess != session && alive.accept(sess, c) => {
+                    found = Some(Chosen { socket: s.clone(), peer: from, rtt: rtts.get(&from).copied().unwrap_or_default() });
+                    break 'outer;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (s, before) in sockets.iter().zip(befores) {
+        let _ = s.set_read_timeout(before);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::UdpSocket;
     use std::sync::Arc;
+
+    const FOLLOW_KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn the_pc_follows_the_path_the_phone_chose() {
+        // El PC con dos puertas (como IPv4 e IPv6); el celular eligió la segunda.
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (theirs, b_at) = (vec![phone.local_addr().unwrap()], b.local_addr().unwrap());
+        let (sa, sb) = (a.clone(), b.clone());
+        let pc = std::thread::spawn(move || follow(&[sa, sb], FOLLOW_KEY, &theirs, Instant::now() + Duration::from_secs(3)));
+        std::thread::sleep(Duration::from_millis(200));
+        phone.send_to(&sign(FOLLOW_KEY, ALIVE, [7; 8], 1), b_at).unwrap();
+        let chosen = pc.join().unwrap().expect("sigue al celular");
+        assert_eq!(chosen.socket.local_addr().unwrap(), b_at);
+        assert_eq!(chosen.peer, phone.local_addr().unwrap());
+    }
+
+    #[test]
+    fn a_stranger_is_not_followed() {
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = a.local_addr().unwrap();
+        let theirs = vec![stranger.local_addr().unwrap()];
+        let pc = std::thread::spawn(move || follow(&[a], FOLLOW_KEY, &theirs, Instant::now() + Duration::from_millis(800)));
+        std::thread::sleep(Duration::from_millis(100));
+        stranger.send_to(&sign(&"2".repeat(64), ALIVE, [7; 8], 1), at).unwrap();
+        assert!(pc.join().unwrap().is_none(), "con otra clave no");
+    }
     use std::time::{Duration, Instant};
 
     const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
