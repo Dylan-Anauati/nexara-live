@@ -2606,7 +2606,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
                     | SourceKind::TwitchAlerts(_) | SourceKind::NowPlaying(_) | SourceKind::Goal(_)
-                    | SourceKind::Widget(_));
+                    | SourceKind::Widget(_) | SourceKind::Avatar(_));
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
@@ -2623,9 +2623,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         #[cfg(windows)]
         let feeds_changed = {
             let songs = inner.now_playing.songs();
+            let voice = inner.mixer.mic.voice_level();
             let mut changed = feeds_changed;
             for (comp, changed) in comps.iter_mut().zip(&mut changed) {
                 *changed |= comp.update_songs(&songs, any_live);
+                *changed |= comp.update_voice(voice);
                 *changed |= comp.goals_moving() | comp.widgets_moving() | comp.alert_gif_moving();
             }
             changed

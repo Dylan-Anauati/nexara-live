@@ -1254,6 +1254,55 @@ fn song_source_looks(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// «PNGtuber»: se abre su editor con las cuatro imágenes; la sensibilidad, el
+/// salto y quitar una imagen cambian la fuente.
+#[gpui_kit::test]
+fn avatar_source_settings(cx: &mut TestAppContext) {
+    use crate::config::AvatarStyle;
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Avatar, window, cx));
+            frame(window, cx);
+            main.read(cx).selected.expect("queda seleccionada")
+        })
+        .unwrap();
+    let style = |cx: &gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| match &m.source(id).unwrap().kind {
+            SourceKind::Avatar(style) => style.clone(),
+            kind => panic!("{kind:?}"),
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert_eq!(style(&cx), AvatarStyle::default());
+    let rect = main.read_with(&cx, |m, _| m.source(id).map(|s| (s.x, s.y, s.w, s.h)).unwrap());
+    assert!(rect.2 > 100.0 && rect.2 < 1920.0 / 2.0, "no ocupa toda la pantalla: {rect:?}");
+    for slot in 0..4 {
+        let selector: &'static str = Box::leak(format!("avatar-pick-{slot}").into_boxed_str());
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    let click = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        let button = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| frame(window, cx));
+    };
+    click(&mut cx, "avatar-sensitivity-2");
+    assert_eq!(style(&cx).sensitivity, 0.8);
+    click(&mut cx, "avatar-sensitivity-0");
+    assert_eq!(style(&cx).sensitivity, 0.2);
+    main.update(&mut cx, |m, cx| {
+        if let Some(SourceKind::Avatar(style)) = m.source_mut(id).map(|s| &mut s.kind) {
+            style.blink = "C:/parpadeo.png".into();
+        }
+        m.scene_changed(cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    click(&mut cx, "avatar-clear-2");
+    assert_eq!(style(&cx).blink, "", "la X quita la imagen");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 /// El botón «Actualizar» sólo sale con una versión nueva, y se pinta en cada fase.
 #[gpui_kit::test]
 fn update_button_follows_the_updater(cx: &mut TestAppContext) {

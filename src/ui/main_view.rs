@@ -4974,6 +4974,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::NowPlaying(_) => Icon::default().path("midulive/music.svg"),
         SourceKind::Goal(_) => AppIcon::Target.icon(),
         SourceKind::Widget(style) => widget_icon(style.kind),
+        SourceKind::Avatar(_) => AppIcon::Smile.icon(),
     }
 }
 
@@ -5069,7 +5070,8 @@ impl Dock {
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
                     .when(cfg!(windows), |menu| {
-                        menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal)).submenu_with_icon(
+                        menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal))
+                            .item(item("PNGtuber", AppIcon::Smile.icon(), dialogs::NewSource::Avatar)).submenu_with_icon(
                             Some(AppIcon::Sparkles.icon().mr_1()),
                             tr("Animaciones", "Animations"),
                             window,

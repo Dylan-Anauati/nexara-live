@@ -95,6 +95,7 @@ Sources → + → **Phone** shows a QR code. Scan it once with NEXARA LIVE for A
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
 - **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Its sound goes to the stream and the recordings; turn it off per source (Windows).
 - **Goal**: a bar that fills with your channel's total followers (live), new followers, subs or donations.
+- **PNGtuber** (Windows): a drawn character that opens its mouth when your microphone picks up your voice. Give it a quiet image, and optionally talking, blink and blink-while-talking images (transparent PNGs, all the same size). It blinks every few seconds and does a little hop when you start talking. If background noise opens its mouth, lower the sensitivity; a muted microphone keeps it quiet.
 - **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General. Windows can't keep its notifications out of a capture, so there the same row opens the Do not disturb settings: turn it on before you go live.
 
 ## Recording

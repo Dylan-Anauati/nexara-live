@@ -1251,6 +1251,66 @@ pub enum SourceKind {
     Goal(GoalStyle),
     /// Ruleta, jefe, créditos… (ver `crate::widgets`).
     Widget(WidgetStyle),
+    /// «PNGtuber»: un personaje dibujado que abre la boca cuando hablas.
+    Avatar(AvatarStyle),
+}
+
+/// Fuente «PNGtuber». Las imágenes son archivos PNG (mejor con fondo
+/// transparente), todas del mismo tamaño.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AvatarStyle {
+    /// Callado, con los ojos abiertos. Sin ella no se ve nada.
+    pub idle: String,
+    /// Hablando. Vacía: siempre `idle`.
+    pub talking: String,
+    /// Callado con los ojos cerrados. Vacía: no parpadea.
+    pub blink: String,
+    /// Hablando con los ojos cerrados. Vacía: mientras habla no parpadea.
+    pub blink_talking: String,
+    /// 0-1: cuánto tiene que sonar el micrófono para que cuente como voz.
+    pub sensitivity: f32,
+    /// Da un saltito al empezar a hablar.
+    pub bounce: bool,
+}
+
+impl Default for AvatarStyle {
+    fn default() -> Self {
+        Self {
+            idle: String::new(),
+            talking: String::new(),
+            blink: String::new(),
+            blink_talking: String::new(),
+            sensitivity: 0.5,
+            bounce: true,
+        }
+    }
+}
+
+impl AvatarStyle {
+    pub fn normalize(&mut self) {
+        self.sensitivity = if self.sensitivity.is_finite() { self.sensitivity.clamp(0.0, 1.0) } else { 0.5 };
+    }
+
+    /// Nivel del micrófono (0-1) a partir del que cuenta como voz: de -20 dBFS
+    /// (poco sensible) a -50 dBFS (muy sensible).
+    pub fn threshold(&self) -> f32 {
+        10f32.powf((-20.0 - 30.0 * self.sensitivity.clamp(0.0, 1.0)) / 20.0)
+    }
+
+    /// La imagen que toca.
+    pub fn image(&self, talking: bool, blinking: bool) -> &str {
+        fn or<'a>(a: &'a str, b: &'a str) -> &'a str {
+            if a.is_empty() { b } else { a }
+        }
+        let talking_image = or(&self.talking, &self.idle);
+        match (talking, blinking) {
+            (true, true) => or(&self.blink_talking, talking_image),
+            (true, false) => talking_image,
+            (false, true) => or(&self.blink, &self.idle),
+            (false, false) => &self.idle,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2578,6 +2638,7 @@ impl SourceKind {
                 | SourceKind::NowPlaying(_)
                 | SourceKind::Goal(_)
                 | SourceKind::Widget(_)
+                | SourceKind::Avatar(_)
         )
     }
 
@@ -2619,6 +2680,7 @@ impl SourceKind {
             SourceKind::NowPlaying(_) => tr("Canción", "Song"),
             SourceKind::Goal(_) => tr("Meta", "Goal"),
             SourceKind::Widget(style) => style.kind.label(),
+            SourceKind::Avatar(_) => "PNGtuber",
         }
     }
 }
@@ -2965,6 +3027,8 @@ impl Source {
             SourceKind::NowPlaying(style) => song_rect(style, cw, ch),
             SourceKind::Goal(style) => goal_rect(style, cw, ch),
             SourceKind::Widget(style) => style.rect(cw, ch),
+            // Abajo a la izquierda, como un personaje junto al juego.
+            SourceKind::Avatar(_) => ((cw * 0.02).round(), (ch * 0.4).round(), (ch * 0.58).round(), (ch * 0.58).round()),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -3911,6 +3975,7 @@ impl Config {
                     SourceKind::NowPlaying(style) => style.normalize(),
                     SourceKind::Goal(style) => style.normalize(),
                     SourceKind::Widget(style) => style.normalize(),
+                    SourceKind::Avatar(style) => style.normalize(),
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
                         c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
@@ -4231,6 +4296,27 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn avatar_picks_the_image_that_exists() {
+        let only = AvatarStyle { idle: "a".into(), ..AvatarStyle::default() };
+        for (talking, blinking) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(only.image(talking, blinking), "a", "con una sola imagen, siempre esa");
+        }
+        let all = AvatarStyle { idle: "a".into(), talking: "b".into(), blink: "c".into(), blink_talking: "d".into(), ..only.clone() };
+        assert_eq!([all.image(false, false), all.image(true, false), all.image(false, true), all.image(true, true)], ["a", "b", "c", "d"]);
+        let no_blink_talking = AvatarStyle { blink_talking: String::new(), ..all.clone() };
+        assert_eq!(no_blink_talking.image(true, true), "b", "hablando sin esa imagen, ojos abiertos");
+        // Más sensible, menos voz hace falta: de -20 a -50 dBFS.
+        let at = |sensitivity| AvatarStyle { sensitivity, ..AvatarStyle::default() }.threshold();
+        assert!((at(0.0) - 0.1).abs() < 1e-4 && (at(1.0) - 0.003_162).abs() < 1e-5);
+        assert!(at(0.8) < at(0.5) && at(0.5) < at(0.2));
+        let mut wild = AvatarStyle { sensitivity: f32::NAN, ..AvatarStyle::default() };
+        wild.normalize();
+        assert_eq!(wild.sensitivity, 0.5);
+        let saved: AvatarStyle = serde_json::from_str(r#"{"idle":"x.png"}"#).unwrap();
+        assert!(saved.bounce && saved.sensitivity == 0.5, "lo que falta, por defecto");
+    }
 
     #[test]
     fn formats_never_leave_nothing_to_record() {

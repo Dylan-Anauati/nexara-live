@@ -45,7 +45,18 @@ pub enum NewSource {
     Alerts,
     Song,
     Goal,
+    Avatar,
     Widget(WidgetKind),
+}
+
+/// Una de las cuatro imágenes del PNGtuber: callado, hablando, parpadeo y parpadeo hablando.
+fn avatar_slot(style: &mut crate::config::AvatarStyle, slot: usize) -> &mut String {
+    match slot {
+        0 => &mut style.idle,
+        1 => &mut style.talking,
+        2 => &mut style.blink,
+        _ => &mut style.blink_talking,
+    }
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -103,6 +114,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         }
         NewSource::Goal => {
             let id = m.add_source(tr("Meta", "Goal").into(), SourceKind::Goal(GoalStyle::default()), cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Avatar => {
+            let id = m.add_source("PNGtuber".into(), SourceKind::Avatar(Default::default()), cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Widget(kind) => {
@@ -1342,6 +1357,102 @@ impl SourceEditor {
             })
             .ok();
         cx.notify();
+    }
+
+    fn update_avatar(&mut self, edit: impl FnOnce(&mut crate::config::AvatarStyle), cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::Avatar(style)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(style);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Elige el archivo de una de las imágenes del PNGtuber.
+    fn pick_avatar_image(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Elegir imagen", "Choose image").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let path = path.to_string_lossy().to_string();
+            this.update(cx, |this, cx| this.update_avatar(move |style| *avatar_slot(style, slot) = path, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn avatar_rows(&self, style: &crate::config::AvatarStyle, cx: &Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let note = |text: &'static str| div().text_xs().text_color(muted).child(text);
+        let labels = [
+            (tr("Callado", "Quiet"), tr("Elegir imagen…", "Choose image…")),
+            (tr("Hablando", "Talking"), tr("La misma que callado", "Same as quiet")),
+            (tr("Parpadeo", "Blink"), tr("Sin parpadeo", "No blinking")),
+            (tr("Parpadeo hablando", "Blink talking"), tr("Sin parpadeo al hablar", "No blinking while talking")),
+        ];
+        let mut style = style.clone();
+        let mut rows: Vec<Div> = labels
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (label, empty))| {
+                let path = avatar_slot(&mut style, slot).clone();
+                let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string());
+                let choose = Button::new(("avatar-pick", slot))
+                    .small()
+                    .outline()
+                    .label(name.unwrap_or_else(|| empty.to_string()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_avatar_image(slot, cx)));
+                let clear = (!path.is_empty()).then(|| {
+                    Button::new(("avatar-clear", slot)).small().ghost().icon(gpui_kit::component::IconName::Close).tooltip(tr("Quitar", "Remove")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.update_avatar(move |style| avatar_slot(style, slot).clear(), cx)),
+                    )
+                });
+                let clear = clear.map(|b| div().debug_selector(move || format!("avatar-clear-{slot}")).child(b));
+                let control = h_flex().gap_1().child(div().debug_selector(move || format!("avatar-pick-{slot}")).child(choose)).children(clear);
+                row(label, control, app)
+            })
+            .collect();
+        rows.insert(
+            0,
+            div().child(note(tr(
+                "PNG con el fondo transparente, todas del mismo tamaño. Sólo hace falta la de callado; la boca se abre con tu micrófono.",
+                "Transparent PNGs, all the same size. Only the quiet one is needed; the mouth opens with your microphone.",
+            ))),
+        );
+        let levels = [(0.2, tr("Baja", "Low")), (0.5, tr("Media", "Medium")), (0.8, tr("Alta", "High"))];
+        let current = style.sensitivity;
+        let sensitivity = h_flex().gap_1().children(levels.into_iter().enumerate().map(|(i, (value, label))| {
+            let closest = levels.iter().map(|l| (l.0 - current).abs()).fold(f32::MAX, f32::min);
+            let button = Button::new(("avatar-sensitivity", i)).small().outline().label(label).selected((value - current).abs() <= closest + 1e-4).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.update_avatar(move |style| style.sensitivity = value, cx)),
+            );
+            div().debug_selector(move || format!("avatar-sensitivity-{i}")).child(button)
+        }));
+        rows.push(row(
+            tr("Sensibilidad", "Sensitivity"),
+            v_flex().gap_1().items_start().child(sensitivity).child(note(tr(
+                "Si abre la boca con el ruido de fondo, bájala; si no la abre al hablar bajito, súbela.",
+                "If background noise opens the mouth, lower it; if speaking softly does not, raise it.",
+            ))),
+            app,
+        ));
+        let bounce = Switch::new("avatar-bounce").small().label(tr("Saltito al hablar", "Little hop when talking")).checked(style.bounce).on_change(
+            cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.update_avatar(move |style| style.bounce = on, cx);
+            }),
+        );
+        rows.push(row(tr("Movimiento", "Motion"), bounce, app));
+        rows
     }
 
     /// Cambia el aspecto de la canción, con la caja y los campos a juego.
@@ -2829,6 +2940,7 @@ impl Render for SourceEditor {
         };
         let goal_rows = match kind {
             Some(SourceKind::Goal(style)) => self.goal_rows(style, cx),
+            Some(SourceKind::Avatar(style)) => self.avatar_rows(style, cx),
             _ => Vec::new(),
         };
         let alert_rows = match kind {

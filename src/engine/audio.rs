@@ -51,6 +51,9 @@ pub struct AudioInput {
     volume: AtomicU32,
     muted: AtomicBool,
     peak: [AtomicU32; 2],
+    /// Lo más alto que sonó en el último bloque, ya con el volumen (0 si está
+    /// silenciado). Lo lee el PNGtuber para saber si hablas.
+    voice: AtomicU32,
     /// Marca de tiempo (ns) del último push; para saber si la entrada está viva.
     last_push_ns: AtomicU64,
     /// Micrófono: si sólo llega señal por un canal, se oye por los dos.
@@ -208,6 +211,7 @@ impl Default for AudioInput {
             volume: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            voice: AtomicU32::new(0),
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
@@ -350,6 +354,11 @@ impl AudioInput {
     }
 
     /// Pico por canal (0..1+) desde la última lectura.
+    /// Lo más alto del último bloque que entró en la mezcla (0-1).
+    pub fn voice_level(&self) -> f32 {
+        load_f32(&self.voice)
+    }
+
     pub fn take_peak(&self) -> (f32, f32) {
         (
             f32::from_bits(self.peak[0].swap(0, Ordering::Relaxed)),
@@ -569,6 +578,7 @@ impl AudioInput {
         let n = mix.len().min(buf.samples.len());
         if gain == 0.0 && !listened {
             buf.samples.drain(..n);
+            store_f32(&self.voice, 0.0);
             return false;
         }
         self.process_voice(&mut buf, n);
@@ -580,6 +590,7 @@ impl AudioInput {
         }
         if gain == 0.0 {
             buf.samples.drain(..n);
+            store_f32(&self.voice, 0.0);
             return false;
         }
         let buf = &mut buf.samples;
@@ -598,6 +609,7 @@ impl AudioInput {
             }
         }
         buf.drain(..n);
+        store_f32(&self.voice, peak[0].max(peak[1]));
         for ch in 0..2 {
             let prev = load_f32(&self.peak[ch]);
             if peak[ch] > prev {

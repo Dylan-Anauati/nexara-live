@@ -1,0 +1,213 @@
+//! Fuente «PNGtuber»: cambia de imagen según suene el micrófono, parpadea sola
+//! y da un saltito al empezar a hablar.
+
+use super::{Compositor, Content, FULL_REGION, Fx, Layer};
+use crate::config::{AvatarStyle, Source, SourceKind};
+use std::time::{Duration, Instant};
+
+/// Tras callarse, la boca sigue abierta un momento: entre sílabas no se cierra.
+const HOLD: Duration = Duration::from_millis(180);
+/// Lo que dura un parpadeo.
+const BLINK: Duration = Duration::from_millis(140);
+/// Lo que dura el saltito.
+const BOUNCE: Duration = Duration::from_millis(220);
+/// Cuánto sube, en parte de su alto.
+const BOUNCE_HEIGHT: f32 = 0.05;
+
+/// Estado de una fuente «PNGtuber».
+pub(super) struct Avatar {
+    talking: bool,
+    /// Cuándo sonó la voz por última vez.
+    loud_at: Option<Instant>,
+    /// Cuándo empezó a hablar (para el saltito).
+    started: Option<Instant>,
+    next_blink: Instant,
+    /// Lo último dibujado: (hablando, parpadeando, altura del salto en milésimas).
+    drawn: (bool, bool, u32),
+}
+
+/// Entre 2,5 y 6 s, sin necesitar un generador aleatorio.
+fn blink_gap(clock: Instant, seed: u64) -> Duration {
+    let mix = (clock.elapsed().subsec_nanos() as u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 3500;
+    Duration::from_millis(2500 + mix)
+}
+
+impl Avatar {
+    fn new(clock: Instant, id: u64) -> Self {
+        Self { talking: false, loud_at: None, started: None, next_blink: clock + blink_gap(clock, id), drawn: (false, false, 0) }
+    }
+
+    /// Con el nivel del micrófono de este instante.
+    fn hear(&mut self, level: f32, threshold: f32, clock: Instant) {
+        if level >= threshold {
+            if !self.talking {
+                self.started = Some(clock);
+            }
+            self.talking = true;
+            self.loud_at = Some(clock);
+        } else if self.loud_at.is_none_or(|at| clock.saturating_duration_since(at) >= HOLD) {
+            self.talking = false;
+        }
+    }
+
+    fn blinking(&mut self, style: &AvatarStyle, clock: Instant, id: u64) -> bool {
+        let can = if self.talking { !style.blink_talking.is_empty() } else { !style.blink.is_empty() };
+        if clock >= self.next_blink + BLINK {
+            self.next_blink = clock + blink_gap(clock, id);
+        }
+        can && clock >= self.next_blink
+    }
+
+    /// Altura del salto (0-1) en este instante.
+    fn bounce(&self, style: &AvatarStyle, clock: Instant) -> f32 {
+        let Some(started) = self.started.filter(|_| style.bounce) else { return 0.0 };
+        let t = clock.saturating_duration_since(started).as_secs_f32() / BOUNCE.as_secs_f32();
+        if t >= 1.0 { 0.0 } else { (t * std::f32::consts::PI).sin() }
+    }
+}
+
+impl Compositor {
+    /// Da a los PNGtuber el nivel del micrófono; dice si hay que componer otra vez.
+    pub fn update_voice(&mut self, level: f32) -> bool {
+        let clock = self.clock;
+        let mut render = false;
+        for (id, (avatar, style)) in self.avatars.iter_mut() {
+            avatar.hear(level, style.threshold(), clock);
+            let now = (avatar.talking, avatar.blinking(style, clock, *id), (avatar.bounce(style, clock) * 1000.0) as u32);
+            render |= now != avatar.drawn;
+        }
+        render
+    }
+
+    pub(super) fn compose_avatar(&mut self, source: &Source, style: &AvatarStyle, layers: &mut Vec<Layer>) {
+        let clock = self.clock;
+        let id = source.id;
+        let entry = self.avatars.entry(id).or_insert_with(|| (Avatar::new(clock, id), style.clone()));
+        entry.1.clone_from(style);
+        let avatar = &mut entry.0;
+        let blinking = avatar.blinking(style, clock, id);
+        let jump = avatar.bounce(style, clock);
+        avatar.drawn = (avatar.talking, blinking, (jump * 1000.0) as u32);
+        let path = style.image(avatar.talking, blinking).to_owned();
+        if path.is_empty() {
+            self.note_size(id, (source.w, source.h));
+            return;
+        }
+        // Cada imagen con su sitio en la caché: cambiar de una a otra no la vuelve a leer.
+        let slot = [&style.idle, &style.talking, &style.blink, &style.blink_talking].iter().position(|p| **p == path).unwrap_or(0) as u64;
+        let key = id ^ (slot + 1) << 56;
+        let kind = SourceKind::Image { path: path.clone() };
+        let Some(image) = self.file_image(key, &kind, &path) else { return };
+        self.seen_loaded_seq = self.cache.borrow().loaded_seq;
+        let (iw, ih) = (image.width as f32, image.height as f32);
+        // El tamaño de la de callado manda: todas deberían medir igual.
+        self.note_size(id, (iw, ih));
+        let fit = (source.w / iw).min(source.h / ih);
+        let (w, h) = (iw * fit, ih * fit);
+        let (x, y) = (source.x + (source.w - w) / 2.0, source.y + source.h - h);
+        let y = y - jump * BOUNCE_HEIGHT * h;
+        layers.push(Layer { content: Content::Raster(image), x, y, w, h, opacity: source.opacity, region: FULL_REGION, fx: Fx::default() });
+    }
+
+    /// Los PNGtuber que ya no están en ninguna escena visible.
+    pub(super) fn forget_avatar(&mut self, id: u64) {
+        self.avatars.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MetalResources;
+    use super::*;
+    use crate::config::Scene;
+
+    /// Compone hasta que las imágenes terminan de cargarse.
+    fn compose(comp: &mut Compositor, scene: &Scene) -> Vec<Layer> {
+        for _ in 0..200 {
+            let layers = comp.compose_at(scene, 0, |_| None);
+            if !layers.is_empty() {
+                return layers;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la imagen no llegó");
+    }
+
+    fn color(layers: &[Layer]) -> [u8; 4] {
+        let Content::Raster(raster) = &layers[0].content else { panic!("no es una imagen") };
+        raster.data[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn it_draws_the_talking_image_while_the_microphone_sounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = |name: &str, bgra: [u8; 4]| {
+            let path = dir.path().join(name).to_string_lossy().to_string();
+            platform::wic::write_png(&path, 40, 80, &bgra.repeat(40 * 80)).unwrap();
+            path
+        };
+        let style = AvatarStyle {
+            idle: png("callado.png", [255, 0, 0, 255]),
+            talking: png("hablando.png", [0, 255, 0, 255]),
+            ..AvatarStyle::default()
+        };
+        let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+        comp.set_canvas(1920, 1080);
+        let mut scene = Scene::new("Prueba");
+        let mut source = Source::new("PNGtuber", SourceKind::Avatar(style), (1920, 1080));
+        (source.x, source.y, source.w, source.h) = (100.0, 100.0, 400.0, 400.0);
+        scene.sources.push(source);
+        let t0 = Instant::now() + Duration::from_secs(1000);
+        comp.set_clock(t0);
+        let quiet = compose(&mut comp, &scene);
+        assert_eq!(color(&quiet), [255, 0, 0, 255], "callado");
+        assert_eq!((quiet[0].w, quiet[0].h), (200.0, 400.0), "cabe entera, sin deformarse");
+        assert_eq!((quiet[0].x, quiet[0].y), (200.0, 100.0), "centrada y apoyada abajo");
+        assert_eq!(comp.native_sizes[&scene.sources[0].id], (40.0, 80.0));
+
+        assert!(comp.update_voice(0.3), "al hablar hay que dibujar otra vez");
+        let talking = compose(&mut comp, &scene);
+        assert_eq!(color(&talking), [0, 255, 0, 255], "hablando");
+        comp.set_clock(t0 + BOUNCE / 2);
+        assert!(comp.update_voice(0.3), "el salto se mueve");
+        let up = compose(&mut comp, &scene);
+        assert!(up[0].y < 100.0 - 15.0, "arriba en mitad del salto: {}", up[0].y);
+
+        comp.set_clock(t0 + BOUNCE + HOLD * 2);
+        comp.update_voice(0.0);
+        let back = compose(&mut comp, &scene);
+        assert_eq!(color(&back), [255, 0, 0, 255], "y vuelve a callado");
+        assert_eq!(back[0].y, 100.0);
+        assert!(!comp.update_voice(0.0), "quieto, no hay que dibujar nada");
+    }
+
+    #[test]
+    fn the_mouth_opens_with_the_voice_and_waits_between_syllables() {
+        let t0 = Instant::now();
+        let style = AvatarStyle { idle: "a.png".into(), talking: "b.png".into(), ..AvatarStyle::default() };
+        let mut avatar = Avatar::new(t0, 1);
+        avatar.hear(0.001, style.threshold(), t0);
+        assert!(!avatar.talking, "el ruido de fondo no la abre");
+        avatar.hear(0.2, style.threshold(), t0);
+        assert!(avatar.talking);
+        avatar.hear(0.0, style.threshold(), t0 + HOLD / 2);
+        assert!(avatar.talking, "entre sílabas sigue abierta");
+        avatar.hear(0.0, style.threshold(), t0 + HOLD * 2);
+        assert!(!avatar.talking);
+        assert!(avatar.bounce(&style, t0 + BOUNCE / 2) > 0.9, "a mitad del salto, arriba");
+        assert_eq!(avatar.bounce(&style, t0 + BOUNCE * 2), 0.0);
+        assert_eq!(avatar.bounce(&AvatarStyle { bounce: false, ..style }, t0 + BOUNCE / 2), 0.0);
+    }
+
+    #[test]
+    fn it_blinks_only_with_a_blink_image() {
+        let t0 = Instant::now();
+        let mut avatar = Avatar::new(t0, 7);
+        let none = AvatarStyle { idle: "a.png".into(), ..AvatarStyle::default() };
+        let with = AvatarStyle { blink: "c.png".into(), ..none.clone() };
+        let at = avatar.next_blink + BLINK / 2;
+        assert!(!avatar.blinking(&none, at, 7));
+        assert!(avatar.blinking(&with, at, 7));
+        assert!(!avatar.blinking(&with, at + BLINK, 7), "y vuelve a abrir los ojos");
+    }
+}

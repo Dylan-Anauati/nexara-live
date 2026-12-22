@@ -14,6 +14,7 @@ mod chat_feed;
 mod compose_gpu;
 #[path = "goal.rs"]
 mod goal;
+mod avatar;
 #[path = "now_playing.rs"]
 mod now_playing;
 #[path = "twitch_alerts.rs"]
@@ -235,6 +236,8 @@ pub struct Compositor {
     /// What this computer plays, and the "Song" sources by id.
     songs: Arc<Vec<crate::engine::now_playing::Song>>,
     players: HashMap<u64, now_playing::Player>,
+    /// «PNGtuber» por id, con su estilo (para medir la voz sin la escena).
+    avatars: HashMap<u64, (avatar::Avatar, crate::config::AvatarStyle)>,
     goals: HashMap<u64, goal::Bar>,
     widgets: HashMap<u64, widget::Shown>,
     /// Layers of the "Twitch alerts" sources, kept out of the shared output.
@@ -284,6 +287,7 @@ impl Compositor {
             players: HashMap::new(),
             goals: HashMap::new(),
             widgets: HashMap::new(),
+            avatars: HashMap::new(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
@@ -345,7 +349,9 @@ impl Compositor {
         self.cache
             .borrow_mut()
             .images
-            .retain(|id, _| keep.get(id) == Some(&true));
+            // Las de un PNGtuber van con su id cambiado (ver `avatar`).
+            .retain(|id, _| (0..=4u64).any(|slot| keep.get(&(id ^ (slot << 56))) == Some(&true)));
+        self.avatars.retain(|id, _| keep.get(id) == Some(&true));
         self.texts.retain(|id, _| keep.get(id) == Some(&true));
         self.chats.retain(|id, _| keep.get(id) == Some(&true));
         self.feeds.retain(|id, _| keep.get(id) == Some(&true));
@@ -400,6 +406,7 @@ impl Compositor {
                 self.players.remove(&source.id);
                 self.goals.remove(&source.id);
                 self.widgets.remove(&source.id);
+                self.forget_avatar(source.id);
                 continue;
             }
             let content = match &source.kind {
@@ -472,6 +479,10 @@ impl Compositor {
                 }
                 SourceKind::Widget(style) => {
                     self.compose_widget(source, style, &mut layers);
+                    continue;
+                }
+                SourceKind::Avatar(style) => {
+                    self.compose_avatar(source, style, &mut layers);
                     continue;
                 }
             };

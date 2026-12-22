@@ -103,6 +103,7 @@ pub enum AppIcon {
     Target,
     Clapperboard,
     Headphones,
+    Smile,
 }
 
 impl AppIcon {
@@ -145,6 +146,7 @@ impl AppIcon {
             AppIcon::Target => "midulive/target.svg",
             AppIcon::Clapperboard => "midulive/clapperboard.svg",
             AppIcon::Headphones => "midulive/headphones.svg",
+            AppIcon::Smile => "midulive/smile.svg",
         }
     }
 
