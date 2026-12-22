@@ -189,8 +189,13 @@ pub struct MainView {
     /// Ventanas que enseñan el código del celular: no salen en las capturas.
     pub(super) secret_windows: Vec<WindowId>,
     phone_state: PhoneStatus,
+    phone_route: crate::engine::phone::Route,
     /// Se le ha pedido a Windows que no se suspenda.
     pub(super) awake: bool,
+    /// «Voy a salir»: despierto y esperando al celular hasta apagarlo a mano.
+    pub(super) going_out: bool,
+    /// Cómo estaba el micrófono del PC antes de que el celular saliera a la calle.
+    mic_before_outside: Option<bool>,
     /// Uno por programa con volumen propio, en el orden de la configuración.
     app_sliders: Vec<(String, Entity<SliderState>, Subscription)>,
     history: History,
@@ -405,6 +410,9 @@ impl MainView {
             secret_windows: Vec::new(),
             phone_state: Default::default(),
             awake: false,
+            going_out: false,
+            mic_before_outside: None,
+            phone_route: Default::default(),
             app_sliders: Vec::new(),
             history,
             displays_seen: Vec::new(),
@@ -720,6 +728,59 @@ impl MainView {
         }
     }
 
+    /// Si se le ha pedido a Windows que no se suspenda.
+    pub fn keeps_awake(&self) -> bool {
+        self.awake
+    }
+
+    /// «Voy a salir»: el PC sigue despierto y esperando hasta que se apague a mano.
+    pub fn set_going_out(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.going_out = on;
+        self.tick(cx);
+        cx.notify();
+    }
+
+    /// Lo que conviene tener antes de salir, y si ya está.
+    pub fn going_out_checklist(&self) -> Vec<(&'static str, bool)> {
+        let settings = &self.config.phone_camera;
+        vec![
+            (tr("Celular emparejado", "Phone paired"), !settings.key.is_empty() && self.has_phone()),
+            (tr("Conexión probada desde la calle", "Connection tested from outside"), settings.tested_outside),
+            (tr("Destinos listos", "Destinations ready"), self.config.destinations.iter().any(|d| d.enabled && d.is_configured())),
+            (tr("Servicio de encuentro alcanzable", "Meeting service reachable"), self.engine.phone().online()),
+        ]
+    }
+
+    /// Con el celular en la calle, silencia el micrófono del PC (si se quiere) y,
+    /// al volver, lo deja como estaba. Se avisa en el PC; el teléfono lo ve en su estado.
+    fn watch_outside(&mut self, outside: bool, cx: &mut Context<Self>) {
+        if outside && !self.config.phone_camera.tested_outside {
+            self.config.phone_camera.tested_outside = true;
+            self.settings_changed(cx);
+        }
+        let text = if outside && self.config.phone_camera.mute_pc_outside && self.mic_before_outside.is_none() {
+            self.mic_before_outside = Some(self.config.audio.mic_muted);
+            if self.config.audio.mic_muted {
+                return;
+            }
+            self.config.audio.mic_muted = true;
+            tr("El celular está en la calle: micrófono del PC silenciado.", "The phone is out on the street: PC mic muted.")
+        } else if !outside && let Some(before) = self.mic_before_outside.take() {
+            if self.config.audio.mic_muted == before {
+                return;
+            }
+            self.config.audio.mic_muted = before;
+            tr("El celular volvió: el micrófono del PC está como antes.", "The phone is back: the PC mic is as it was.")
+        } else {
+            return;
+        };
+        self.audio_changed(cx);
+        let Some(window) = self.window else { return };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.push_notification(Notification::info(text), cx));
+        });
+    }
+
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_vtube_studio(cx);
         self.sync_displays(cx);
@@ -748,6 +809,10 @@ impl MainView {
         }
         let running = self.running_countdowns();
         let phone_state = self.engine.phone().status();
+        let phone_route = self.engine.phone().route();
+        let outside = phone_route == crate::engine::phone::Route::Direct
+            && matches!(phone_state, PhoneStatus::Connected { .. } | PhoneStatus::Lost { .. });
+        self.watch_outside(outside, cx);
         // En directo cambian cada segundo el reloj, los kbps y el estado de los
         // destinos: sólo se rehacen las vistas que los muestran (`live_signal`).
         // La barra de estado (CPU, memoria, fps) sigue a `ticker`. El resto de
@@ -764,10 +829,12 @@ impl MainView {
             || default_mic != self.default_mic
             || running != self.running_countdowns
             || camera_silent != self.camera_silent
-            || phone_state != self.phone_state;
-        self.phone_state = phone_state;
+            || phone_state != self.phone_state
+            || phone_route != self.phone_route;
+        (self.phone_state, self.phone_route) = (phone_state, phone_route);
         // Dormido, se cortaría el directo o el celular no podría volver.
-        let awake = stats.streaming || matches!(phone_state, PhoneStatus::Connected { .. } | PhoneStatus::Lost { .. });
+        let awake =
+            stats.streaming || self.going_out || matches!(phone_state, PhoneStatus::Connected { .. } | PhoneStatus::Lost { .. });
         if awake != self.awake {
             self.awake = awake;
             #[cfg(windows)]
@@ -5294,7 +5361,7 @@ impl Dock {
                 .child(source_icon(&source.kind).small().text_color(theme.muted_foreground))
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(dim).child(source.name.clone()))
                 .when(source.kind == SourceKind::Phone, |el| {
-                    let state = super::phone_camera::label(m.engine.phone().status(), cx);
+                    let state = super::phone_camera::label(m.engine.phone(), cx);
                     el.child(state.flex_none().debug_selector(move || format!("source-state-{ix}")))
                 })
                 .when_some(countdown, |el, (running, stopped)| {
@@ -5639,7 +5706,7 @@ impl Dock {
                         h_flex()
                             .gap_2()
                             .child(div().text_sm().child(tr("Celular", "Phone")))
-                            .child(super::phone_camera::label(m.engine.phone().status(), cx).flex_1().min_w_0().truncate())
+                            .child(super::phone_camera::label(m.engine.phone(), cx).flex_1().min_w_0().truncate())
                             .child(div().text_xs().text_color(theme.muted_foreground).child(volume)),
                     )
                     .child(

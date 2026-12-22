@@ -68,6 +68,10 @@ pub struct Phone {
     wanted: AtomicBool,
     /// «Ya vuelvo» pedido desde el teléfono.
     be_right_back: AtomicBool,
+    /// Esperando en el servicio de encuentro.
+    online: AtomicBool,
+    /// Por dónde llegan otras apps desde internet, si el router abrió el puerto.
+    public: Mutex<Option<std::net::SocketAddr>>,
 }
 
 impl Phone {
@@ -122,6 +126,31 @@ impl Phone {
     pub(super) fn set_on_air(&self, on: bool) {
         self.on_air.store(on, Ordering::Relaxed);
         self.apply_mute();
+    }
+
+    pub fn set_online(&self, on: bool) {
+        self.online.store(on, Ordering::Relaxed);
+    }
+
+    pub fn online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    pub fn set_public(&self, at: Option<std::net::SocketAddr>) {
+        *self.public.lock() = at;
+    }
+
+    pub fn public(&self) -> Option<std::net::SocketAddr> {
+        *self.public.lock()
+    }
+
+    /// Como si se hubiera conectado por ese camino.
+    #[cfg(test)]
+    pub fn pretend_connected(&self, route: Route) {
+        // Lo que diga el receptor que ya escucha deja de contar.
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        *self.status.lock() = Status::Connected { since: Instant::now() };
+        *self.route.lock() = route;
     }
 
     pub fn set_be_right_back(&self, on: bool) {
@@ -278,6 +307,7 @@ mod live {
                 control: (Ipv4Addr::LOCALHOST, CONTROL_PORT).into(),
                 stun,
                 router: !home.is_loopback(),
+                open_video: Some(link.port),
             })
         });
         let mut player = match Player::new(phone, slot, turn) {
@@ -295,8 +325,14 @@ mod live {
             }
             player.cover(Instant::now());
             player.sound(Instant::now());
+            if let Some(street) = &_street {
+                phone.set_online(street.online());
+                phone.set_public(street.public());
+            }
         }
         phone.audio.clear();
+        phone.set_online(false);
+        phone.set_public(None);
     }
 
     /// «Ya vuelvo», en un recuadro de ese tamaño.

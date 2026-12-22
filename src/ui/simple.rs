@@ -189,7 +189,7 @@ pub fn setup_body(main: &Entity<MainView>, m: &MainView, mic_menu: AnyElement, m
                     .pb_1()
                     .gap_2()
                     .justify_end()
-                    .child(super::phone_camera::label(m.engine.phone().status(), cx))
+                    .child(super::phone_camera::label(m.engine.phone(), cx))
                     .child(
                         Button::new("simple-phone-code")
                             .ghost()

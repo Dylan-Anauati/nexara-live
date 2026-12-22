@@ -27,12 +27,15 @@ pub struct StreetSettings {
     pub stun: Vec<SocketAddr>,
     /// Pedir al router que abra el puerto (UPnP).
     pub router: bool,
+    /// Y también éste, para que otras apps (Moblin, IRL Pro) lleguen por SRT.
+    pub open_video: Option<u16>,
 }
 
 #[derive(Default)]
 struct Inner {
     bridge: Option<Bridge>,
     router: Option<RouterPort>,
+    video_router: Option<RouterPort>,
 }
 
 /// Espera al celular por internet mientras exista.
@@ -45,13 +48,15 @@ impl Street {
     pub fn start(settings: StreetSettings) -> Street {
         let inner = Arc::new(Mutex::new(Inner::default()));
         if settings.router && !settings.bind.is_loopback() {
-            let (inner, port) = (inner.clone(), settings.port);
+            let (inner, port, video) = (inner.clone(), settings.port, settings.open_video);
             let _ = std::thread::Builder::new().name("nexara-router".into()).spawn(move || {
                 let opened = RouterPort::open(port);
                 if opened.is_some() {
                     log::info!("El router abrió el puerto {port} para el celular");
                 }
-                inner.lock().unwrap_or_else(|e| e.into_inner()).router = opened;
+                let video = video.filter(|_| opened.is_some()).and_then(RouterPort::open);
+                let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+                (inner.router, inner.video_router) = (opened, video);
             });
         }
         let (key, url) = (settings.key.clone(), settings.meet_url.clone());
@@ -66,9 +71,14 @@ impl Street {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).bridge.as_ref().is_some_and(|b| !b.lost())
     }
 
-    /// Por dónde llegan desde internet otras apps (Moblin, IRL Pro), si el router abrió el puerto.
+    /// Por dónde llegan desde internet otras apps (Moblin, IRL Pro), si el router abrió su puerto.
     pub fn public(&self) -> Option<SocketAddr> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).router.as_ref().map(|r| r.public())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).video_router.as_ref().map(|r| r.public())
+    }
+
+    /// Esperando en el servicio de encuentro.
+    pub fn online(&self) -> bool {
+        self._meet.online()
     }
 }
 
@@ -151,6 +161,7 @@ mod tests {
             control: "127.0.0.1:9".parse().unwrap(),
             stun: vec![],
             router: false,
+            open_video: None,
         });
         assert!(!street.connected());
         let _ = back.recv_timeout(Duration::from_secs(5)).unwrap();

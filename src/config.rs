@@ -3241,11 +3241,24 @@ pub struct PhoneCamera {
     pub muted: bool,
     /// Quitar el ruido de fondo e igualar la voz: el micrófono del teléfono lo oye todo.
     pub clean: bool,
+    /// En la calle, silenciar el micrófono del PC (vuelve a como estaba al volver).
+    pub mute_pc_outside: bool,
+    /// Ya se conectó alguna vez por internet: la calle está probada.
+    pub tested_outside: bool,
 }
 
 impl Default for PhoneCamera {
     fn default() -> Self {
-        Self { key: String::new(), end_after: 30, cut_scene: None, volume: 1.0, muted: false, clean: true }
+        Self {
+            key: String::new(),
+            end_after: 30,
+            cut_scene: None,
+            volume: 1.0,
+            muted: false,
+            clean: true,
+            mute_pc_outside: true,
+            tested_outside: false,
+        }
     }
 }
 

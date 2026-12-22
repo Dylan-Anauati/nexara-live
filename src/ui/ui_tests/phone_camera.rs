@@ -142,9 +142,107 @@ fn the_state_says_what_happens(cx: &mut TestAppContext) {
     use crate::engine::phone::Status;
     let _ = cx;
     let now = std::time::Instant::now();
-    assert_eq!(phone_camera::state(Status::Waiting).0, "Esperando al celular…");
-    assert_eq!(phone_camera::state(Status::Connected { since: now }).0, "Conectado · wifi");
-    assert_eq!(phone_camera::state(Status::Lost { since: now }).0, "Sin señal");
+    let local = crate::engine::phone::Route::Local;
+    assert_eq!(phone_camera::state(Status::Waiting, local).0, "Esperando al celular…");
+    assert_eq!(phone_camera::state(Status::Connected { since: now }, local).0, "Conectado · wifi");
+    assert_eq!(phone_camera::state(Status::Lost { since: now }, local).0, "Sin señal");
+}
+
+#[gpui_kit::test]
+fn route_is_shown_in_sources(cx: &mut TestAppContext) {
+    use crate::engine::phone::{Route, Status};
+    let _ = cx;
+    let now = std::time::Instant::now();
+    assert_eq!(phone_camera::state(Status::Connected { since: now }, Route::Direct).0, "Conectado · directo");
+    assert_eq!(phone_camera::state(Status::Connected { since: now }, Route::Local).0, "Conectado · wifi");
+    assert_eq!(phone_camera::state(Status::Waiting, Route::Direct).0, "Esperando al celular…", "la ruta sólo cuenta conectado");
+}
+
+#[gpui_kit::test]
+fn going_out_keeps_the_pc_awake_until_turned_off(cx: &mut TestAppContext) {
+    let (window, main) = open(cx);
+    add(cx, window, &main);
+    main.update(cx, |m, cx| {
+        m.tick(cx);
+        assert!(!m.keeps_awake(), "sin directo ni celular, puede dormir");
+        m.set_going_out(true, cx);
+        for _ in 0..3 {
+            m.tick(cx);
+            assert!(m.keeps_awake(), "esperando al celular");
+        }
+        m.set_going_out(false, cx);
+        m.tick(cx);
+        assert!(!m.keeps_awake(), "hasta apagarlo a mano");
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn going_out_checklist(cx: &mut TestAppContext) {
+    use crate::engine::phone::Route;
+    let (window, main) = open(cx);
+    let list = |cx: &mut TestAppContext| main.read_with(cx, |m, _| m.going_out_checklist());
+    let labels: Vec<_> = list(cx).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(labels, ["Celular emparejado", "Conexión probada desde la calle", "Destinos listos", "Servicio de encuentro alcanzable"]);
+    let ticks = |cx: &mut TestAppContext| list(cx).into_iter().map(|(_, ok)| ok).collect::<Vec<_>>();
+    assert_eq!(ticks(cx), [false, false, false, false]);
+    add(cx, window, &main);
+    main.update(cx, |m, _| {
+        let dest = m.config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+        (dest.server, dest.key, dest.enabled) = ("rtmp://127.0.0.1:9/live".into(), "test".into(), true);
+        m.engine.phone().set_online(true);
+    });
+    assert_eq!(ticks(cx), [true, false, true, true]);
+    main.update(cx, |m, cx| {
+        m.engine.phone().pretend_connected(Route::Direct);
+        m.tick(cx);
+    });
+    assert_eq!(ticks(cx), [true, true, true, true], "se apunta al conectarse por internet");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn the_pc_mic_is_muted_outside_and_restored(cx: &mut TestAppContext) {
+    use crate::engine::phone::Route;
+    let (window, main) = open(cx);
+    add(cx, window, &main);
+    main.update(cx, |m, cx| {
+        assert!(m.config.phone_camera.mute_pc_outside, "sí de fábrica");
+        m.config.audio.mic_muted = false;
+        m.engine.phone().pretend_connected(Route::Direct);
+        m.tick(cx);
+        assert!(m.config.audio.mic_muted, "en la calle, silenciado");
+        m.engine.phone().pretend_connected(Route::Local);
+        m.tick(cx);
+        assert!(!m.config.audio.mic_muted, "vuelve a como estaba");
+        m.config.audio.mic_muted = true;
+        m.engine.phone().pretend_connected(Route::Direct);
+        m.tick(cx);
+        m.engine.phone().pretend_connected(Route::Local);
+        m.tick(cx);
+        assert!(m.config.audio.mic_muted, "si ya estaba silenciado, sigue así");
+        m.config.audio.mic_muted = false;
+        m.config.phone_camera.mute_pc_outside = false;
+        m.engine.phone().pretend_connected(Route::Direct);
+        m.tick(cx);
+        assert!(!m.config.audio.mic_muted, "con la opción quitada, no lo toca");
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn other_app_says_where_it_works(cx: &mut TestAppContext) {
+    let (window, main) = open(cx);
+    add(cx, window, &main);
+    let ticker = main.read_with(cx, |m, _| m.ticker.clone());
+    let view = cx.update(|cx| cx.new(|cx| Pairing::new(main.clone(), &ticker, cx)));
+    view.update(cx, |v, cx| v.toggle_others(cx));
+    let app = view.read_with(cx, |v, cx| v.other_app(cx).unwrap());
+    assert_eq!((app.public, app.works), (None, "Sólo en el wifi de casa"));
+    main.read_with(cx, |m, _| m.engine.phone().set_public(Some("203.0.113.5:4548".parse().unwrap())));
+    let app = view.read_with(cx, |v, cx| v.other_app(cx).unwrap());
+    assert_eq!((app.public.as_deref(), app.works), (Some("srt://203.0.113.5:4548"), "Sirve también en la calle"));
+    main.update(cx, |m, _| m.engine.shutdown());
 }
 
 /// El directo entero: se corta, sale la escena elegida, una raid no la cambia,

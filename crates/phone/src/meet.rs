@@ -96,22 +96,26 @@ pub type Answer = Box<dyn FnMut(Card) -> Option<Card> + Send>;
 /// El PC esperando en el servicio mientras exista. Al soltarlo se despide.
 pub struct Meet {
     stop: Arc<AtomicBool>,
+    online: Arc<AtomicBool>,
 }
 
 impl Meet {
     /// `url`: `https://…` o `ws://…` (en pruebas). `answer` recibe la tarjeta del celular y da la del PC.
     pub fn start(url: &str, key: &str, mut answer: Answer) -> Meet {
         let stop = Arc::new(AtomicBool::new(false));
+        let online = Arc::new(AtomicBool::new(false));
         let base = url.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
         let address = format!("{base}/v1/{}/pc", room(key));
-        let (key, stopped) = (key.to_string(), stop.clone());
+        let (key, stopped, reached) = (key.to_string(), stop.clone(), online.clone());
         let spawned = std::thread::Builder::new().name("nexara-encuentro".into()).spawn(move || {
             let mut wait = Duration::from_secs(1);
             while !stopped.load(Ordering::Relaxed) {
                 match tungstenite::connect(address.as_str()) {
                     Ok((ws, _)) => {
                         wait = Duration::from_secs(1);
+                        reached.store(true, Ordering::Relaxed);
                         serve(ws, &key, &mut answer, &stopped);
+                        reached.store(false, Ordering::Relaxed);
                     }
                     Err(e) => log::debug!("El servicio de encuentro no contesta: {e}"),
                 }
@@ -125,7 +129,12 @@ impl Meet {
         if let Err(e) = spawned {
             log::warn!("No se pudo esperar al celular por internet: {e}");
         }
-        Meet { stop }
+        Meet { stop, online }
+    }
+
+    /// Está esperando en el servicio ahora mismo.
+    pub fn online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
     }
 }
 
@@ -264,8 +273,9 @@ pub(crate) mod tests {
         let now = now_ms();
         let (tx, rx) = mpsc::channel();
         let url = fake_service(vec![card(Who::Phone, now).seal(KEY)], tx, 9);
-        let _meet = Meet::start(&url, KEY, Box::new(|phone: Card| Some(Card { who: Who::Pc, addrs: vec!["198.51.100.1:4550".parse().unwrap()], ..phone })));
+        let meet = Meet::start(&url, KEY, Box::new(|phone: Card| Some(Card { who: Who::Pc, addrs: vec!["198.51.100.1:4550".parse().unwrap()], ..phone })));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("conectado /v1/{}/pc", room(KEY)));
+        assert!(meet.online(), "esperando en el servicio");
         let reply: serde_json::Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
         assert_eq!(reply["id"], 0);
         let sealed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, reply["pc"].as_str().unwrap()).unwrap();
@@ -287,6 +297,14 @@ pub(crate) mod tests {
             if answers == 2 { break; }
         }
         assert_eq!((connections, answers), (2, 2), "vuelve a conectar y contesta la segunda");
+    }
+
+    #[test]
+    fn without_a_service_it_is_not_online() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let meet = Meet::start(&format!("ws://127.0.0.1:{port}"), KEY, Box::new(|_| None));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!meet.online());
     }
 
     #[test]

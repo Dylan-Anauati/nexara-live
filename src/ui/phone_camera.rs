@@ -5,7 +5,7 @@ use super::main_view::{MainView, exclude_from_capture, on};
 use super::palette;
 use super::phone::qr;
 use crate::config::{PhoneCamera, SourceKind};
-use crate::engine::phone::Status;
+use crate::engine::phone::{Route, Status};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
@@ -19,9 +19,10 @@ use gpui_kit::*;
 use phone_camera::pairing::{VIDEO_PORT, new_key, other_app_password, qr_text};
 
 /// Cómo está el celular, en pocas palabras, y si hay que fijarse en ello.
-pub fn state(status: Status) -> (String, bool) {
+pub fn state(status: Status, route: Route) -> (String, bool) {
     match status {
         Status::Waiting => (tr("Esperando al celular…", "Waiting for the phone…").into(), false),
+        Status::Connected { .. } if route == Route::Direct => (tr("Conectado · directo", "Connected · direct").into(), false),
         Status::Connected { .. } => (tr("Conectado · wifi", "Connected · Wi-Fi").into(), false),
         Status::Lost { .. } => (tr("Sin señal", "No signal").into(), true),
         Status::Left { .. } => (tr("Desconectado", "Disconnected").into(), false),
@@ -32,14 +33,15 @@ pub fn state(status: Status) -> (String, bool) {
 fn color(status: Status, cx: &App) -> Hsla {
     match status {
         Status::Connected { .. } => palette::ok(),
-        _ if state(status).1 => palette::warn(),
+        _ if state(status, Route::Local).1 => palette::warn(),
         _ => cx.theme().muted_foreground,
     }
 }
 
-/// El estado, con su color.
-pub fn label(status: Status, cx: &App) -> Div {
-    div().text_xs().text_color(color(status, cx)).child(state(status).0)
+/// El estado del celular, con su color.
+pub fn label(phone: &crate::engine::phone::Phone, cx: &App) -> Div {
+    let status = phone.status();
+    div().text_xs().text_color(color(status, cx)).child(state(status, phone.route()).0)
 }
 
 impl MainView {
@@ -102,6 +104,9 @@ pub fn slider(volume: f32, cx: &mut Context<MainView>) -> (Entity<SliderState>, 
 /// Lo que hay que escribir en Moblin, IRL Pro y parecidas.
 pub struct OtherApp {
     pub address: String,
+    /// La de internet, si el router abrió el puerto.
+    pub public: Option<String>,
+    pub works: &'static str,
     pub password: String,
 }
 
@@ -127,7 +132,13 @@ impl Pairing {
         let key = &self.main.read(cx).config.phone_camera.key;
         (self.others && !key.is_empty()).then(|| {
             let ip = crate::phone::address().map_or_else(|| "—".to_string(), |ip| ip.to_string());
-            OtherApp { address: format!("srt://{ip}:{VIDEO_PORT}"), password: other_app_password(key) }
+            let public = self.main.read(cx).engine.phone().public().map(|at| format!("srt://{at}"));
+            let works = if public.is_some() {
+                tr("Sirve también en la calle", "Works out on the street too")
+            } else {
+                tr("Sólo en el wifi de casa", "Only on your home Wi-Fi")
+            };
+            OtherApp { address: format!("srt://{ip}:{VIDEO_PORT}"), public, works, password: other_app_password(key) }
         })
     }
 }
@@ -154,7 +165,6 @@ fn copyable(id: &'static str, label: &'static str, value: String, cx: &App) -> D
 impl Render for Pairing {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.main.read(cx);
-        let status = m.engine.phone().status();
         let muted = cx.theme().muted_foreground;
         let key = &m.config.phone_camera.key;
         let code = crate::phone::address().filter(|_| !key.is_empty()).and_then(|ip| qr(&qr_text(key, ip, VIDEO_PORT), 220.));
@@ -173,7 +183,7 @@ impl Render for Pairing {
                         .child(tr("1. Abre NEXARA LIVE en el celular", "1. Open NEXARA LIVE on your phone"))
                         .child(tr("2. Toca «Usar con mi PC»", "2. Tap “Use with my PC”"))
                         .child(tr("3. Escanea este código", "3. Scan this code"))
-                        .child(label(status, cx).pt_2().text_sm())
+                        .child(label(m.engine.phone(), cx).pt_2().text_sm())
                         .child(note(tr("No enseñes este código en el directo.", "Don't show this code on stream.")).pt_2())
                         .child(note(tr(
                             "Windows o tu antivirus pueden pedir permiso: acéptalo.",
@@ -191,11 +201,10 @@ impl Render for Pairing {
             v_flex()
                 .gap_1p5()
                 .child(copyable("phone-srt-address", tr("Dirección", "Address"), app.address, cx))
+                .children(app.public.map(|public| copyable("phone-srt-public", tr("En la calle", "Outside"), public, cx)))
                 .child(copyable("phone-srt-password", tr("Contraseña", "Password"), app.password, cx))
-                .child(note(tr(
-                    "Elige «SRT», con H.264 y sonido AAC. Funciona en el wifi de tu casa.",
-                    "Choose “SRT”, with H.264 video and AAC sound. It works on your home Wi-Fi.",
-                )))
+                .child(note(tr("Elige «SRT», con H.264 y sonido AAC.", "Choose “SRT”, with H.264 video and AAC sound.")))
+                .child(note(app.works))
         });
         v_flex()
             .gap_4()
@@ -264,6 +273,31 @@ pub fn open(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
     });
 }
 
+/// «Voy a salir» y, mientras está puesto, lo que conviene tener listo.
+fn going_out(main: &Entity<MainView>, m: &MainView, cx: &App) -> Div {
+    let on = m.going_out;
+    let button = Button::new("phone-going-out")
+        .small()
+        .label(if on { tr("Ya volví", "I'm back") } else { tr("Voy a salir", "I'm going out") })
+        .tooltip(tr(
+            "El PC no se suspende y sigue esperando al celular hasta que lo apagues aquí",
+            "The PC won't sleep and keeps waiting for the phone until you turn it off here",
+        ))
+        .on_click(on_click_going_out(main, !on));
+    let button = if on { button.outline() } else { button.primary() };
+    let checks = on.then(|| {
+        v_flex().gap_0p5().children(m.going_out_checklist().into_iter().map(|(text, ok)| {
+            let (mark, color) = if ok { ("✓", palette::ok()) } else { ("✗", palette::warn()) };
+            h_flex().gap_1p5().text_xs().child(div().text_color(color).child(mark)).child(text)
+        }))
+    });
+    v_flex().gap_1p5().child(h_flex().child(button)).children(checks).text_color(cx.theme().foreground)
+}
+
+fn on_click_going_out(main: &Entity<MainView>, on: bool) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    super::main_view::on(main, move |m, _: &ClickEvent, _, cx| m.set_going_out(on, cx))
+}
+
 /// Lo del celular en las propiedades de la fuente: nombre de la fila y control.
 pub fn properties(main: &Entity<MainView>, m: &MainView, cx: &App) -> Vec<(&'static str, AnyElement)> {
     let settings = &m.config.phone_camera;
@@ -321,7 +355,7 @@ pub fn properties(main: &Entity<MainView>, m: &MainView, cx: &App) -> Vec<(&'sta
     vec![
         (
             tr("Celular", "Phone"),
-            h_flex().gap_3().child(code).child(label(m.engine.phone().status(), cx)).into_any_element(),
+            h_flex().gap_3().child(code).child(label(m.engine.phone(), cx)).into_any_element(),
         ),
         (
             tr("Sonido", "Sound"),
@@ -337,6 +371,24 @@ pub fn properties(main: &Entity<MainView>, m: &MainView, cx: &App) -> Vec<(&'sta
                 .child(hint(tr("Su volumen está en el mezclador.", "Its volume is in the mixer.")))
                 .into_any_element(),
         ),
+        (
+            tr("En la calle", "Outside"),
+            v_flex()
+                .gap_1()
+                .child(
+                    Switch::new("phone-mute-pc")
+                        .small()
+                        .label(tr("Silenciar el micrófono del PC", "Mute the PC mic"))
+                        .checked(settings.mute_pc_outside)
+                        .on_change(on(main, |m, on: &bool, _, cx| {
+                            m.config.phone_camera.mute_pc_outside = *on;
+                            m.settings_changed(cx);
+                        })),
+                )
+                .child(hint(tr("Vuelve a como estaba al volver a casa.", "It goes back to how it was when you're home.")))
+                .into_any_element(),
+        ),
+        (tr("Para salir", "Going out"), going_out(main, m, cx).into_any_element()),
         (tr("Si se corta", "If it drops"), h_flex().child(cut_menu).into_any_element()),
         (
             tr("Fin del directo", "End stream"),
