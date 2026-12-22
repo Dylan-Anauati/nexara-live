@@ -1253,6 +1253,9 @@ pub enum SourceKind {
     Widget(WidgetStyle),
     /// «PNGtuber»: un personaje dibujado que abre la boca cuando hablas.
     Avatar(AvatarStyle),
+    /// Lo que manda otro programa por Spout2 (VTube Studio, VSeeFace…), con su
+    /// transparencia. `sender` vacío: el que esté activo en Spout.
+    Spout { sender: String },
 }
 
 /// Fuente «PNGtuber». Las imágenes son archivos PNG (mejor con fondo
@@ -2653,6 +2656,7 @@ impl SourceKind {
                 | SourceKind::Image { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_)
+                | SourceKind::Spout { .. }
         )
     }
 
@@ -2681,6 +2685,7 @@ impl SourceKind {
             SourceKind::Goal(_) => tr("Meta", "Goal"),
             SourceKind::Widget(style) => style.kind.label(),
             SourceKind::Avatar(_) => "PNGtuber",
+            SourceKind::Spout { .. } => "Spout2",
         }
     }
 }

@@ -429,7 +429,8 @@ impl Compositor {
                 | SourceKind::Camera { .. }
                 | SourceKind::Phone
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => {
+                | SourceKind::Browser(_)
+                | SourceKind::Spout { .. } => {
                     frame_for(index).map(|s| (Content::Frame(s.frame), s.person, s.background))
                 }
                 SourceKind::Image { path } => {

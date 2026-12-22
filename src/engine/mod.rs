@@ -21,6 +21,9 @@ pub mod recorder;
 #[cfg(windows)]
 pub mod animation;
 #[cfg(windows)]
+#[path = "windows/spout.rs"]
+pub mod spout;
+#[cfg(windows)]
 pub mod design;
 #[cfg(windows)]
 pub mod now_playing;
@@ -79,6 +82,10 @@ pub fn start_capture(
         }
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
         CaptureKey::Phone => Arc::new(phone::PhoneCapture::start(phone.clone(), slot)),
+        #[cfg(windows)]
+        CaptureKey::Spout(sender) => Arc::new(spout::SpoutCapture::start(sender, slot, consuming.clone())),
+        #[cfg(not(windows))]
+        CaptureKey::Spout(_) => Arc::new(()),
     }
 }
 

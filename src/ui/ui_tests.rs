@@ -1303,6 +1303,30 @@ fn avatar_source_settings(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// «Spout2»: ocupa todo el lienzo, empieza con el emisor activo y su editor
+/// deja elegir el programa.
+#[gpui_kit::test]
+fn spout_source_starts_with_the_active_sender(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Spout, window, cx));
+            frame(window, cx);
+            main.read(cx).selected.expect("queda seleccionada")
+        })
+        .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let (kind, rect) = main.read_with(&cx, |m, _| {
+        let source = m.source(id).unwrap();
+        (source.kind.clone(), (source.x, source.y, source.w, source.h))
+    });
+    assert_eq!(kind, SourceKind::Spout { sender: String::new() });
+    assert_eq!(rect, (0.0, 0.0, 1920.0, 1080.0), "el avatar sale de una ventana del tamaño del lienzo");
+    assert!(cx.debug_bounds("spout-sender").is_some(), "se elige el programa");
+    assert!(kind.supports_effects() && !kind.supports_background_removal());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 /// El botón «Actualizar» sólo sale con una versión nueva, y se pinta en cada fase.
 #[gpui_kit::test]
 fn update_button_follows_the_updater(cx: &mut TestAppContext) {

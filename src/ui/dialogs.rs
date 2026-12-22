@@ -46,6 +46,7 @@ pub enum NewSource {
     Song,
     Goal,
     Avatar,
+    Spout,
     Widget(WidgetKind),
 }
 
@@ -118,6 +119,14 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         }
         NewSource::Avatar => {
             let id = m.add_source("PNGtuber".into(), SourceKind::Avatar(Default::default()), cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Spout => {
+            // El que está activo; si sólo hay uno, ése por su nombre.
+            let found = crate::engine::spout::senders();
+            let sender = if found.len() == 1 { found[0].clone() } else { String::new() };
+            let name = if sender.is_empty() { "Spout2".to_string() } else { sender.clone() };
+            let id = m.add_source(name, SourceKind::Spout { sender }, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Widget(kind) => {
@@ -1387,6 +1396,66 @@ impl SourceEditor {
             this.update(cx, |this, cx| this.update_avatar(move |style| *avatar_slot(style, slot) = path, cx)).ok();
         })
         .detach();
+    }
+
+    fn set_spout_sender(&mut self, sender: String, cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::Spout { sender: current }) = m.source_mut(id).map(|s| &mut s.kind) {
+                    *current = sender;
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn spout_rows(&self, sender: &str, cx: &Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let note = |text: &'static str| div().text_xs().text_color(muted).child(text);
+        let any = tr("El activo en Spout", "The one active in Spout");
+        let found = crate::engine::spout::senders();
+        let mut names = found.clone();
+        if !sender.is_empty() && !names.iter().any(|n| n == sender) {
+            names.push(sender.to_string());
+        }
+        let current = sender.to_string();
+        let editor = cx.entity().downgrade();
+        let choice = Button::new("spout-sender")
+            .outline()
+            .small()
+            .label(if sender.is_empty() { any.to_string() } else { sender.to_string() })
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in std::iter::once(String::new()).chain(names.iter().cloned()) {
+                    let editor = editor.clone();
+                    let label = if name.is_empty() { any.to_string() } else { name.clone() };
+                    menu = menu.item(PopupMenuItem::new(label).checked(name == current).on_click(move |_, _, cx| {
+                        let name = name.clone();
+                        editor.update(cx, |this, cx| this.set_spout_sender(name, cx)).ok();
+                    }));
+                }
+                menu
+            });
+        let sending = if sender.is_empty() { !found.is_empty() } else { found.iter().any(|n| n == sender) };
+        let state = if sending {
+            note(tr(
+                "Llega con su fondo transparente: no hace falta pantalla verde ni capturar la ventana.",
+                "It arrives with its transparent background: no green screen or window capture needed.",
+            ))
+        } else {
+            note(tr(
+                "Ahora no envía nada. En VTube Studio: Ajustes → activa «Spout2». En VSeeFace: Ajustes → «Spout2 output». Deja el fondo transparente en ese programa.",
+                "Nothing is being sent now. In VTube Studio: Settings → turn on \"Spout2\". In VSeeFace: Settings → \"Spout2 output\". Leave that program's background transparent.",
+            ))
+        };
+        vec![row(
+            tr("Programa", "Program"),
+            v_flex().gap_1().items_start().child(div().debug_selector(|| "spout-sender".into()).child(choice)).child(state),
+            app,
+        )]
     }
 
     fn avatar_rows(&self, style: &crate::config::AvatarStyle, cx: &Context<Self>) -> Vec<Div> {
@@ -2941,6 +3010,7 @@ impl Render for SourceEditor {
         let goal_rows = match kind {
             Some(SourceKind::Goal(style)) => self.goal_rows(style, cx),
             Some(SourceKind::Avatar(style)) => self.avatar_rows(style, cx),
+            Some(SourceKind::Spout { sender }) => self.spout_rows(sender, cx),
             _ => Vec::new(),
         };
         let alert_rows = match kind {

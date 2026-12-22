@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
-    DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::{Interface, PCSTR, s};
 
@@ -76,6 +76,7 @@ float4 texel(int2 i) {
     float4 p = t0.Load(int3(i, 0));
     if (kind == 1) return float4(p.rgb, 1);
     if (kind == 2) return p;
+    if (kind == 5) return float4(p.rgb * p.a, p.a);
     if (kind == 3) return float4(p.rrr, 1);
     float l = p.r * 255;
     float2 ch = t1.Load(int3(i / 2, 0)).rg * 255;
@@ -402,6 +403,11 @@ pub struct GpuImage {
     /// Luma and chroma targets of an NV12 output.
     targets: Option<[ID3D11RenderTargetView; 2]>,
     size: (u32, u32),
+    /// BGRA, RGBA (only from another program's texture) or NV12.
+    format: DXGI_FORMAT,
+    /// Its alpha counts, unmultiplied (another program's texture); otherwise
+    /// the image is opaque.
+    alpha: bool,
 }
 
 // SAFETY: Direct3D 11 resources and views are free-threaded; the only
@@ -426,6 +432,11 @@ impl GpuImage {
 
     pub fn is_nv12(&self) -> bool {
         self.chroma.is_some()
+    }
+
+    /// Its transparency is drawn (see `Gpu::copy_shared`).
+    pub fn has_alpha(&self) -> bool {
+        self.alpha
     }
 
     pub fn gpu(&self) -> &Arc<Gpu> {
@@ -960,8 +971,22 @@ impl Gpu {
         size: (u32, u32),
         nv12: bool,
     ) -> Option<Arc<GpuImage>> {
-        pool.images
-            .retain(|i| i.size == size && i.is_nv12() == nv12 && Arc::ptr_eq(&i.gpu, self));
+        let format = if nv12 { DXGI_FORMAT_NV12 } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+        self.pooled_as(pool, size, format, false)
+    }
+
+    /// A pooled image of `size` and `format` (BGRA, RGBA or NV12).
+    fn pooled_as(
+        self: &Arc<Self>,
+        pool: &mut FramePool,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        alpha: bool,
+    ) -> Option<Arc<GpuImage>> {
+        let nv12 = format == DXGI_FORMAT_NV12;
+        pool.images.retain(|i| {
+            i.size == size && i.format == format && i.alpha == alpha && Arc::ptr_eq(&i.gpu, self)
+        });
         // Only the pool refers to an image no frame holds any more.
         if let Some(image) = pool.images.iter().find(|i| Arc::strong_count(i) == 1) {
             return Some(image.clone());
@@ -978,11 +1003,13 @@ impl Gpu {
                 ]),
                 texture,
                 size,
+                format,
+                alpha,
             })
         } else {
             let texture = self.texture(
                 size,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
+                format,
                 D3D11_USAGE_DEFAULT,
                 D3D11_BIND_SHADER_RESOURCE,
                 D3D11_CPU_ACCESS_FLAG(0),
@@ -995,6 +1022,8 @@ impl Gpu {
                 targets: None,
                 texture,
                 size,
+                format,
+                alpha,
             })
         };
         if pool.images.len() < POOLED {
@@ -1023,6 +1052,58 @@ impl Gpu {
         let p = self.lock();
         // SAFETY: both textures belong to this device, are BGRA and hold at
         // least `size`; the context is used under the lock.
+        unsafe {
+            p.context
+                .CopySubresourceRegion(&image.texture, 0, 0, 0, 0, source, 0, Some(&area));
+        }
+        Some(PixelBuffer::from_gpu(image))
+    }
+
+    /// Sends the queued GPU work, as a sender of shared textures must (tests).
+    pub(crate) fn flush(&self) {
+        let p = self.lock();
+        // SAFETY: plain call under the lock.
+        unsafe { p.context.Flush() };
+    }
+
+    /// Opens a texture another program shares by its legacy handle (Spout).
+    pub fn open_shared(&self, handle: u32) -> Option<ID3D11Texture2D> {
+        if handle == 0 {
+            return None;
+        }
+        let mut texture: Option<ID3D11Texture2D> = None;
+        // SAFETY: the handle comes from another process's shared texture; the
+        // driver checks it and fails if it is stale or of another adapter.
+        let opened = unsafe {
+            self.device
+                .OpenSharedResource(windows::Win32::Foundation::HANDLE(handle as usize as *mut _), &mut texture)
+        };
+        opened.ok()?;
+        texture
+    }
+
+    /// Copies the top-left `size` of `source`, another program's texture
+    /// opened with [`Gpu::open_shared`], into a pooled texture whose alpha is
+    /// drawn. Only 8-bit BGRA and RGBA (also sRGB) can be copied.
+    pub fn copy_shared(
+        self: &Arc<Self>,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+        pool: &mut FramePool,
+    ) -> Option<PixelBuffer> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid texture and out pointer.
+        unsafe { source.GetDesc(&mut desc) };
+        let format = shared_format(desc.Format)?;
+        let size = (size.0.min(desc.Width), size.1.min(desc.Height));
+        if size.0 == 0 || size.1 == 0 {
+            return None;
+        }
+        let image = self.pooled_as(pool, size, format, true)?;
+        let area = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0, bottom: size.1, back: 1 };
+        let p = self.lock();
+        // SAFETY: both textures belong to this device, are of the same format
+        // family and hold at least `size`; the context is used under the lock.
         unsafe {
             p.context
                 .CopySubresourceRegion(&image.texture, 0, 0, 0, 0, source, 0, Some(&area));
@@ -1099,11 +1180,7 @@ impl Gpu {
     }
 
     fn read_image(&self, image: &GpuImage) -> Option<Vec<(Vec<u8>, usize)>> {
-        let format = if image.is_nv12() {
-            DXGI_FORMAT_NV12
-        } else {
-            DXGI_FORMAT_B8G8R8A8_UNORM
-        };
+        let format = image.format;
         let staging = self.texture(
             image.size,
             format,
@@ -1148,6 +1225,12 @@ impl Gpu {
             }
             p.context.Unmap(&staging, 0);
         }
+        // Whoever reads pixels expects BGRA.
+        if format == DXGI_FORMAT_R8G8B8A8_UNORM {
+            for (data, _) in &mut out {
+                data.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            }
+        }
         Some(out)
     }
 
@@ -1170,6 +1253,7 @@ impl Gpu {
                 Some(_) => (4, nv12_flags),
                 None => (1, 0),
             };
+            let kind = if image.alpha { 5 } else { kind };
             return Some(Texture {
                 views: [Some(image.view.clone()), image.chroma.clone()],
                 kind,
@@ -1559,6 +1643,24 @@ fn flags(bt601: bool, video_range: bool) -> i32 {
         flags |= VIDEO_RANGE;
     }
     flags
+}
+
+/// The format a copy of another program's texture gets: the 8-bit UNORM one
+/// of its family (a copy may change sRGB to UNORM); `None` for the rest.
+fn shared_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
+            Some(DXGI_FORMAT_B8G8R8A8_UNORM)
+        }
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

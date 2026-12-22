@@ -25,6 +25,7 @@ pub mod process;
 pub mod secret;
 pub mod sound;
 pub mod speech;
+pub mod spout;
 pub mod text;
 pub mod virtual_camera;
 pub mod wasapi;

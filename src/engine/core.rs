@@ -1306,7 +1306,8 @@ impl Engine {
                 let health = match captures.get(&key).and_then(|entry| entry.slot.get()) {
                     None => FrameHealth::Missing,
                     // Una página puede ser transparente a propósito.
-                    Some(_) if matches!(source.kind, SourceKind::Browser(_)) => FrameHealth::Ok,
+                    // Un avatar es casi todo transparente: no es una imagen negra.
+                    Some(_) if matches!(source.kind, SourceKind::Browser(_) | SourceKind::Spout { .. }) => FrameHealth::Ok,
                     Some(frame) if super::sys::is_black(&frame) => FrameHealth::Black,
                     Some(_) => FrameHealth::Ok,
                 };

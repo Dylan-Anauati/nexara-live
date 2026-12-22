@@ -47,6 +47,8 @@ pub enum CaptureKey {
     Browser(BrowserSource),
     /// El celular emparejado: sólo hay uno.
     Phone,
+    /// Un emisor Spout2 por su nombre (vacío, el activo).
+    Spout(String),
 }
 
 impl CaptureKey {
@@ -60,6 +62,7 @@ impl CaptureKey {
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
             SourceKind::Phone => Some(CaptureKey::Phone),
+            SourceKind::Spout { sender } => Some(CaptureKey::Spout(sender.clone())),
             _ => None,
         }
     }

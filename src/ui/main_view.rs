@@ -4975,6 +4975,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Goal(_) => AppIcon::Target.icon(),
         SourceKind::Widget(style) => widget_icon(style.kind),
         SourceKind::Avatar(_) => AppIcon::Smile.icon(),
+        SourceKind::Spout { .. } => AppIcon::Cast.icon(),
     }
 }
 
@@ -5071,7 +5072,8 @@ impl Dock {
                     .item(item(tr("Alertas", "Alerts"), AppIcon::Sparkles.icon(), dialogs::NewSource::Alerts))
                     .when(cfg!(windows), |menu| {
                         menu.item(song).item(item(tr("Meta", "Goal"), AppIcon::Target.icon(), dialogs::NewSource::Goal))
-                            .item(item("PNGtuber", AppIcon::Smile.icon(), dialogs::NewSource::Avatar)).submenu_with_icon(
+                            .item(item("PNGtuber", AppIcon::Smile.icon(), dialogs::NewSource::Avatar))
+                            .item(item(tr("Avatar por Spout2 (VTube Studio, VSeeFace…)", "Avatar via Spout2 (VTube Studio, VSeeFace…)"), AppIcon::Cast.icon(), dialogs::NewSource::Spout)).submenu_with_icon(
                             Some(AppIcon::Sparkles.icon().mr_1()),
                             tr("Animaciones", "Animations"),
                             window,
