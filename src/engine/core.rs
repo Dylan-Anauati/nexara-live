@@ -896,6 +896,26 @@ impl Engine {
         {
             let mut current = self.inner.scene.lock();
             if current.id != next.id {
+                self.begin_transition(current.clone());
+            }
+            *current = next;
+        }
+        self.inner.scene_version.fetch_add(1, Ordering::Release);
+        self.inner.sync_captures();
+    }
+
+    /// Repite la transición sin cambiar de escena (p. ej. la de la granada en
+    /// pleno directo). Con «Corte» no hay nada que ver: devuelve `false`.
+    pub fn replay_transition(&self) -> bool {
+        let current = self.inner.scene.lock().clone();
+        self.begin_transition(current);
+        let playing = self.inner.active_transition.lock().is_some();
+        self.inner.scene_version.fetch_add(1, Ordering::Release);
+        playing
+    }
+
+    /// Empieza la transición configurada desde `from` hasta la escena actual.
+    fn begin_transition(&self, from: Arc<Scene>) {
                 let settings = *self.inner.transition.lock();
                 let stinger = (settings.kind == TransitionKind::Video).then(|| self.play_stinger());
                 #[cfg(windows)]
@@ -911,7 +931,7 @@ impl Engine {
                     None => settings.duration(),
                 };
                 *self.inner.active_transition.lock() = (!duration.is_zero()).then(|| Transition {
-                    from: current.clone(),
+                    from,
                     start: Instant::now(),
                     duration,
                     kind: settings.kind,
@@ -919,11 +939,6 @@ impl Engine {
                     #[cfg(windows)]
                     animation,
                 });
-            }
-            *current = next;
-        }
-        self.inner.scene_version.fetch_add(1, Ordering::Release);
-        self.inner.sync_captures();
     }
 
     #[cfg(test)]

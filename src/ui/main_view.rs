@@ -1648,6 +1648,9 @@ impl MainView {
             MouseAction::GoOnAir => self.go_on_air(cx),
             MouseAction::Marker => self.show_later(cx, |s, cx| s.mark("", false, cx)),
             MouseAction::SpinWheel => self.show_later(cx, |s, cx| s.spin(cx)),
+            MouseAction::ReplayTransition => {
+                self.engine.replay_transition();
+            }
             MouseAction::Sound(id) => self.show_later(cx, move |s, cx| s.play_sound(id, cx)),
             MouseAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
@@ -2460,6 +2463,11 @@ impl MainView {
                     return None;
                 }
                 self.run_mouse_action(MouseAction::SpinWheel, cx);
+            }
+            Order::Transition => {
+                if !self.engine.replay_transition() {
+                    return None;
+                }
             }
             Order::Effect(name) => {
                 let id = self.config.show.sounds.iter().find(|s| s.name == name.to_lowercase())?.id;
@@ -6057,6 +6065,20 @@ impl Dock {
                     ))
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::Marker, cx)));
                 body.child(div().w_full().debug_selector(|| "mark-now".into()).child(mark))
+            })
+            .when(m.config.transition.kind != crate::config::TransitionKind::Cut, |body| {
+                let replay = Button::new("replay-transition")
+                    .w_full()
+                    .small()
+                    .outline()
+                    .icon(AppIcon::Sparkles.icon())
+                    .label(tr("Lanzar la transición", "Play the transition"))
+                    .tooltip(tr(
+                        "La repite sobre la escena actual, sin cambiarla. También con un atajo: Ajustes → General",
+                        "Plays it over the current scene, without changing it. Also with a shortcut: Settings → General",
+                    ))
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::ReplayTransition, cx)));
+                body.child(div().w_full().debug_selector(|| "replay-transition".into()).child(replay))
             })
             .when(m.shows_widget(WidgetKind::Wheel), |body| {
                 let spin = Button::new("spin-now")

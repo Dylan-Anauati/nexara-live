@@ -31,6 +31,8 @@ pub enum Order {
     TwitchClip,
     Marker,
     Wheel,
+    /// Repite la transición sin cambiar de escena.
+    Transition,
     /// Un sonido del chat, por su nombre.
     Effect(String),
     Record(bool),
@@ -46,7 +48,7 @@ pub type Request = (Order, SyncSender<Option<String>>);
 
 impl Order {
     /// Las que no dependen de las escenas, con su dirección.
-    pub const PATHS: [(&str, Order); 15] = [
+    pub const PATHS: [(&str, Order); 16] = [
         ("escena-siguiente", Order::NextScene),
         ("escena-anterior", Order::PreviousScene),
         ("al-aire", Order::OnAir),
@@ -57,6 +59,7 @@ impl Order {
         ("clip", Order::TwitchClip),
         ("marcar", Order::Marker),
         ("ruleta", Order::Wheel),
+        ("transicion", Order::Transition),
         ("grabar/iniciar", Order::Record(true)),
         ("grabar/detener", Order::Record(false)),
         ("directo/iniciar", Order::Stream(true)),

@@ -68,6 +68,7 @@ Settings → Live:
 
 - **Phone control**: scan the QR code with a phone on the same Wi-Fi to get a page with scenes, mic, marks, clips and sounds. Off by default. The page is only served to addresses in your local network, and the code carries a key: don't show it on stream. **Change the code** locks out earlier phones.
 - **Chat sounds**: `!name` plays a sound, with an image or GIF if the scene has the **Sound GIFs** source. Each can cost bot points or be limited to mods and VIPs. They can also be a channel point reward or a shortcut.
+- **Play the transition**: the **Play the transition** button (Controls), a shortcut or the phone page plays the chosen transition over the current scene without changing it, like a flashbang going off mid-stream.
 - **Marks**: the **Mark this moment** button, a shortcut or `!marca name` (mods) saves the time, minus a few seconds. Stream marks appear in its summary, ready to paste as YouTube chapters; recording marks go to a text file next to the video. On Twitch it also creates a stream marker.
 - **Raids**: change to a scene and back, greet in chat and give the official Twitch shoutout. Each part is separate, with a minimum of viewers.
 - **Automatic clips**: when you shout or the chat speeds up, it saves the replay, creates a Twitch clip, or both.

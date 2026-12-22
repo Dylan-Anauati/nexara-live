@@ -2817,6 +2817,7 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
             Order::TwitchClip => tr("Crear un clip en Twitch", "Create a Twitch clip"),
             Order::Marker => tr("Marcar este momento", "Mark this moment"),
             Order::Wheel => tr("Girar la ruleta", "Spin the wheel"),
+            Order::Transition => tr("Lanzar la transición", "Play the transition"),
             Order::Record(true) => tr("Empezar a grabar", "Start recording"),
             Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
             Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
@@ -2964,6 +2965,7 @@ pub(super) fn mouse_actions(scenes: &[(u64, String)], sounds: &[ChatSound]) -> V
         (tr("Pasar la escena al directo (modo estudio)", "Put the scene on air (studio mode)").into(), MouseAction::GoOnAir),
         (tr("Marcar este momento", "Mark this moment").into(), MouseAction::Marker),
         (tr("Girar la ruleta", "Spin the wheel").into(), MouseAction::SpinWheel),
+        (tr("Lanzar la transición (sin cambiar de escena)", "Play the transition (without changing scene)").into(), MouseAction::ReplayTransition),
     ]);
     out.extend(sounds.iter().map(|s| (trf!("Sonido !{}", "Sound !{}", s.name), MouseAction::Sound(s.id))));
     out

@@ -151,6 +151,13 @@ fn transitions_follow_the_settings(cx: &mut TestAppContext) {
             m.scene_changed(cx);
             assert!(!m.engine.in_transition(), "el corte es instantáneo");
             assert_eq!(m.config.transition.kind, TransitionKind::Cut);
+            // Lanzarla sin cambiar de escena: con «Corte» no hay nada que ver.
+            m.run_mouse_action(crate::config::MouseAction::ReplayTransition, cx);
+            assert!(!m.engine.in_transition());
+            m.set_transition(Some(TransitionKind::Fade), None, cx);
+            m.run_mouse_action(crate::config::MouseAction::ReplayTransition, cx);
+            assert!(m.engine.in_transition(), "se repite sobre la misma escena");
+            assert_eq!(m.config.active_scene, first, "sin cambiarla");
         });
     })
     .unwrap();

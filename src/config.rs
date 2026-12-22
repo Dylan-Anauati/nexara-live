@@ -3404,6 +3404,8 @@ pub enum MouseAction {
     SpinWheel,
     /// Uno de los sonidos del chat, por su id.
     Sound(u64),
+    /// Repite la transición sin cambiar de escena.
+    ReplayTransition,
 }
 
 /// Lo que hace un canje de puntos del canal de Twitch.
