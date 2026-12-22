@@ -24,20 +24,41 @@ pub(super) struct Avatar {
     loud_at: Option<Instant>,
     /// Cuándo empezó a hablar (para el saltito).
     started: Option<Instant>,
-    next_blink: Instant,
     /// Lo último dibujado: (hablando, parpadeando, altura del salto en milésimas).
     drawn: (bool, bool, u32),
 }
 
-/// Entre 2,5 y 6 s, sin necesitar un generador aleatorio.
-fn blink_gap(clock: Instant, seed: u64) -> Duration {
-    let mix = (clock.elapsed().subsec_nanos() as u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 3500;
-    Duration::from_millis(2500 + mix)
+/// Cada cuánto parpadea, como mucho: un parpadeo en cada tramo, en un momento
+/// distinto de cada uno.
+const BLINK_EVERY: u64 = 4500;
+
+/// Un número que parece al azar pero sólo depende de `a` y `b`.
+fn mix(a: u64, b: u64) -> u64 {
+    let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_add(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 29)
+}
+
+/// El reloj común de los parpadeos: el mismo para los dos lienzos.
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(|| Instant::now() - Duration::from_secs(3600))
+}
+
+/// Si el personaje `id` tiene los ojos cerrados en `clock`. Sólo depende de
+/// la hora: el lienzo vertical y el horizontal parpadean a la vez.
+fn eyes_closed(clock: Instant, id: u64) -> bool {
+    let ms = clock.saturating_duration_since(epoch()).as_millis() as u64;
+    let (slot, at) = (ms / BLINK_EVERY, ms % BLINK_EVERY);
+    // Nunca pegado al final del tramo: así no se juntan dos parpadeos.
+    let start = 500 + mix(id, slot) % (BLINK_EVERY - 1000);
+    (start..start + BLINK.as_millis() as u64).contains(&at)
 }
 
 impl Avatar {
-    fn new(clock: Instant, id: u64) -> Self {
-        Self { talking: false, loud_at: None, started: None, next_blink: clock + blink_gap(clock, id), drawn: (false, false, 0) }
+    fn new() -> Self {
+        Self { talking: false, loud_at: None, started: None, drawn: (false, false, 0) }
     }
 
     /// Con el nivel del micrófono de este instante.
@@ -53,12 +74,9 @@ impl Avatar {
         }
     }
 
-    fn blinking(&mut self, style: &AvatarStyle, clock: Instant, id: u64) -> bool {
+    fn blinking(&self, style: &AvatarStyle, clock: Instant, id: u64) -> bool {
         let can = if self.talking { !style.blink_talking.is_empty() } else { !style.blink.is_empty() };
-        if clock >= self.next_blink + BLINK {
-            self.next_blink = clock + blink_gap(clock, id);
-        }
-        can && clock >= self.next_blink
+        can && eyes_closed(clock, id)
     }
 
     /// Altura del salto (0-1) en este instante.
@@ -87,7 +105,7 @@ impl Compositor {
     pub(super) fn compose_avatar(&mut self, source: &Source, style: &AvatarStyle, layers: &mut Vec<Layer>) {
         let clock = self.clock;
         let id = source.id;
-        let entry = self.avatars.entry(id).or_insert_with(|| (Avatar::new(clock, id), style.clone()));
+        let entry = self.avatars.entry(id).or_insert_with(|| (Avatar::new(), style.clone()));
         entry.1.clone_from(style);
         let avatar = &mut entry.0;
         let blinking = avatar.blinking(style, clock, id);
@@ -193,7 +211,7 @@ mod tests {
     fn the_mouth_opens_with_the_voice_and_waits_between_syllables() {
         let t0 = Instant::now();
         let style = AvatarStyle { idle: "a.png".into(), talking: "b.png".into(), ..AvatarStyle::default() };
-        let mut avatar = Avatar::new(t0, 1);
+        let mut avatar = Avatar::new();
         avatar.hear(0.001, style.threshold(), t0);
         assert!(!avatar.talking, "el ruido de fondo no la abre");
         avatar.hear(0.2, style.threshold(), t0);
@@ -235,14 +253,35 @@ mod tests {
     }
 
     #[test]
-    fn it_blinks_only_with_a_blink_image() {
-        let t0 = Instant::now();
-        let mut avatar = Avatar::new(t0, 7);
+    fn it_blinks_only_with_a_blink_image_and_the_same_in_both_canvases() {
+        let avatar = Avatar::new();
         let none = AvatarStyle { idle: "a.png".into(), ..AvatarStyle::default() };
         let with = AvatarStyle { blink: "c.png".into(), ..none.clone() };
-        let at = avatar.next_blink + BLINK / 2;
-        assert!(!avatar.blinking(&none, at, 7));
-        assert!(avatar.blinking(&with, at, 7));
-        assert!(!avatar.blinking(&with, at + BLINK, 7), "y vuelve a abrir los ojos");
+        let t0 = epoch() + Duration::from_secs(100);
+        // En un minuto: unos cuantos parpadeos cortos, ni uno con la imagen que falta.
+        let mut closed = 0;
+        let mut blinks = 0;
+        let mut was = false;
+        for ms in (0..60_000).step_by(10) {
+            let at = t0 + Duration::from_millis(ms);
+            assert!(!avatar.blinking(&none, at, 7));
+            let now = avatar.blinking(&with, at, 7);
+            closed += now as u32;
+            blinks += (now && !was) as u32;
+            was = now;
+        }
+        assert!((12..=14).contains(&blinks), "uno cada 4,5 s: {blinks}");
+        assert!(closed * 10 <= blinks * 150, "cada uno, un instante");
+        // Otro personaje parpadea en otros momentos; el mismo, igual en cualquier lienzo.
+        let differ = (0..60_000).step_by(10).any(|ms| {
+            let at = t0 + Duration::from_millis(ms);
+            eyes_closed(at, 7) != eyes_closed(at, 8)
+        });
+        assert!(differ);
+        let (a, b) = (Avatar::new(), Avatar::new());
+        assert!((0..60_000).step_by(10).all(|ms| {
+            let at = t0 + Duration::from_millis(ms);
+            a.blinking(&with, at, 7) == b.blinking(&with, at, 7)
+        }));
     }
 }

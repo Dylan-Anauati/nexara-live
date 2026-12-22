@@ -1370,6 +1370,52 @@ fn spout_source_starts_with_the_active_sender(cx: &mut TestAppContext) {
     assert_eq!(rect, (0.0, 0.0, 1920.0, 1080.0), "el avatar sale de una ventana del tamaño del lienzo");
     assert!(cx.debug_bounds("spout-sender").is_some(), "se elige el programa");
     assert!(kind.supports_effects() && !kind.supports_background_removal());
+    assert!(cx.debug_bounds("avatar-vertical").is_none(), "sin lienzo vertical, no hay botón");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Con el lienzo vertical, «Colocar en el vertical» pone el avatar grande abajo
+/// sin tocar el horizontal.
+#[gpui_kit::test]
+fn avatar_goes_to_the_vertical_canvas_with_one_click(cx: &mut TestAppContext) {
+    use crate::config::Canvas;
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| {
+                dialogs::add_source(m, dialogs::NewSource::Spout, window, cx);
+                m.set_vertical_enabled(true, cx);
+            });
+            let id = main.read(cx).selected.expect("queda seleccionada");
+            main.update(cx, |m, cx| {
+                window.close_all_dialogs(cx);
+                dialogs::edit_source(m, id, window, cx);
+            });
+            frame(window, cx);
+            id
+        })
+        .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let layouts = |cx: &gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| {
+            let s = m.source(id).unwrap();
+            (s.layout(Canvas::Main), s.layout(Canvas::Vertical), m.config.canvas_size(Canvas::Vertical))
+        })
+    };
+    let (main_before, _, size) = layouts(&cx);
+    main.update(&mut cx, |m, cx| {
+        if let Some(s) = m.source_mut(id) {
+            s.vertical = Some(crate::config::Layout { x: 0.0, y: 0.0, w: 50.0, h: 50.0, crop: Default::default(), visible: false });
+        }
+        m.scene_changed(cx);
+    });
+    cx.update(|window, cx| frame(window, cx));
+    let button = cx.debug_bounds("avatar-vertical").expect("botón");
+    cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    let (main_after, vertical, _) = layouts(&cx);
+    assert_eq!(main_after, main_before);
+    assert!(vertical.visible && vertical.y + vertical.h == size.1 as f32 && vertical.w > size.0 as f32, "{vertical:?}");
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

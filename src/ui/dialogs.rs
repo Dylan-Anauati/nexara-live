@@ -1467,11 +1467,13 @@ impl SourceEditor {
                 "Nothing is being sent now. In VTube Studio: Settings → turn on \"Spout2\". In VSeeFace: Settings → \"Spout2 output\". Leave that program's background transparent.",
             ))
         };
-        vec![row(
+        let mut rows = vec![row(
             tr("Programa", "Program"),
             v_flex().gap_1().items_start().child(div().debug_selector(|| "spout-sender".into()).child(choice)).child(state),
             app,
-        )]
+        )];
+        rows.extend(self.vertical_row(cx));
+        rows
     }
 
     /// Elige una imagen del PNGtuber para la expresión `expression`.
@@ -1525,6 +1527,42 @@ impl SourceEditor {
                     .child(div().flex_1().min_w_0().child(control))
             })
             .collect()
+    }
+
+    /// Con el lienzo vertical, un botón para poner ahí el personaje grande,
+    /// abajo y centrado. Es la misma fuente: no se recibe dos veces.
+    fn vertical_row(&self, cx: &Context<Self>) -> Option<Div> {
+        let app: &App = cx;
+        let main = self.main.upgrade()?;
+        if !main.read(app).config.vertical.enabled {
+            return None;
+        }
+        let place = Button::new("avatar-vertical")
+            .small()
+            .outline()
+            .label(tr("Colocar en el vertical", "Place in vertical"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let id = this.source_id;
+                this.main
+                    .update(cx, |m, cx| {
+                        let size = m.config.canvas_size(crate::config::Canvas::Vertical);
+                        if let Some(source) = m.source_mut(id) {
+                            source.place_in_vertical(size);
+                            m.scene_changed(cx);
+                        }
+                    })
+                    .ok();
+                cx.notify();
+            }));
+        let note = div().text_xs().text_color(app.theme().muted_foreground).child(tr(
+            "Grande, abajo y en el centro. Sale en los dos lienzos a la vez sin gastar el doble.",
+            "Big, at the bottom and centered. It shows on both canvases at once without costing twice.",
+        ));
+        Some(row(
+            tr("Lienzo vertical", "Vertical canvas"),
+            v_flex().gap_1().items_start().child(div().debug_selector(|| "avatar-vertical".into()).child(place)).child(note),
+            app,
+        ))
     }
 
     fn avatar_rows(&self, style: &crate::config::AvatarStyle, cx: &Context<Self>) -> Vec<Div> {
@@ -1590,6 +1628,7 @@ impl SourceEditor {
             }),
         );
         rows.push(row(tr("Movimiento", "Motion"), bounce, app));
+        rows.extend(self.vertical_row(cx));
         let looks = self.look_rows(&style, cx);
         if looks.is_empty() {
             rows.push(div().child(note(tr(

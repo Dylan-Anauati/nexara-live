@@ -2695,6 +2695,26 @@ impl SourceKind {
         matches!(self, SourceKind::Camera { .. } | SourceKind::Phone | SourceKind::Video { .. })
     }
 
+    /// Un personaje: el PNGtuber o lo que llega por Spout (VTube Studio…).
+    pub fn is_avatar(&self) -> bool {
+        matches!(self, SourceKind::Avatar(_) | SourceKind::Spout { .. })
+    }
+
+    /// Dónde va un personaje en un lienzo vertical de `cw`×`ch`: grande, abajo
+    /// y en el centro. Lo de Spout es una ventana apaisada con el personaje en
+    /// medio: su caja se sale por los lados (que son transparentes) para que el
+    /// personaje llene el ancho.
+    pub fn portrait_avatar_rect(&self, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+        if let SourceKind::Spout { .. } = self {
+            let h = (ch * 0.62).round();
+            let w = (h * 16.0 / 9.0).round();
+            (((cw - w) / 2.0).round(), ch - h, w, h)
+        } else {
+            let side = (cw * 0.9).round();
+            (((cw - side) / 2.0).round(), ch - side, side, side)
+        }
+    }
+
     pub fn type_label(&self) -> &'static str {
         match self {
             SourceKind::Display { .. } => tr("Pantalla", "Screen"),
@@ -2902,6 +2922,13 @@ impl Source {
     }
 
     /// Disposición en `canvas`. Sin disposición vertical propia se usa la principal.
+    /// Pone el personaje en el lienzo vertical de `size` como si se añadiera
+    /// ahora (ver `SourceKind::portrait_avatar_rect`), y a la vista.
+    pub fn place_in_vertical(&mut self, size: (u32, u32)) {
+        let layout = Source::new("", self.kind.clone(), size).layout(Canvas::Main);
+        self.vertical = Some(Layout { visible: true, ..layout });
+    }
+
     pub fn layout(&self, canvas: Canvas) -> Layout {
         let main = Layout { x: self.x, y: self.y, w: self.w, h: self.h, crop: self.crop, visible: self.visible };
         match canvas {
@@ -3062,6 +3089,7 @@ impl Source {
             SourceKind::NowPlaying(style) => song_rect(style, cw, ch),
             SourceKind::Goal(style) => goal_rect(style, cw, ch),
             SourceKind::Widget(style) => style.rect(cw, ch),
+            _ if kind.is_avatar() && ch > cw => kind.portrait_avatar_rect(cw, ch),
             // Abajo a la izquierda, como un personaje junto al juego.
             SourceKind::Avatar(_) => ((cw * 0.02).round(), (ch * 0.4).round(), (ch * 0.58).round(), (ch * 0.58).round()),
             _ => (0.0, 0.0, cw, ch),
@@ -4329,7 +4357,12 @@ impl Config {
         let (main, vertical) = (self.canvas_size(Canvas::Main), self.canvas_size(Canvas::Vertical));
         for source in self.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()) {
             if source.vertical.is_none() {
-                source.vertical = Some(source.layout(Canvas::Main).mapped(main, vertical));
+                source.vertical = Some(if source.kind.is_avatar() {
+                    // Encogido entero quedaría diminuto: va como si se añadiera ahora.
+                    Layout { visible: source.visible, ..Source::new("", source.kind.clone(), vertical).layout(Canvas::Main) }
+                } else {
+                    source.layout(Canvas::Main).mapped(main, vertical)
+                });
             }
         }
     }
@@ -4372,6 +4405,37 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn avatars_fill_the_vertical_canvas_from_below() {
+        let mut config = Config::default();
+        let spout = SourceKind::Spout { sender: String::new() };
+        let png = SourceKind::Avatar(AvatarStyle::default());
+        // Añadidos sin el vertical; al encenderlo, no se encogen hasta ser diminutos.
+        let scene = config.active_scene_mut();
+        scene.sources = vec![Source::new("Spout", spout.clone(), (1920, 1080)), Source::new("Png", png.clone(), (1920, 1080))];
+        config.vertical.enabled = true;
+        config.ensure_vertical_layouts();
+        let (cw, ch) = (config.vertical.width as f32, config.vertical.height as f32);
+        let sources = &config.active_scene().sources;
+        let v = sources[0].layout(Canvas::Vertical);
+        assert_eq!(v.y + v.h, ch, "apoyado abajo");
+        assert!(v.w > cw && (v.x + v.w / 2.0 - cw / 2.0).abs() <= 1.0, "más ancho que la pantalla y centrado: {v:?}");
+        assert!((v.w / v.h - 16.0 / 9.0).abs() < 0.01, "sin deformar la ventana de VTube Studio");
+        let p = sources[1].layout(Canvas::Vertical);
+        assert!(p.x >= 0.0 && p.x + p.w <= cw && p.y + p.h == ch && p.w == p.h, "el PNGtuber cabe: {p:?}");
+        // Las de siempre siguen encogiéndose enteras.
+        let mut other = config.clone();
+        other.active_scene_mut().sources = vec![Source::new("Imagen", SourceKind::Image { path: "x.png".into() }, (1920, 1080))];
+        other.ensure_vertical_layouts();
+        assert!(other.active_scene().sources[0].layout(Canvas::Vertical).w <= cw);
+        // El botón: grande abajo y a la vista aunque estuviera oculto.
+        let mut moved = sources[0].clone();
+        moved.vertical = Some(Layout { x: 5.0, y: 5.0, w: 10.0, h: 10.0, crop: Crop::default(), visible: false });
+        moved.place_in_vertical(config.canvas_size(Canvas::Vertical));
+        assert_eq!(moved.layout(Canvas::Vertical), Layout { visible: true, ..v });
+        assert_eq!(moved.layout(Canvas::Main), sources[0].layout(Canvas::Main), "el horizontal no se toca");
+    }
 
     #[test]
     fn avatar_picks_the_image_that_exists() {
