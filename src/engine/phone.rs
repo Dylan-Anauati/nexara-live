@@ -66,6 +66,8 @@ pub struct Phone {
     seen_live: Arc<AtomicBool>,
     /// La fuente está en alguna escena.
     wanted: AtomicBool,
+    /// «Ya vuelvo» pedido desde el teléfono.
+    be_right_back: AtomicBool,
 }
 
 impl Phone {
@@ -120,6 +122,14 @@ impl Phone {
     pub(super) fn set_on_air(&self, on: bool) {
         self.on_air.store(on, Ordering::Relaxed);
         self.apply_mute();
+    }
+
+    pub fn set_be_right_back(&self, on: bool) {
+        self.be_right_back.store(on, Ordering::Relaxed);
+    }
+
+    pub fn be_right_back(&self) -> bool {
+        self.be_right_back.load(Ordering::Relaxed)
     }
 
     pub fn set_seen_live(&self, on: bool) {
@@ -402,7 +412,7 @@ mod live {
         /// Sin señal, tapa la última imagen con «Ya vuelvo»; con ella otra vez
         /// seguida, la quita.
         pub fn cover(&mut self, now: Instant) {
-            let gone = self.signal.step(now, self.phone.last_image());
+            let gone = self.signal.step(now, self.phone.last_image()) || self.phone.be_right_back();
             if gone && !self.covered {
                 // Programada: quita de la cola lo que aún no se había visto.
                 if let Some(image) = be_right_back(self.size) {
@@ -573,6 +583,37 @@ mod tests {
         assert_eq!(plane.row(0, 4), [0x20, 0x18, 0x14, 0xFF]);
         let white = (100..260).flat_map(|y| plane.row(y, 640 * 4).to_vec()).filter(|b| *b > 240).count();
         assert!(white > 3000, "se lee el texto: {white}");
+    }
+
+    #[test]
+    fn be_right_back_from_the_phone_covers_at_once() {
+        let (phone, slot) = (Phone::default(), Arc::new(FrameSlot::default()));
+        let mut player = Player::new(&phone, slot.clone(), phone.take_turn()).unwrap();
+        let settings = VideoSettings {
+            hevc: false, hardware: false, width: 640, height: 360, fps: 30, bitrate_bps: 1_000_000, gop: 30,
+            profile: 100, cbr: true, quality: None, low_latency: true,
+        };
+        let mut encoder = VideoEncoder::new(&settings).unwrap();
+        let pool = crate::engine::sys::BufferPool::new(
+            640, 360, platform::cv::formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, crate::engine::sys::ColorMatrix::Bt709,
+        ).unwrap();
+        let data = encoder.encode(&pool.next().unwrap(), 0, 333_333, true).unwrap().remove(0).data;
+        let now = Instant::now();
+        let later = |ms| now + Duration::from_millis(ms);
+        player.event(Event::Connected(([127, 0, 0, 1], 1).into()), now);
+        player.event(Event::Unit(Unit::Video { pts: 9000, data }), now);
+        player.cover(later(100));
+        slot.present_through(later(100));
+        assert!(slot.get().unwrap().is_planar(), "la imagen del celular");
+        phone.set_be_right_back(true);
+        assert!(phone.be_right_back());
+        player.event(Event::Unit(Unit::Video { pts: 12000, data: Vec::new() }), later(150));
+        player.cover(later(200));
+        slot.present_through(later(200));
+        assert!(!slot.get().unwrap().is_planar(), "«Ya vuelvo» enseguida, aunque llegue imagen");
+        phone.set_be_right_back(false);
+        player.cover(later(300));
+        assert!(!phone.be_right_back());
     }
 
     #[test]

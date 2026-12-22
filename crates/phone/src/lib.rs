@@ -8,6 +8,7 @@ pub mod pairing;
 pub mod path;
 pub mod playout;
 pub mod receiver;
+pub mod remote;
 pub mod seal;
 pub mod street;
 pub mod ts;

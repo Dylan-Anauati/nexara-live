@@ -237,6 +237,8 @@ pub struct MainView {
     pub on_air: Option<Scene>,
     /// Control externo: el servidor, si está activado, y por dónde llegan sus órdenes.
     control: Option<control::Server>,
+    /// El mando del celular, mientras esté vinculado.
+    phone_remote: Option<crate::phone_remote::Server>,
     control_tx: async_channel::Sender<control::Request>,
     /// Por qué no se ha podido activar.
     pub control_error: Option<String>,
@@ -430,6 +432,7 @@ impl MainView {
             phone_error: None,
             on_air: None,
             control: None,
+            phone_remote: None,
             control_tx,
             control_error: None,
             updater,
@@ -457,6 +460,7 @@ impl MainView {
         this.apply_mouse_buttons(cx);
         this.apply_control();
         this.apply_phone();
+        this.apply_phone_remote();
         if this.config.ui.simple {
             this.refresh_devices(cx);
         }
@@ -2301,18 +2305,25 @@ impl MainView {
     }
 
     /// Inicia la emisión sin más comprobaciones.
-    pub fn start_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.engine.start_stream(&self.config) {
-            window.push_notification(
-                Notification::error(format!("{error:#}"))
-                    .title(tr("No se pudo iniciar la transmisión", "Couldn't start streaming")),
-                cx,
-            );
-        } else {
-            self.youtube.read(cx).stream_started();
-        }
+    /// Devuelve por qué no pudo empezar, si no pudo (también se avisa en el PC).
+    pub fn start_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let failed = match self.engine.start_stream(&self.config) {
+            Err(error) => {
+                let why = format!("{error:#}");
+                window.push_notification(
+                    Notification::error(why.clone()).title(tr("No se pudo iniciar la transmisión", "Couldn't start streaming")),
+                    cx,
+                );
+                Some(why)
+            }
+            Ok(()) => {
+                self.youtube.read(cx).stream_started();
+                None
+            }
+        };
         self.stats = self.engine.stats();
         cx.notify();
+        failed
     }
 
     /// Páginas donde se prepara el directo de los destinos activos, sin repetir
@@ -2467,6 +2478,21 @@ impl MainView {
         }
     }
 
+    /// Atiende al mando del celular con la clave del código QR.
+    pub(super) fn apply_phone_remote(&mut self) {
+        // Suelta el puerto antes de volver a pedirlo.
+        self.phone_remote = None;
+        let key = &self.config.phone_camera.key;
+        if key.is_empty() {
+            return;
+        }
+        let at = if cfg!(test) { (std::net::Ipv4Addr::LOCALHOST, 0) } else { (std::net::Ipv4Addr::UNSPECIFIED, phone_camera::pairing::CONTROL_PORT) };
+        match crate::phone_remote::Server::start(at.into(), key, self.control_tx.clone()) {
+            Ok(server) => self.phone_remote = Some(server),
+            Err(e) => log::warn!("El mando del celular no podrá entrar: {e}"),
+        }
+    }
+
     pub fn set_control(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.control.enabled = on;
         if on && self.config.control.key.is_empty() {
@@ -2516,6 +2542,7 @@ impl MainView {
 
     /// Cumple una orden de fuera y contesta cómo queda todo; `None` si no puede.
     pub(super) fn run_order(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let mut why = None;
         match order {
             Order::Scene(name) => {
                 let id = self.config.scenes.iter().find(|s| s.name.to_lowercase() == name.to_lowercase())?.id;
@@ -2556,9 +2583,17 @@ impl MainView {
             }
             Order::GoLive => {
                 if !self.engine.is_streaming() {
-                    self.start_stream(window, cx);
+                    why = self.start_stream(window, cx);
                 }
             }
+            Order::SceneOnAir(name) => {
+                let id = self.config.scenes.iter().find(|s| s.name.to_lowercase() == name.to_lowercase())?.id;
+                self.select_scene(id, cx);
+                // En modo estudio, también al aire: quien lo pide no ve el PC.
+                self.go_on_air(cx);
+            }
+            Order::PhoneMute => self.mute_phone(!self.config.phone_camera.muted, cx),
+            Order::BeRightBack(on) => self.engine.phone().set_be_right_back(on),
             Order::Record(on) => {
                 if on != self.engine.is_recording() {
                     self.toggle_record(window, cx);
@@ -2571,8 +2606,7 @@ impl MainView {
             }
             Order::Status => {}
         }
-        Some(
-            serde_json::json!({
+        let mut state = serde_json::json!({
                 "escena": self.config.active_scene().name,
                 "al_aire": self.on_air.as_ref().map_or(&self.config.active_scene().name, |s| &s.name),
                 "directo": self.engine.is_streaming(),
@@ -2588,9 +2622,13 @@ impl MainView {
                 "clip": self.engine.is_streaming() && self.twitch_live.read(cx).is_ready(),
                 "repeticion": self.engine.replay_ready(),
                 "idioma": if crate::i18n::is_english() { "en" } else { "es" },
-            })
-            .to_string(),
-        )
+                "celular_mudo": self.config.phone_camera.muted,
+                "ya_vuelvo": self.engine.phone().be_right_back(),
+            });
+        if let Some(why) = why {
+            state["por"] = why.into();
+        }
+        Some(state.to_string())
     }
 
     /// Ajustes → Grabación: cuántos segundos guarda la repetición.

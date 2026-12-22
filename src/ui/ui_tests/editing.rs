@@ -221,6 +221,54 @@ fn orders_from_other_programs_are_carried_out(cx: &mut TestAppContext) {
     });
 }
 
+/// El mando del celular: escenas al aire también en modo estudio.
+#[gpui_kit::test]
+fn scene_from_the_phone_changes_what_is_on_air_also_in_studio_mode(cx: &mut TestAppContext) {
+    use crate::control::Order;
+    let (handle, main) = open(cx);
+    let second = main.update(cx, |m, cx| {
+        let first = m.config.active_scene;
+        m.toggle_studio(cx);
+        m.add_scene(cx);
+        let second = m.config.active_scene;
+        m.config.scenes[1].name = "Charla".into();
+        m.run_mouse_action(MouseAction::Scene(first), cx);
+        assert_eq!(m.engine.scene().id, first);
+        second
+    });
+    let mut run = |order: Order| {
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.run_order(order, window, cx))).unwrap()
+    };
+    let answer = run(Order::SceneOnAir("charla".into())).unwrap();
+    assert!(answer.contains(r#""al_aire":"Charla""#), "{answer}");
+    assert_eq!(run(Order::SceneOnAir("no existe".into())), None);
+    main.update(cx, |m, _| {
+        assert_eq!(m.engine.scene().id, second, "al aire, no sólo preparada");
+        m.engine.shutdown();
+    });
+}
+
+/// Empezar desde el celular: si no puede, contesta por qué.
+#[gpui_kit::test]
+fn starting_without_destinations_says_why(cx: &mut TestAppContext) {
+    use crate::control::Order;
+    let (handle, main) = open(cx);
+    let mut run = |order: Order| {
+        let answer = cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.run_order(order, window, cx))).unwrap();
+        serde_json::from_str::<serde_json::Value>(&answer.unwrap()).unwrap()
+    };
+    let state = run(Order::GoLive);
+    assert_eq!(state["directo"], false);
+    assert!(state["por"].as_str().unwrap().contains("destinos"), "{state}");
+    assert!(run(Order::Status).get("por").is_none(), "sólo cuando algo falla");
+    // Silenciar el celular y «Ya vuelvo» se ven en el estado.
+    assert_eq!(run(Order::PhoneMute)["celular_mudo"], true);
+    assert_eq!(run(Order::PhoneMute)["celular_mudo"], false);
+    assert_eq!(run(Order::BeRightBack(true))["ya_vuelvo"], true);
+    assert_eq!(run(Order::BeRightBack(false))["ya_vuelvo"], false);
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 /// Modo estudio: ni cambiar de escena ni editarla sale hasta pasarla al directo.
 #[gpui_kit::test]
 fn studio_mode_keeps_edits_off_air(cx: &mut TestAppContext) {

@@ -2823,7 +2823,10 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
             Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
             Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
             Order::Stream(false) => tr("Terminar el directo", "End the stream"),
-            Order::Scene(_) | Order::Effect(_) | Order::Expression(_) | Order::GoLive | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
+            Order::PhoneMute => tr("Silenciar o activar el celular", "Mute or unmute the phone"),
+            Order::BeRightBack(true) => tr("Poner «Ya vuelvo» en el celular", "Show “Be right back” on the phone"),
+            Order::BeRightBack(false) => tr("Quitar «Ya vuelvo» del celular", "Remove “Be right back” from the phone"),
+            Order::Scene(_) | Order::SceneOnAir(_) | Order::Effect(_) | Order::Expression(_) | Order::GoLive | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
         };
         let mut addresses: Vec<(String, String)> =
             scenes.iter().map(|(_, scene)| (trf!("Ir a «{scene}»", "Go to “{scene}”"), scene_path(scene))).collect();

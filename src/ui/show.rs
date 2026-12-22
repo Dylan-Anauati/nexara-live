@@ -341,6 +341,7 @@ impl Show {
             studio: m.config.ui.studio,
             last_image: phone.last_image(),
             left_on_purpose: matches!(phone.status(), Status::Left { .. }),
+            be_right_back: phone.be_right_back(),
             scene,
             cut_scene: settings.cut_scene.filter(|id| *id != scene && m.config.scenes.iter().any(|s| s.id == *id)),
             end_after: (settings.end_after > 0).then(|| Duration::from_secs(u64::from(settings.end_after) * 60)),

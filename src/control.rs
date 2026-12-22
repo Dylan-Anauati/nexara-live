@@ -43,6 +43,12 @@ pub enum Order {
     GoLive,
     /// Sólo contesta cómo está todo.
     Status,
+    /// Desde el celular: la pone al aire, también en modo estudio.
+    SceneOnAir(String),
+    /// Silencia o activa el sonido del celular.
+    PhoneMute,
+    /// Pone o quita «Ya vuelvo» en la imagen del celular.
+    BeRightBack(bool),
 }
 
 /// Una orden y por dónde contestar (JSON, o `None` si no se ha podido).
@@ -50,7 +56,7 @@ pub type Request = (Order, SyncSender<Option<String>>);
 
 impl Order {
     /// Las que no dependen de las escenas, con su dirección.
-    pub const PATHS: [(&str, Order); 16] = [
+    pub const PATHS: [(&str, Order); 19] = [
         ("escena-siguiente", Order::NextScene),
         ("escena-anterior", Order::PreviousScene),
         ("al-aire", Order::OnAir),
@@ -67,6 +73,9 @@ impl Order {
         ("directo/iniciar", Order::Stream(true)),
         ("directo/detener", Order::Stream(false)),
         ("estado", Order::Status),
+        ("celular/silencio", Order::PhoneMute),
+        ("ya-vuelvo/si", Order::BeRightBack(true)),
+        ("ya-vuelvo/no", Order::BeRightBack(false)),
     ];
 
     pub fn parse(path: &str) -> Option<Self> {

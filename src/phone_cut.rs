@@ -46,6 +46,8 @@ pub struct Seen {
     pub studio: bool,
     pub last_image: Option<Instant>,
     pub left_on_purpose: bool,
+    /// Pidió «Ya vuelvo» desde el teléfono: este corte no termina el directo.
+    pub be_right_back: bool,
     pub scene: u64,
     /// La escena elegida para los cortes, si la hay y no es ésta.
     pub cut_scene: Option<u64>,
@@ -101,9 +103,10 @@ impl Cut {
                 return None;
             }
             let showing = seen.cut_scene.unwrap_or(seen.scene);
-            self.hidden = Some(Hidden { since: now, back: seen.scene, showing, ended: false });
+            self.hidden = Some(Hidden { since: now, back: seen.scene, showing, ended: seen.be_right_back });
             return Some(Action::Hide { scene: seen.cut_scene });
         };
+        hidden.ended |= seen.be_right_back;
         let moved = seen.scene != hidden.showing || (hidden.showing == hidden.back && !seen.on_air);
         if moved {
             (self.hidden, self.hands_off) = (None, gone);
@@ -148,7 +151,7 @@ mod tests {
         fn new() -> Self {
             let now = Instant::now();
             let seen = Seen {
-                streaming: true, on_air: true, studio: false, last_image: None, left_on_purpose: false,
+                streaming: true, on_air: true, studio: false, last_image: None, left_on_purpose: false, be_right_back: false,
                 scene: PHONE, cut_scene: Some(CUT_SCENE), end_after: Some(Duration::from_secs(1800)),
             };
             let mut live = Self { cut: Cut::default(), start: now, now, seen, image: true };
@@ -245,6 +248,27 @@ mod tests {
         quiet(|live| live.seen.streaming = false);
         quiet(|live| live.seen.left_on_purpose = true);
         quiet(|live| (live.seen.last_image, live.cut) = (None, Cut::default()));
+    }
+
+    #[test]
+    fn be_right_back_from_the_phone_cancels_the_end_by_absence() {
+        // Lo pide y luego se corta (un túnel).
+        let mut live = Live::new();
+        live.seen.be_right_back = true;
+        live.image = false;
+        assert_eq!(live.run(5.0).len(), 1);
+        live.seen.be_right_back = false;
+        assert_eq!(live.run(7200.0), [], "pidió «Ya vuelvo»: no lo termina");
+        // Se corta y, en un momento de señal, lo pide.
+        let mut live = Live::new();
+        live.image = false;
+        assert_eq!(live.run(5.0).len(), 1);
+        live.seen.be_right_back = true;
+        live.run(1.0);
+        live.seen.be_right_back = false;
+        assert_eq!(live.run(7200.0), []);
+        live.image = true;
+        assert_eq!(live.run(10.0).last().unwrap().1, Action::Return { scene: PHONE }, "y al volver, vuelve");
     }
 
     #[test]

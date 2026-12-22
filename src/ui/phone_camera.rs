@@ -53,6 +53,7 @@ impl MainView {
             self.config.phone_camera.key = new_key().unwrap_or_default();
         }
         self.engine.set_phone_link(self.config.phone_camera.link());
+        self.apply_phone_remote();
         self.settings_changed(cx);
     }
 
