@@ -4,4 +4,5 @@
 pub mod pairing;
 pub mod playout;
 pub mod receiver;
+pub mod seal;
 pub mod ts;
