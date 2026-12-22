@@ -451,6 +451,8 @@ struct Inner {
     replay_formats: Mutex<(bool, bool)>,
     scene: Mutex<Arc<Scene>>,
     scene_version: AtomicU64,
+    /// La expresión del vtuber puesta (su id; 0, ninguna).
+    expression: AtomicU64,
     /// Modo estudio: la escena que se prepara. Ocupa el preview, y lo que sale
     /// se ve en pequeño en `program_preview`.
     staged: Mutex<Option<Arc<Scene>>>,
@@ -768,6 +770,7 @@ impl Engine {
         let inner = Arc::new(Inner {
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             scene_version: AtomicU64::new(1),
+            expression: AtomicU64::new(0),
             video: Mutex::new(config.video.clone()),
             vertical: Mutex::new(vertical),
             staged: Mutex::new(None),
@@ -906,6 +909,18 @@ impl Engine {
 
     /// Repite la transición sin cambiar de escena (p. ej. la de la granada en
     /// pleno directo). Con «Corte» no hay nada que ver: devuelve `false`.
+    /// Pone la expresión `id` en los PNGtuber que la tengan (`None`, ninguna).
+    pub fn set_expression(&self, id: Option<u64>) {
+        let id = id.unwrap_or(0);
+        if self.inner.expression.swap(id, Ordering::AcqRel) != id {
+            self.inner.scene_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn expression(&self) -> Option<u64> {
+        Some(self.inner.expression.load(Ordering::Acquire)).filter(|id| *id != 0)
+    }
+
     pub fn replay_transition(&self) -> bool {
         let current = self.inner.scene.lock().clone();
         self.begin_transition(current);
@@ -2625,10 +2640,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let feeds_changed = {
             let songs = inner.now_playing.songs();
             let voice = inner.mixer.mic.voice_level();
+            let expression = Some(inner.expression.load(Ordering::Acquire)).filter(|id| *id != 0);
             let mut changed = feeds_changed;
             for (comp, changed) in comps.iter_mut().zip(&mut changed) {
                 *changed |= comp.update_songs(&songs, any_live);
-                *changed |= comp.update_voice(voice);
+                *changed |= comp.update_voice(voice, expression);
                 *changed |= comp.goals_moving() | comp.widgets_moving() | comp.alert_gif_moving();
             }
             changed

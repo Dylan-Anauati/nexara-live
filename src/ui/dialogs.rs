@@ -50,6 +50,22 @@ pub enum NewSource {
     Widget(WidgetKind),
 }
 
+/// Pone una imagen del PNGtuber para la expresión `expression`.
+fn set_look(style: &mut crate::config::AvatarStyle, expression: u64, talking: bool, path: String) {
+    let look = match style.looks.iter().position(|l| l.expression == expression) {
+        Some(at) => &mut style.looks[at],
+        None => {
+            style.looks.push(crate::config::AvatarLook { expression, ..Default::default() });
+            style.looks.last_mut().unwrap()
+        }
+    };
+    if talking {
+        look.talking = path;
+    } else {
+        look.idle = path;
+    }
+}
+
 /// Una de las cuatro imágenes del PNGtuber: callado, hablando, parpadeo y parpadeo hablando.
 fn avatar_slot(style: &mut crate::config::AvatarStyle, slot: usize) -> &mut String {
     match slot {
@@ -1458,6 +1474,59 @@ impl SourceEditor {
         )]
     }
 
+    /// Elige una imagen del PNGtuber para la expresión `expression`.
+    fn pick_look_image(&mut self, expression: u64, talking: bool, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Elegir imagen", "Choose image").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let path = path.to_string_lossy().to_string();
+            this.update(cx, |this, cx| this.update_avatar(move |style| set_look(style, expression, talking, path), cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Una fila por expresión: sus imágenes de callado y hablando.
+    fn look_rows(&self, style: &crate::config::AvatarStyle, cx: &Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let expressions = self.main.upgrade().map(|m| m.read(app).config.show.expressions.clone()).unwrap_or_default();
+        let file = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string());
+        expressions
+            .iter()
+            .map(|expression| {
+                let id = expression.id;
+                let look = style.looks.iter().find(|l| l.expression == id).cloned().unwrap_or_default();
+                let button = |talking: bool, path: &str, empty: &'static str| {
+                    Button::new(("avatar-look", id * 2 + talking as u64))
+                        .small()
+                        .outline()
+                        .label(file(path).unwrap_or_else(|| empty.to_string()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_look_image(id, talking, cx)))
+                };
+                let clear = (!look.idle.is_empty() || !look.talking.is_empty()).then(|| {
+                    Button::new(("avatar-look-clear", id)).small().ghost().icon(gpui_kit::component::IconName::Close).tooltip(tr("Quitar", "Remove")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.update_avatar(move |style| style.looks.retain(|l| l.expression != id), cx)),
+                    )
+                });
+                let control = h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(button(false, &look.idle, tr("Callado…", "Quiet…")))
+                    .child(button(true, &look.talking, tr("Hablando…", "Talking…")))
+                    .children(clear);
+                h_flex()
+                    .gap_3()
+                    .child(div().w(px(96.)).flex_none().text_sm().text_color(app.theme().muted_foreground).truncate().child(format!("«{}»", expression.name)))
+                    .child(div().flex_1().min_w_0().child(control))
+            })
+            .collect()
+    }
+
     fn avatar_rows(&self, style: &crate::config::AvatarStyle, cx: &Context<Self>) -> Vec<Div> {
         let app: &App = cx;
         let muted = app.theme().muted_foreground;
@@ -1521,6 +1590,16 @@ impl SourceEditor {
             }),
         );
         rows.push(row(tr("Movimiento", "Motion"), bounce, app));
+        let looks = self.look_rows(&style, cx);
+        if looks.is_empty() {
+            rows.push(div().child(note(tr(
+                "Para cambiar de cara con un atajo, el celular o un canje de Twitch, crea expresiones en Ajustes → Directo.",
+                "To change faces with a shortcut, the phone or a Twitch reward, create expressions in Settings → Live.",
+            ))));
+        } else {
+            rows.push(div().child(note(tr("Con cada expresión puesta:", "With each expression on:"))));
+            rows.extend(looks);
+        }
         rows
     }
 

@@ -2487,6 +2487,7 @@ impl SettingsView {
         let learning = m.mouse_learning;
         let scenes: Vec<(u64, String)> = m.config.scenes.iter().map(|s| (s.id, s.name.clone())).collect();
         let sounds = m.config.show.sounds.clone();
+        let expressions = m.config.show.expressions.clone();
         let cx: &App = cx;
         let theme = cx.theme();
         let mut rows: Vec<AnyElement> = bindings
@@ -2494,7 +2495,7 @@ impl SettingsView {
             .map(|binding| {
                 let button = binding.button;
                 let mut options: Vec<(String, (i64, MouseAction))> =
-                    mouse_actions(&scenes, &sounds).into_iter().map(|(label, action)| (label, (button, action))).collect();
+                    mouse_actions(&scenes, &sounds, &expressions).into_iter().map(|(label, action)| (label, (button, action))).collect();
                 if !options.iter().any(|(_, (_, a))| *a == binding.action) {
                     options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
                 }
@@ -2822,7 +2823,7 @@ fn control_group(main: &Entity<MainView>, m: &MainView, scenes: &[(u64, String)]
             Order::Record(false) => tr("Dejar de grabar", "Stop recording"),
             Order::Stream(true) => tr("Empezar el directo", "Start the stream"),
             Order::Stream(false) => tr("Terminar el directo", "End the stream"),
-            Order::Scene(_) | Order::Effect(_) | Order::GoLive | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
+            Order::Scene(_) | Order::Effect(_) | Order::Expression(_) | Order::GoLive | Order::Status => tr("Saber cómo está todo (JSON)", "Read the current status (JSON)"),
         };
         let mut addresses: Vec<(String, String)> =
             scenes.iter().map(|(_, scene)| (trf!("Ir a «{scene}»", "Go to “{scene}”"), scene_path(scene))).collect();
@@ -2945,7 +2946,11 @@ fn mouse_button_name(button: i64) -> String {
 
 /// Lo que puede hacer un botón del ratón. Emitir y grabar se quedan fuera: un
 /// clic sin querer no debe cortar un directo.
-pub(super) fn mouse_actions(scenes: &[(u64, String)], sounds: &[ChatSound]) -> Vec<(String, MouseAction)> {
+pub(super) fn mouse_actions(
+    scenes: &[(u64, String)],
+    sounds: &[ChatSound],
+    expressions: &[crate::config::Expression],
+) -> Vec<(String, MouseAction)> {
     let mut out = vec![
         (tr("Escena siguiente", "Next scene").to_string(), MouseAction::NextScene),
         (tr("Escena anterior", "Previous scene").into(), MouseAction::PreviousScene),
@@ -2968,6 +2973,7 @@ pub(super) fn mouse_actions(scenes: &[(u64, String)], sounds: &[ChatSound]) -> V
         (tr("Lanzar la transición (sin cambiar de escena)", "Play the transition (without changing scene)").into(), MouseAction::ReplayTransition),
     ]);
     out.extend(sounds.iter().map(|s| (trf!("Sonido !{}", "Sound !{}", s.name), MouseAction::Sound(s.id))));
+    out.extend(expressions.iter().map(|e| (trf!("Expresión «{}»", "Expression “{}”", e.name), MouseAction::Expression(e.id))));
     out
 }
 

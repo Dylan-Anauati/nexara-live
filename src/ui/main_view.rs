@@ -222,6 +222,12 @@ pub struct MainView {
     /// Lo que se escribe en pantalla en lugar de `{ultimo_seguidor}` y los demás.
     pub values: super::bot::Values,
     pub show: Entity<super::show::Show>,
+    /// La conexión con VTube Studio, si está activada (y su puerto).
+    pub vtube_studio: Option<(u16, crate::vtube_studio::VtubeStudio)>,
+    /// Cuenta las expresiones lanzadas: la que acaba por tiempo sólo se quita
+    /// si no se lanzó otra después.
+    expression_turn: u64,
+    vtube_studio_seen: Option<(crate::vtube_studio::Status, usize)>,
     /// Lo que enseñan las animaciones.
     stage: Stage,
     phone: Option<crate::phone::Server>,
@@ -416,6 +422,9 @@ impl MainView {
             streams,
             values: Default::default(),
             show,
+            vtube_studio: None,
+            expression_turn: 0,
+            vtube_studio_seen: None,
             stage: Stage::default(),
             phone: None,
             phone_error: None,
@@ -641,7 +650,74 @@ impl MainView {
         self.watch_memory(Some(free), cx);
     }
 
+    // ----- vtuber -----
+
+    /// Pone la expresión `id`, o la quita si ya estaba puesta. Con duración,
+    /// se quita sola al acabar.
+    pub fn toggle_expression(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(expression) = self.config.show.expressions.iter().find(|e| e.id == id).cloned() else { return };
+        let was = self.engine.expression();
+        self.end_expression();
+        if was == Some(id) {
+            return;
+        }
+        self.engine.set_expression(Some(id));
+        if let Some((_, vts)) = &self.vtube_studio {
+            vts.trigger(&expression.vts_hotkey);
+        }
+        self.expression_turn += 1;
+        if expression.secs > 0 {
+            let (turn, secs) = (self.expression_turn, expression.secs);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(secs.into())).await;
+                this.update(cx, |m, _| {
+                    if m.expression_turn == turn && m.engine.expression() == Some(id) {
+                        m.end_expression();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Quita la expresión puesta (y la de VTube Studio, si es de las que se
+    /// quitan pulsando otra vez).
+    fn end_expression(&mut self) {
+        let Some(id) = self.engine.expression() else { return };
+        self.engine.set_expression(None);
+        let expression = self.config.show.expressions.iter().find(|e| e.id == id);
+        if let (Some((_, vts)), Some(expression)) = (&self.vtube_studio, expression)
+            && expression.vts_toggle
+        {
+            vts.trigger(&expression.vts_hotkey);
+        }
+    }
+
+    /// Abre, cierra o vuelve a abrir la conexión con VTube Studio según los
+    /// ajustes, y guarda la llave que dé.
+    fn sync_vtube_studio(&mut self, cx: &mut Context<Self>) {
+        let settings = &self.config.show.vtube_studio;
+        let wanted = settings.enabled.then_some(settings.port);
+        if self.vtube_studio.as_ref().map(|(port, _)| *port) != wanted {
+            self.vtube_studio = wanted.map(|port| (port, crate::vtube_studio::VtubeStudio::start(port, settings.token.clone())));
+            cx.notify();
+        }
+        // Los ajustes enseñan el estado: se repintan cuando cambia.
+        let seen = self.vtube_studio.as_ref().map(|(_, vts)| (vts.status(), vts.hotkeys().len()));
+        if seen != self.vtube_studio_seen {
+            self.vtube_studio_seen = seen;
+            cx.notify();
+        }
+        let token = self.vtube_studio.as_ref().and_then(|(_, vts)| vts.take_token());
+        if let Some(token) = token {
+            self.config.show.vtube_studio.token = token;
+            self.settings_changed(cx);
+        }
+    }
+
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        self.sync_vtube_studio(cx);
         self.sync_displays(cx);
         if !cfg!(test) {
             self.watch_memory(::platform::process::free_memory(), cx);
@@ -1651,6 +1727,7 @@ impl MainView {
             MouseAction::ReplayTransition => {
                 self.engine.replay_transition();
             }
+            MouseAction::Expression(id) => self.toggle_expression(id, cx),
             MouseAction::Sound(id) => self.show_later(cx, move |s, cx| s.play_sound(id, cx)),
             MouseAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
@@ -2473,6 +2550,10 @@ impl MainView {
                 let id = self.config.show.sounds.iter().find(|s| s.name == name.to_lowercase())?.id;
                 self.run_mouse_action(MouseAction::Sound(id), cx);
             }
+            Order::Expression(name) => {
+                let id = self.config.show.expressions.iter().find(|e| e.name.to_lowercase() == name.to_lowercase())?.id;
+                self.run_mouse_action(MouseAction::Expression(id), cx);
+            }
             Order::GoLive => {
                 if !self.engine.is_streaming() {
                     self.start_stream(window, cx);
@@ -2501,6 +2582,8 @@ impl MainView {
                 "segundos": self.engine.live_secs(),
                 "escenas": self.config.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
                 "efectos": self.config.show.sounds.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                "expresiones": self.config.show.expressions.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+                "expresion": self.engine.expression().and_then(|id| self.config.show.expressions.iter().find(|e| e.id == id)).map(|e| e.name.as_str()),
                 "ruleta": self.shows_widget(WidgetKind::Wheel),
                 "clip": self.engine.is_streaming() && self.twitch_live.read(cx).is_ready(),
                 "repeticion": self.engine.replay_ready(),

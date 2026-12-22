@@ -18,8 +18,12 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// Lo que lleva los bytes: TLS hacia fuera, TCP sin cifrar dentro del equipo.
+trait Conn: Read + Write + Send {}
+impl<T: Read + Write + Send> Conn for T {}
+
 pub struct Socket {
-    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+    stream: Box<dyn Conn>,
     pending: Vec<u8>,
     /// Mensaje que llega en varios trozos.
     partial: Vec<u8>,
@@ -33,34 +37,20 @@ fn closed() -> anyhow::Error {
 impl Socket {
     pub fn open(host: &str, path: &str) -> Result<Self> {
         let mut stream = http::tls_connect(host, 443, Duration::from_secs(10))?;
-        let key = base64(&random::<16>()?);
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes())?;
-        stream.flush()?;
-        let mut pending = Vec::new();
-        let mut buf = [0u8; 4096];
-        let head_end = loop {
-            if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
-                break at + 4;
-            }
-            if pending.len() > 16 * 1024 {
-                bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
-            }
-            match stream.read(&mut buf)? {
-                0 => return Err(closed()),
-                n => pending.extend_from_slice(&buf[..n]),
-            }
-        };
-        let status = String::from_utf8_lossy(&pending[..head_end]).lines().next().unwrap_or_default().to_string();
-        if status.split(' ').nth(1) != Some("101") {
-            bail!("{}", trf!("El servidor de chat rechazó la conexión ({status})", "The chat server rejected the connection ({status})"));
-        }
-        pending.drain(..head_end);
+        let pending = handshake(&mut stream, host, path)?;
         stream.sock.set_read_timeout(Some(POLL))?;
-        Ok(Self { stream, pending, partial: Vec::new(), last_data: Instant::now() })
+        Ok(Self { stream: Box::new(stream), pending, partial: Vec::new(), last_data: Instant::now() })
+    }
+
+    /// Sin cifrar, a un programa de este mismo equipo (VTube Studio).
+    pub fn open_local(port: u16, path: &str) -> Result<Self> {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let pending = handshake(&mut stream, &format!("127.0.0.1:{port}"), path)?;
+        stream.set_read_timeout(Some(POLL))?;
+        Ok(Self { stream: Box::new(stream), pending, partial: Vec::new(), last_data: Instant::now() })
     }
 
     pub fn send(&mut self, text: &str) -> Result<()> {
@@ -118,6 +108,37 @@ impl Socket {
         self.pending.drain(..used);
         Ok(out)
     }
+}
+
+/// Pide pasar a WebSocket; devuelve lo que llegó detrás de las cabeceras.
+fn handshake(stream: &mut (impl Read + Write), host: &str, path: &str) -> Result<Vec<u8>> {
+    let key = base64(&random::<16>()?);
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if pending.len() > 16 * 1024 {
+            bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
+        }
+        match stream.read(&mut buf)? {
+            0 => return Err(closed()),
+            n => pending.extend_from_slice(&buf[..n]),
+        }
+    };
+    let status = String::from_utf8_lossy(&pending[..head_end]).lines().next().unwrap_or_default().to_string();
+    if status.split(' ').nth(1) != Some("101") {
+        bail!("{}", trf!("El servidor de chat rechazó la conexión ({status})", "The chat server rejected the connection ({status})"));
+    }
+    pending.drain(..head_end);
+    Ok(pending)
 }
 
 fn encode_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {

@@ -507,7 +507,7 @@ fn actions(main: &MainView) -> Vec<(String, Option<RewardAction>)> {
         (tr("Sólo avisar en Actividad", "Just note it in Activity").to_string(), None),
         (tr("Leer en voz alta lo que escriba", "Read aloud what they write").into(), Some(RewardAction::Speak)),
     ];
-    let shortcuts = super::settings::mouse_actions(&scenes, &main.config.show.sounds).into_iter().filter(|(_, a)| *a != MouseAction::TwitchClip);
+    let shortcuts = super::settings::mouse_actions(&scenes, &main.config.show.sounds, &main.config.show.expressions).into_iter().filter(|(_, a)| *a != MouseAction::TwitchClip);
     all.extend(shortcuts.map(|(label, action)| (label, Some(RewardAction::Do(action)))));
     all
 }

@@ -104,6 +104,7 @@ fn secrets(config: &Config) -> Vec<String> {
         config.control.key.clone(),
         config.youtube_client.secret.clone(),
         config.kick_client.secret.clone(),
+        config.show.vtube_studio.token.clone(),
     ]);
     if let Some(a) = &config.twitch {
         all.extend([a.access_token.clone(), a.refresh_token.clone()]);

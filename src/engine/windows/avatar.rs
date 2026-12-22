@@ -13,6 +13,9 @@ const BLINK: Duration = Duration::from_millis(140);
 const BOUNCE: Duration = Duration::from_millis(220);
 /// Cuánto sube, en parte de su alto.
 const BOUNCE_HEIGHT: f32 = 0.05;
+/// Imágenes de un PNGtuber con su sitio en la caché: las cuatro normales y dos
+/// por cada expresión (ver `retain_sources`).
+pub(super) const SLOTS: u64 = 255;
 
 /// Estado de una fuente «PNGtuber».
 pub(super) struct Avatar {
@@ -68,9 +71,11 @@ impl Avatar {
 
 impl Compositor {
     /// Da a los PNGtuber el nivel del micrófono; dice si hay que componer otra vez.
-    pub fn update_voice(&mut self, level: f32) -> bool {
+    pub fn update_voice(&mut self, level: f32, expression: Option<u64>) -> bool {
         let clock = self.clock;
-        let mut render = false;
+        let before = std::mem::replace(&mut self.expression, expression);
+        let mut render = before != expression
+            && self.avatars.values().any(|(_, style)| style.look(expression).is_some() || style.look(before).is_some());
         for (id, (avatar, style)) in self.avatars.iter_mut() {
             avatar.hear(level, style.threshold(), clock);
             let now = (avatar.talking, avatar.blinking(style, clock, *id), (avatar.bounce(style, clock) * 1000.0) as u32);
@@ -88,13 +93,16 @@ impl Compositor {
         let blinking = avatar.blinking(style, clock, id);
         let jump = avatar.bounce(style, clock);
         avatar.drawn = (avatar.talking, blinking, (jump * 1000.0) as u32);
-        let path = style.image(avatar.talking, blinking).to_owned();
+        let path = style.image_with(avatar.talking, blinking, self.expression).to_owned();
         if path.is_empty() {
             self.note_size(id, (source.w, source.h));
             return;
         }
         // Cada imagen con su sitio en la caché: cambiar de una a otra no la vuelve a leer.
-        let slot = [&style.idle, &style.talking, &style.blink, &style.blink_talking].iter().position(|p| **p == path).unwrap_or(0) as u64;
+        let all = [&style.idle, &style.talking, &style.blink, &style.blink_talking]
+            .into_iter()
+            .chain(style.looks.iter().flat_map(|l| [&l.idle, &l.talking]));
+        let slot = all.take(SLOTS as usize).position(|p| *p == path).unwrap_or(0) as u64;
         let key = id ^ (slot + 1) << 56;
         let kind = SourceKind::Image { path: path.clone() };
         let Some(image) = self.file_image(key, &kind, &path) else { return };
@@ -165,20 +173,20 @@ mod tests {
         assert_eq!((quiet[0].x, quiet[0].y), (200.0, 100.0), "centrada y apoyada abajo");
         assert_eq!(comp.native_sizes[&scene.sources[0].id], (40.0, 80.0));
 
-        assert!(comp.update_voice(0.3), "al hablar hay que dibujar otra vez");
+        assert!(comp.update_voice(0.3, None), "al hablar hay que dibujar otra vez");
         let talking = compose(&mut comp, &scene);
         assert_eq!(color(&talking), [0, 255, 0, 255], "hablando");
         comp.set_clock(t0 + BOUNCE / 2);
-        assert!(comp.update_voice(0.3), "el salto se mueve");
+        assert!(comp.update_voice(0.3, None), "el salto se mueve");
         let up = compose(&mut comp, &scene);
         assert!(up[0].y < 100.0 - 15.0, "arriba en mitad del salto: {}", up[0].y);
 
         comp.set_clock(t0 + BOUNCE + HOLD * 2);
-        comp.update_voice(0.0);
+        comp.update_voice(0.0, None);
         let back = compose(&mut comp, &scene);
         assert_eq!(color(&back), [255, 0, 0, 255], "y vuelve a callado");
         assert_eq!(back[0].y, 100.0);
-        assert!(!comp.update_voice(0.0), "quieto, no hay que dibujar nada");
+        assert!(!comp.update_voice(0.0, None), "quieto, no hay que dibujar nada");
     }
 
     #[test]
@@ -197,6 +205,33 @@ mod tests {
         assert!(avatar.bounce(&style, t0 + BOUNCE / 2) > 0.9, "a mitad del salto, arriba");
         assert_eq!(avatar.bounce(&style, t0 + BOUNCE * 2), 0.0);
         assert_eq!(avatar.bounce(&AvatarStyle { bounce: false, ..style }, t0 + BOUNCE / 2), 0.0);
+    }
+
+    #[test]
+    fn an_expression_shows_its_own_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = |name: &str, bgra: [u8; 4]| {
+            let path = dir.path().join(name).to_string_lossy().to_string();
+            platform::wic::write_png(&path, 40, 80, &bgra.repeat(40 * 80)).unwrap();
+            path
+        };
+        let style = AvatarStyle {
+            idle: png("callado.png", [255, 0, 0, 255]),
+            looks: vec![crate::config::AvatarLook { expression: 42, idle: png("enfadado.png", [0, 0, 255, 255]), talking: String::new() }],
+            ..AvatarStyle::default()
+        };
+        let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+        comp.set_canvas(1920, 1080);
+        let mut scene = Scene::new("Prueba");
+        scene.sources.push(Source::new("PNGtuber", SourceKind::Avatar(style), (1920, 1080)));
+        comp.set_clock(Instant::now() + Duration::from_secs(1000));
+        assert_eq!(color(&compose(&mut comp, &scene)), [255, 0, 0, 255]);
+        assert!(comp.update_voice(0.0, Some(42)), "cambia de cara: hay que dibujar");
+        assert_eq!(color(&compose(&mut comp, &scene)), [0, 0, 255, 255], "enfadado");
+        assert!(!comp.update_voice(0.0, Some(42)));
+        assert!(comp.update_voice(0.0, None), "se quita: hay que dibujar");
+        assert_eq!(color(&compose(&mut comp, &scene)), [255, 0, 0, 255], "y vuelve");
+        assert!(!comp.update_voice(0.0, Some(99)), "una expresión que no tiene: nada que dibujar");
     }
 
     #[test]

@@ -1303,6 +1303,52 @@ fn avatar_source_settings(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Expresiones: el atajo la pone y la quita, con duración se quita sola, y
+/// están en la lista de atajos (y por tanto en los canjes de Twitch).
+#[gpui_kit::test]
+fn expressions_toggle_and_expire(cx: &mut TestAppContext) {
+    use crate::config::{Expression, MouseAction};
+    let (handle, main) = open(cx);
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    main.update(&mut cx, |m, cx| {
+        m.config.show.expressions = vec![
+            Expression { id: 1, name: "Feliz".into(), secs: 0, ..Expression::default() },
+            Expression { id: 2, name: "Susto".into(), secs: 5, ..Expression::default() },
+        ];
+        m.settings_changed(cx);
+    });
+    let now = |cx: &mut gpui_kit::VisualTestContext| main.read_with(cx, |m, _| m.engine.expression());
+    let press = |cx: &mut gpui_kit::VisualTestContext, id: u64| {
+        main.update(cx, |m, cx| m.run_mouse_action(MouseAction::Expression(id), cx));
+        cx.run_until_parked();
+    };
+    press(&mut cx, 1);
+    assert_eq!(now(&mut cx), Some(1));
+    press(&mut cx, 1);
+    assert_eq!(now(&mut cx), None, "otra vez, se quita");
+    press(&mut cx, 1);
+    press(&mut cx, 2);
+    assert_eq!(now(&mut cx), Some(2), "la nueva sustituye a la otra");
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(now(&mut cx), Some(2));
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(now(&mut cx), None, "a los 5 s se quita sola");
+    // Si se lanza otra antes, el plazo de la primera no quita la segunda.
+    press(&mut cx, 2);
+    cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    press(&mut cx, 1);
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(now(&mut cx), Some(1));
+    let listed = main.read_with(&cx, |m, _| {
+        super::settings::mouse_actions(&[], &m.config.show.sounds, &m.config.show.expressions)
+    });
+    assert!(listed.iter().any(|(label, action)| *action == MouseAction::Expression(2) && label.contains("Susto")));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 /// «Spout2»: ocupa todo el lienzo, empieza con el emisor activo y su editor
 /// deja elegir el programa.
 #[gpui_kit::test]

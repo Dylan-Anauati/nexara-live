@@ -36,6 +36,7 @@ mod speech;
 mod streams;
 mod tips;
 mod twitch;
+mod vtube_studio;
 mod websocket;
 mod update;
 mod widgets;

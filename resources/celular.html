@@ -60,6 +60,7 @@ button:disabled { opacity: .45; }
       <button data-do="sonido" id="system"></button>
     </div></section>
     <section style="margin-top:22px" id="effects-box"><h2 data-t="sounds">Sonidos</h2><div class="grid" id="effects"></div></section>
+    <section style="margin-top:22px" id="faces-box" hidden><h2 data-t="faces">Expresiones</h2><div class="grid" id="faces"></div></section>
     <section style="margin-top:22px"><h2 data-t="output">Salida</h2><div class="grid">
       <button id="record"></button>
       <button id="stream"></button>
@@ -70,11 +71,11 @@ button:disabled { opacity: .45; }
 "use strict";
 const $ = (id) => document.getElementById(id);
 const T = {
-  es: { scenes: "Escenas", moments: "Momentos", mark: "Marcar", replay: "Guardar repetición", clip: "Clip de Twitch", wheel: "Girar ruleta", transition: "Lanzar transición", audio: "Audio", sounds: "Sonidos", output: "Salida",
+  es: { scenes: "Escenas", moments: "Momentos", mark: "Marcar", replay: "Guardar repetición", clip: "Clip de Twitch", wheel: "Girar ruleta", transition: "Lanzar transición", faces: "Expresiones", audio: "Audio", sounds: "Sonidos", output: "Salida",
     micOn: "Micrófono activado", micOff: "Micrófono apagado", sysOn: "Sonido del PC activado", sysOff: "Sonido del PC apagado", rec: "Grabar", recStop: "Dejar de grabar", go: "Empezar directo", end: "Terminar directo",
     sure: "Toca otra vez para confirmar", live: "En directo", recording: "Grabando", idle: "Sin emitir", done: "Hecho", failed: "No se pudo",
     key: "Este enlace ya no sirve. Vuelve a escanear el código QR en NEXARA LIVE → Ajustes → Directo.", lost: "No encuentro NEXARA LIVE. Comprueba que esté abierto en el PC y que el celular use la misma red wifi." },
-  en: { scenes: "Scenes", moments: "Moments", mark: "Mark", replay: "Save replay", clip: "Twitch clip", wheel: "Spin the wheel", transition: "Play the transition", audio: "Audio", sounds: "Sounds", output: "Output",
+  en: { scenes: "Scenes", moments: "Moments", mark: "Mark", replay: "Save replay", clip: "Twitch clip", wheel: "Spin the wheel", transition: "Play the transition", faces: "Expressions", audio: "Audio", sounds: "Sounds", output: "Output",
     micOn: "Mic on", micOff: "Mic off", sysOn: "PC sound on", sysOff: "PC sound off", rec: "Record", recStop: "Stop recording", go: "Go live", end: "End stream",
     sure: "Tap again to confirm", live: "Live", recording: "Recording", idle: "Not streaming", done: "Done", failed: "Couldn't do it",
     key: "This link no longer works. Scan the QR code again in NEXARA LIVE → Settings → Live.", lost: "Can't find NEXARA LIVE. Check that it's open on the PC and that the phone is on the same Wi-Fi." }
@@ -139,6 +140,8 @@ function show(now) {
   list($("scenes"), now.escenas, "escena/", now.escena);
   list($("effects"), now.efectos, "efecto/");
   $("effects-box").hidden = !now.efectos.length;
+  list($("faces"), now.expresiones || [], "expresion/", now.expresion || "");
+  $("faces-box").hidden = !(now.expresiones || []).length;
   $("wheel").hidden = !now.ruleta; $("clip").hidden = !now.clip; $("replay").hidden = !now.repeticion;
   say($("mic"), now.micro ? t.micOn : t.micOff); $("mic").classList.toggle("off", !now.micro);
   say($("system"), now.sonido ? t.sysOn : t.sysOff); $("system").classList.toggle("off", !now.sonido);

@@ -236,6 +236,8 @@ pub struct Compositor {
     /// What this computer plays, and the "Song" sources by id.
     songs: Arc<Vec<crate::engine::now_playing::Song>>,
     players: HashMap<u64, now_playing::Player>,
+    /// La expresión del vtuber puesta (ver `Engine::set_expression`).
+    expression: Option<u64>,
     /// «PNGtuber» por id, con su estilo (para medir la voz sin la escena).
     avatars: HashMap<u64, (avatar::Avatar, crate::config::AvatarStyle)>,
     goals: HashMap<u64, goal::Bar>,
@@ -288,6 +290,7 @@ impl Compositor {
             goals: HashMap::new(),
             widgets: HashMap::new(),
             avatars: HashMap::new(),
+            expression: None,
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
@@ -350,7 +353,7 @@ impl Compositor {
             .borrow_mut()
             .images
             // Las de un PNGtuber van con su id cambiado (ver `avatar`).
-            .retain(|id, _| (0..=4u64).any(|slot| keep.get(&(id ^ (slot << 56))) == Some(&true)));
+            .retain(|id, _| (0..=avatar::SLOTS).any(|slot| keep.get(&(id ^ (slot << 56))) == Some(&true)));
         self.avatars.retain(|id, _| keep.get(id) == Some(&true));
         self.texts.retain(|id, _| keep.get(id) == Some(&true));
         self.chats.retain(|id, _| keep.get(id) == Some(&true));

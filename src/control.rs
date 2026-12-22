@@ -35,6 +35,8 @@ pub enum Order {
     Transition,
     /// Un sonido del chat, por su nombre.
     Effect(String),
+    /// Una expresión del vtuber, por su nombre (sin distinguir mayúsculas).
+    Expression(String),
     Record(bool),
     Stream(bool),
     /// Empieza el directo sin preguntar nada (ver `crate::phone`).
@@ -74,6 +76,9 @@ impl Order {
         }
         if let Some(name) = path.strip_prefix("efecto/") {
             return decode(name).filter(|n| !n.is_empty()).map(Order::Effect);
+        }
+        if let Some(name) = path.strip_prefix("expresion/") {
+            return decode(name).filter(|n| !n.is_empty()).map(Order::Expression);
         }
         Self::PATHS.into_iter().find(|(p, _)| *p == path).map(|(_, order)| order)
     }
@@ -232,7 +237,8 @@ mod tests {
         let path = scene_path("Sólo cámara/2");
         assert_eq!(path, "escena/S%C3%B3lo%20c%C3%A1mara%2F2");
         assert_eq!(request(&format!("/clave/{path}"), ""), Ok(Order::Scene("Sólo cámara/2".into())));
-        for bad in ["/clave/escena/", "/clave/escena/%", "/clave/escena/%zz", "/clave/nada", "/clave/"] {
+        assert_eq!(request("/clave/expresion/Muy%20feliz", ""), Ok(Order::Expression("Muy feliz".into())));
+        for bad in ["/clave/escena/", "/clave/escena/%", "/clave/escena/%zz", "/clave/nada", "/clave/", "/clave/expresion/"] {
             assert_eq!(request(bad, ""), Err(404), "{bad}");
         }
     }

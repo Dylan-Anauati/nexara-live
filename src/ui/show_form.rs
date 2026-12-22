@@ -4,13 +4,13 @@
 use super::main_view::MainView;
 use super::settings::{choice, duration_label, footnote, group, row, row_stacked};
 use crate::captions::{self, Model};
-use crate::config::{ChatSound, Config, Platform, ShowSettings, new_id};
+use crate::config::{ChatSound, Config, Expression, Platform, ShowSettings, new_id};
 use crate::engine::chime;
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::path::Path;
@@ -18,6 +18,8 @@ use std::path::Path;
 pub struct ShowForm {
     main: Entity<MainView>,
     sound: Entity<InputState>,
+    /// Nombre de la expresión que se va a agregar.
+    expression: Entity<InputState>,
     greeting: Entity<InputState>,
     /// Lo que falta para agregar un sonido.
     hint: Option<&'static str>,
@@ -40,6 +42,7 @@ impl ShowForm {
     pub fn new(main: Entity<MainView>, show: &Entity<super::show::Show>, config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sound = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Nombre del sonido: susto", "Sound name: scare")));
         let greeting = cx.new(|cx| InputState::new(window, cx).default_value(config.show.raid.text.clone()));
+        let expression = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Nombre de la expresión: feliz", "Expression name: happy")));
         let subs = vec![
             cx.observe(&main, |_, _, cx| cx.notify()),
             cx.observe(show, |_, _, cx| cx.notify()),
@@ -50,7 +53,7 @@ impl ShowForm {
                 }
             }),
         ];
-        Self { main, sound, greeting, hint: None, _subs: subs }
+        Self { main, sound, expression, greeting, hint: None, _subs: subs }
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut ShowSettings)) {
@@ -212,6 +215,127 @@ impl ShowForm {
             "To see the image, add the “Sound GIFs” source to the scene. They can also be a Twitch channel points reward or a shortcut.",
         ));
         group(tr("Sonidos del chat", "Chat sounds"), rows, cx).child(footnote(note, cx))
+    }
+
+    fn add_expression(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.expression.read(cx).value().trim().chars().take(30).collect::<String>();
+        if name.is_empty() {
+            return;
+        }
+        self.expression.update(cx, |input, cx| input.set_value("", window, cx));
+        self.change(cx, |s| {
+            if !s.expressions.iter().any(|e| e.name.to_lowercase() == name.to_lowercase()) {
+                s.expressions.push(Expression { id: new_id(), name, ..Expression::default() });
+            }
+        });
+    }
+
+    fn expression_row(&self, expression: &Expression, hotkeys: &[crate::vtube_studio::Hotkey], vts: bool, on: bool, cx: &Context<Self>) -> AnyElement {
+        let id = expression.id;
+        let edit = move |s: &mut ShowSettings, change: &dyn Fn(&mut Expression)| {
+            if let Some(own) = s.expressions.iter_mut().find(|e| e.id == id) {
+                change(own);
+            }
+        };
+        let label = |n: u32| if n == 0 { tr("Hasta lanzarla otra vez", "Until triggered again").to_string() } else { duration_label(n) };
+        let times = [0u32, 3, 5, 10, 30, 60].map(|n| (label(n), n)).to_vec();
+        let top = h_flex()
+            .gap_3()
+            .child(div().flex_1().min_w_0().text_sm().truncate().child(expression.name.clone()))
+            .child(
+                Button::new(("show-expression-try", id))
+                    .outline()
+                    .small()
+                    .selected(on)
+                    .label(if on { tr("Quitar", "Remove it") } else { tr("Probar", "Try it") })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.main.update(cx, |m, cx| m.toggle_expression(id, cx));
+                    })),
+            )
+            .child(
+                Button::new(("show-expression-drop", id)).ghost().small().icon(IconName::Close).tooltip(tr("Quitar", "Remove")).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |s| s.expressions.retain(|e| e.id != id))),
+                ),
+            );
+        let mut bottom = h_flex().gap_2().flex_wrap().child(self.pick(("show-expression-secs", id), times, expression.secs, move |s, v| {
+            edit(s, &|e| e.secs = v)
+        }));
+        if vts {
+            let mut options = vec![(tr("Sin atajo de VTube Studio", "No VTube Studio hotkey").to_string(), (String::new(), String::new(), false))];
+            options.extend(hotkeys.iter().map(|h| (h.name.clone(), (h.id.clone(), h.name.clone(), h.toggle))));
+            let current = (expression.vts_hotkey.clone(), expression.vts_name.clone(), expression.vts_toggle);
+            if !current.0.is_empty() && !hotkeys.iter().any(|h| h.id == current.0) {
+                options.push((current.1.clone(), current.clone()));
+            }
+            bottom = bottom.child(self.pick(("show-expression-vts", id), options, current, move |s, (hotkey, name, toggle)| {
+                edit(s, &|e| {
+                    e.vts_hotkey.clone_from(&hotkey);
+                    e.vts_name.clone_from(&name);
+                    e.vts_toggle = toggle;
+                })
+            }));
+        }
+        v_flex().px_4().py_3().gap_2().child(top).child(bottom).into_any_element()
+    }
+
+    fn vtuber_group(&self, s: &ShowSettings, cx: &Context<Self>) -> Div {
+        use crate::vtube_studio::Status;
+        let m = self.main.read(cx);
+        let (status, hotkeys) = m.vtube_studio.as_ref().map(|(_, v)| (v.status(), v.hotkeys())).unwrap_or_default();
+        let on_now = m.engine.expression();
+        let vts = s.vtube_studio.enabled;
+        let mut rows = vec![row(
+            tr("Conectar con VTube Studio", "Connect to VTube Studio"),
+            Some(tr(
+                "Para lanzar sus expresiones y animaciones desde aquí. En VTube Studio: Ajustes → activa «Start API». La primera vez acepta el aviso que sale allí.",
+                "To trigger its expressions and animations from here. In VTube Studio: Settings → turn on “Start API”. The first time, accept the prompt it shows.",
+            )),
+            self.switch("show-vts", vts, |s, on| s.vtube_studio.enabled = on, cx),
+            cx,
+        )];
+        if vts {
+            let text = match status {
+                Status::Ready => trf!("Conectado · {} atajos en el modelo", "Connected · {} hotkeys in the model", hotkeys.len()),
+                Status::Asking => tr("Acepta el aviso que sale en VTube Studio.", "Accept the prompt shown in VTube Studio.").into(),
+                Status::Denied => tr("Se dijo que no en VTube Studio.", "Access was denied in VTube Studio.").into(),
+                Status::Closed | Status::Off => {
+                    tr("VTube Studio no está abierto o tiene la API apagada.", "VTube Studio isn't open or its API is off.").into()
+                }
+            };
+            let retry = (status == Status::Denied).then(|| {
+                Button::new("show-vts-retry").outline().small().label(tr("Pedir permiso otra vez", "Ask again")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some((_, vts)) = &this.main.read(cx).vtube_studio {
+                            vts.retry();
+                        }
+                    },
+                ))
+            });
+            rows.push(row(tr("Estado", "Status"), None, h_flex().gap_2().child(div().text_sm().child(text)).children(retry), cx));
+        }
+        rows.extend(s.expressions.iter().map(|e| self.expression_row(e, &hotkeys, vts, on_now == Some(e.id), cx)));
+        let add = Button::new("show-expression-add")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Agregar expresión", "Add expression"))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_expression(window, cx)));
+        rows.push(
+            h_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.expression).small()))
+                .child(add)
+                .into_any_element(),
+        );
+        group(tr("Vtuber: expresiones", "Vtuber: expressions"), rows, cx).child(footnote(
+            tr(
+                "Cada expresión se lanza con un atajo (Ajustes → General), desde el celular o con un canje de puntos de Twitch. En el PNGtuber elige sus imágenes para cada una.",
+                "Each expression is triggered with a shortcut (Settings → General), from the phone or with a Twitch channel points reward. In the PNGtuber, choose its images for each one.",
+            ),
+            cx,
+        ))
     }
 
     fn marks_group(&self, s: &ShowSettings, cx: &Context<Self>) -> Div {
@@ -465,6 +589,7 @@ impl Render for ShowForm {
             .gap_6()
             .child(super::phone::settings_group(&self.main, m, cx))
             .child(self.sounds_group(&s, points, cx))
+            .child(self.vtuber_group(&s, cx))
             .child(self.marks_group(&s, cx))
             .child(self.raid_group(&s, scenes, cx))
             .child(self.clips_group(&s, replay, cx))

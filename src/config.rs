@@ -1275,6 +1275,19 @@ pub struct AvatarStyle {
     pub sensitivity: f32,
     /// Da un saltito al empezar a hablar.
     pub bounce: bool,
+    /// Otras imágenes para cada expresión (ver `Expression`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<AvatarLook>,
+}
+
+/// Las imágenes del PNGtuber con una expresión puesta.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AvatarLook {
+    pub expression: u64,
+    pub idle: String,
+    /// Vacía: la misma que `idle`.
+    pub talking: String,
 }
 
 impl Default for AvatarStyle {
@@ -1286,6 +1299,7 @@ impl Default for AvatarStyle {
             blink_talking: String::new(),
             sensitivity: 0.5,
             bounce: true,
+            looks: Vec::new(),
         }
     }
 }
@@ -1299,6 +1313,22 @@ impl AvatarStyle {
     /// (poco sensible) a -50 dBFS (muy sensible).
     pub fn threshold(&self) -> f32 {
         10f32.powf((-20.0 - 30.0 * self.sensitivity.clamp(0.0, 1.0)) / 20.0)
+    }
+
+    /// Las imágenes de la expresión `expression`, si tiene.
+    pub fn look(&self, expression: Option<u64>) -> Option<&AvatarLook> {
+        let id = expression?;
+        self.looks.iter().find(|l| l.expression == id && !l.idle.is_empty())
+    }
+
+    /// La imagen que toca con una expresión puesta (sin parpadeo: los ojos
+    /// son parte de la expresión) o sin ella.
+    pub fn image_with(&self, talking: bool, blinking: bool, expression: Option<u64>) -> &str {
+        match self.look(expression) {
+            Some(look) if talking && !look.talking.is_empty() => &look.talking,
+            Some(look) => &look.idle,
+            None => self.image(talking, blinking),
+        }
     }
 
     /// La imagen que toca.
@@ -3278,6 +3308,43 @@ pub struct ShowSettings {
     pub caption_model: crate::captions::Model,
     /// «es», «en» o «pt».
     pub caption_language: String,
+    /// Las del PNGtuber y los atajos de VTube Studio (ver `Expression`).
+    pub expressions: Vec<Expression>,
+    pub vtube_studio: VtubeStudioSettings,
+}
+
+/// Una expresión del vtuber: cambia las imágenes del PNGtuber que la tenga y
+/// lanza un atajo de VTube Studio. Se lanza con un atajo, desde el celular o
+/// con un canje de Twitch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Expression {
+    pub id: u64,
+    pub name: String,
+    /// Segundos que dura; 0, hasta lanzarla otra vez (o lanzar otra).
+    pub secs: u32,
+    /// El atajo de VTube Studio que lanza, por su id; vacío, ninguno.
+    pub vts_hotkey: String,
+    /// Su nombre, para enseñarlo aunque VTube Studio esté cerrado.
+    pub vts_name: String,
+    /// Es de los que ponen y quitan una expresión: al acabar se pulsa otra vez.
+    pub vts_toggle: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VtubeStudioSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// La llave que dio VTube Studio al aceptar (no se enseña nunca).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+}
+
+impl Default for VtubeStudioSettings {
+    fn default() -> Self {
+        Self { enabled: false, port: crate::vtube_studio::PORT, token: String::new() }
+    }
 }
 
 impl Default for ShowSettings {
@@ -3294,6 +3361,8 @@ impl Default for ShowSettings {
             clips: AutoClips::default(),
             caption_model: Default::default(),
             caption_language: if crate::i18n::is_english() { "en" } else { "es" }.into(),
+            expressions: Vec::new(),
+            vtube_studio: VtubeStudioSettings::default(),
         }
     }
 }
@@ -3475,6 +3544,8 @@ pub enum MouseAction {
     Sound(u64),
     /// Repite la transición sin cambiar de escena.
     ReplayTransition,
+    /// Pone (o quita) una expresión del vtuber, por su id.
+    Expression(u64),
 }
 
 /// Lo que hace un canje de puntos del canal de Twitch.
@@ -4319,6 +4390,14 @@ mod tests {
         let mut wild = AvatarStyle { sensitivity: f32::NAN, ..AvatarStyle::default() };
         wild.normalize();
         assert_eq!(wild.sensitivity, 0.5);
+        // Con una expresión que tiene imágenes, ésas (sin parpadear); con otra, las de siempre.
+        let looks = AvatarStyle {
+            looks: vec![AvatarLook { expression: 7, idle: "e".into(), talking: String::new() }, AvatarLook { expression: 8, ..Default::default() }],
+            ..all.clone()
+        };
+        assert_eq!([looks.image_with(false, true, Some(7)), looks.image_with(true, false, Some(7))], ["e", "e"], "sin «hablando», la misma");
+        assert_eq!(looks.image_with(true, true, Some(8)), "d", "sin imágenes, como sin expresión");
+        assert_eq!(looks.image_with(false, false, None), "a");
         let saved: AvatarStyle = serde_json::from_str(r#"{"idle":"x.png"}"#).unwrap();
         assert!(saved.bounce && saved.sensitivity == 0.5, "lo que falta, por defecto");
     }
