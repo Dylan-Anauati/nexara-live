@@ -289,4 +289,25 @@ mod tests {
         // Si al arrancar no había red, en la siguiente tarjeta se vuelve a preguntar.
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
+
+    /// De punta a punta con el servicio de verdad: `NEXARA_E2E_MEET=http://127.0.0.1:8799`.
+    /// Espera al celular (la prueba `EndToEndTest` de Android) hasta 90 s.
+    #[test]
+    #[ignore]
+    fn e2e_the_pc_waits() {
+        let url = std::env::var("NEXARA_E2E_MEET").expect("NEXARA_E2E_MEET");
+        let street = Street::start(settings(url, 9, Arc::new(Vec::new)));
+        let start = Instant::now();
+        while !street.online() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no llega al servicio");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("E2E: esperando al celular");
+        while !street.connected() {
+            assert!(start.elapsed() < Duration::from_secs(90), "el celular no llegó");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("E2E: camino directo con el celular");
+        std::thread::sleep(Duration::from_secs(8));
+    }
 }
