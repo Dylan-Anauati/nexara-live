@@ -161,6 +161,17 @@ fn transitions_follow_the_settings(cx: &mut TestAppContext) {
         });
     })
     .unwrap();
+    // El botón chico, junto al desplegable de la transición.
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let (menu, button) = (vcx.debug_bounds("transition").expect("desplegable"), vcx.debug_bounds("replay-transition").expect("botón"));
+    assert!((menu.center().y - button.center().y).abs() < gpui_kit::px(4.) && button.left() >= menu.right(), "{menu:?} {button:?}");
+    assert!(button.size.width < gpui_kit::px(40.), "chico");
+    cx.update_window(handle, |_, _, cx| {
+        main.update(cx, |_, _| {
+        });
+    })
+    .unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
 

@@ -6066,20 +6066,6 @@ impl Dock {
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::Marker, cx)));
                 body.child(div().w_full().debug_selector(|| "mark-now".into()).child(mark))
             })
-            .when(m.config.transition.kind != crate::config::TransitionKind::Cut, |body| {
-                let replay = Button::new("replay-transition")
-                    .w_full()
-                    .small()
-                    .outline()
-                    .icon(AppIcon::Sparkles.icon())
-                    .label(tr("Lanzar la transición", "Play the transition"))
-                    .tooltip(tr(
-                        "La repite sobre la escena actual, sin cambiarla. También con un atajo: Ajustes → General",
-                        "Plays it over the current scene, without changing it. Also with a shortcut: Settings → General",
-                    ))
-                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::ReplayTransition, cx)));
-                body.child(div().w_full().debug_selector(|| "replay-transition".into()).child(replay))
-            })
             .when(m.shows_widget(WidgetKind::Wheel), |body| {
                 let spin = Button::new("spin-now")
                     .w_full()
@@ -6102,7 +6088,28 @@ impl Dock {
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_virtual_camera(window, cx)));
                 body.child(div().w_full().debug_selector(|| "virtual-camera".into()).child(camera))
             })
-            .when(!simple, |body| body.child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu)))
+            .when(!simple, |body| {
+                // A su lado, un botón chico la lanza sin cambiar de escena (no con «Corte»).
+                let replay = (transition.kind != TransitionKind::Cut).then(|| {
+                    let button = Button::new("replay-transition")
+                        .ghost()
+                        .small()
+                        .icon(AppIcon::Sparkles.icon())
+                        .tooltip(tr(
+                            "Lanzar la transición sobre la escena actual, sin cambiarla. También con un atajo: Ajustes → General",
+                            "Play the transition over the current scene, without changing it. Also with a shortcut: Settings → General",
+                        ))
+                        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.run_mouse_action(MouseAction::ReplayTransition, cx)));
+                    div().flex_none().debug_selector(|| "replay-transition".into()).child(button)
+                });
+                body.child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().debug_selector(|| "transition".into()).child(transition_menu))
+                        .children(replay),
+                )
+            })
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))
             .child(

@@ -552,8 +552,6 @@ fn panels_float_in_their_own_window_and_come_back(cx: &mut TestAppContext) {
     });
     let (mut config, _) = config_with_box();
     config.audio.mic_enabled = true;
-    // Sin el botón «Lanzar la transición»: el de Ajustes cabe sin desplazar la ventana flotante.
-    config.transition.kind = crate::config::TransitionKind::Cut;
     config.ui.dock_columns = vec![190., 220., 230., 220., 200., 236.];
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(1320.), px(860.)) })),
