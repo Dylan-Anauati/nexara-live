@@ -1,0 +1,1 @@
+{ "name": "nexara-encuentro", "private": true, "type": "module", "scripts": { "test": "node prueba.mjs" } }

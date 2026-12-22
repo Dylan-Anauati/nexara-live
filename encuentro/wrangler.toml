@@ -1,0 +1,21 @@
+# Servicio de encuentro de NEXARA LIVE: presenta al celular y al PC de una sala
+# para que se pasen sus direcciones, cifradas con una clave que el servicio no conoce.
+# Nunca lleva vídeo ni sonido y no guarda nada en disco.
+name = "nexara-encuentro"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SALA"
+class_name = "Sala"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Sala"]
+
+# Peticiones por minuto y dirección de internet.
+[[ratelimits]]
+name = "LIMITE"
+namespace_id = "4547"
+simple = { limit = 20, period = 60 }

@@ -1,0 +1,18 @@
+SERVICIO DE ENCUENTRO DE NEXARA LIVE
+====================================
+
+Presenta al celular y al PC de una misma sala para que se pasen sus direcciones
+de internet y abran un camino directo entre ellos. Es uno solo para todos los
+usuarios de NEXARA LIVE; los usuarios no tienen que hacer nada.
+
+- La sala es un resumen (HMAC) de la clave del QR: el servicio no conoce la clave.
+- Las direcciones van cifradas con esa clave: el servicio no puede leerlas.
+- Nunca pasa vídeo ni sonido, y no guarda nada en disco.
+- Límites: 20 peticiones por minuto y dirección; 6 tarjetas por minuto y sala;
+  2048 bytes por tarjeta; un PC por sala.
+
+Probar en este equipo:  npm test   (usa el wrangler de ../donaciones)
+
+Costos: PENDIENTE de calcular con los precios vigentes de Cloudflare antes de
+publicar (un PC esperando 24 h y 100 conexiones al día). No se publica sin el
+visto bueno del dueño.
