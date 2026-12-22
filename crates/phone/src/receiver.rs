@@ -255,10 +255,10 @@ pub(crate) mod tests {
     use std::net::Ipv4Addr;
     use std::sync::mpsc;
 
-    const KEY: &str = "una clave de prueba bien larga";
+    pub(crate) const KEY: &str = "una clave de prueba bien larga";
     const OTHER: &str = "la de otra app";
 
-    fn listen(latency: u64) -> (Receiver, mpsc::Receiver<Event>) {
+    pub(crate) fn listen(latency: u64) -> (Receiver, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let sink = Box::new(move |e| { let _ = tx.send(e); });
         let r = Receiver::start((Ipv4Addr::LOCALHOST, 0).into(), Passwords { ours: KEY.into(), others: OTHER.into() }, Duration::from_millis(latency), sink).unwrap();
@@ -267,10 +267,10 @@ pub(crate) mod tests {
 
     /// Un teléfono de mentira. «noise»: uno de cada tantos paquetes se pierde y
     /// otro tanto llega tarde.
-    struct Caller { socket: UdpSocket, link: DuplexConnection, noise: u32, sent: u32, late: Vec<(Instant, Vec<u8>)>, to: SocketAddr }
+    pub(crate) struct Caller { socket: UdpSocket, link: DuplexConnection, noise: u32, sent: u32, late: Vec<(Instant, Vec<u8>)>, to: SocketAddr }
 
     impl Caller {
-        fn call(port: u16, key: &str, noise: u32) -> Option<Self> {
+        pub(crate) fn call(port: u16, key: &str, noise: u32) -> Option<Self> {
             Self::call_as(port, Some(STREAM), key, noise)
         }
 
@@ -310,7 +310,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn pump(&mut self, time: Duration, mut media: Option<Bytes>) {
+        pub(crate) fn pump(&mut self, time: Duration, mut media: Option<Bytes>) {
             let end = Instant::now() + time;
             loop {
                 let now = Instant::now();
@@ -347,7 +347,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn stream(&mut self, m: &mut Muxer, frames: u64) {
+        pub(crate) fn stream(&mut self, m: &mut Muxer, frames: u64) {
             let mut stream = m.tables();
             for i in 0..frames {
                 stream.extend(m.pes(VIDEO, i * 3000, &[i as u8; 3000]).concat());
@@ -359,7 +359,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn frames(rx: &mpsc::Receiver<Event>) -> Vec<u8> {
+    pub(crate) fn frames(rx: &mpsc::Receiver<Event>) -> Vec<u8> {
         let mut out = Vec::new();
         while let Ok(e) = rx.recv_timeout(Duration::from_millis(300)) {
             if let Event::Unit(Unit::Video { data, .. }) = e {
