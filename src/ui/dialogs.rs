@@ -4,7 +4,7 @@ use super::main_view::{Devices, MainView, format_count};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     AlertEntrance, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, GoalKind, GoalLook, GoalStyle, GoalTitle, Mask, Platform, SongLook, SongStyle, SourceKind,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, GoalKind, GoalLook, GoalStyle, GoalTitle, Mask, Platform, SongLook, SongStyle, SourceKind, show_platform,
     TwitchAlertStyle, now_ms,
 };
 use crate::widgets::{Ranking, WidgetKind, WidgetStyle};
@@ -664,6 +664,10 @@ struct GoalFields {
     goal: Entity<InputState>,
     /// La meta de cada plataforma; vacía, la siguiente cifra redonda.
     each: [(Platform, Entity<InputState>); 3],
+    /// Los suscriptores de YouTube sin redondear; vale para todas las metas.
+    exact: Entity<InputState>,
+    /// Lo último que puso ahí: la cuenta sigue sola y el campo no la pisa.
+    exact_seen: std::cell::Cell<Option<u64>>,
     reached: Entity<InputState>,
     currency: Entity<InputState>,
     size: Entity<InputState>,
@@ -678,6 +682,17 @@ struct GoalFields {
 }
 
 impl GoalFields {
+    /// Los suscriptores exactos, sólo si cuadran con lo que dice YouTube: a
+    /// medio escribir, no.
+    fn apply_exact(&self, config: &mut crate::config::Config, cx: &App) {
+        let text: String = self.exact.read(cx).value().chars().filter(|c| !matches!(c, '.' | ',' | ' ')).collect();
+        let exact = text.parse::<u64>().ok().filter(|n| config.youtube_says().is_none_or(|says| says.contains(n)));
+        if exact != self.exact_seen.get() && (exact.is_some() || text.is_empty()) {
+            self.exact_seen.set(exact);
+            config.youtube_exact = exact;
+        }
+    }
+
     /// Vuelca los campos válidos; los inválidos no tocan el valor actual.
     fn apply_to(&self, style: &mut GoalStyle, cx: &App) {
         let read = |state: &Entity<InputState>| state.read(cx).value().trim().replace(',', ".");
@@ -896,6 +911,7 @@ impl SourceEditor {
                 });
             }
             SourceKind::Goal(style) => {
+                let exact = m.config.youtube_exact;
                 goal = bg_opacity.take().map(|bg_opacity| GoalFields {
                     label: field(style.label.clone(), style.counts.label(), cx),
                     done: field(style.done.clone(), tr("Nada", "Nothing"), cx),
@@ -904,6 +920,8 @@ impl SourceEditor {
                         let own = style.each.get(platform.label()).map(|goal| goal.to_string()).unwrap_or_default();
                         (platform, field(own, tr("Automática", "Automatic"), cx))
                     }),
+                    exact: field(exact.map(format_count).unwrap_or_default(), tr("Redondeado", "Rounded"), cx),
+                    exact_seen: std::cell::Cell::new(exact),
                     reached: field(style.reached.to_string(), "0", cx),
                     currency: field(style.currency.clone(), "ARS", cx),
                     size: field(format!("{:.0}", style.size), "30", cx),
@@ -1065,6 +1083,9 @@ impl SourceEditor {
         let recropped = self
             .main
             .update(cx, |m, cx| {
+                if let Some(fields) = goal {
+                    fields.apply_exact(&mut m.config, cx);
+                }
                 // Posición y recorte del lienzo que se edita.
                 let Some(current) = m.edit_source(id, |source| {
                     if !name.trim().is_empty() {
@@ -1865,6 +1886,10 @@ impl SourceEditor {
             WidgetKind::Credits => tr("Ponla en tu escena de despedida: empieza al cambiar a ella.", "Put it in your ending scene: it starts when you switch to it."),
             WidgetKind::Captions => tr("Escucha tu micrófono. Antes hay que descargar el reconocimiento de voz en Ajustes → Directo.", "Listens to your microphone. First download the speech recognition in Settings → Live."),
             WidgetKind::Reaction => tr("La imagen de cada sonido se elige en Ajustes → Directo.", "Each sound's image is chosen in Settings → Live."),
+            WidgetKind::Viewers => tr(
+                "En directo, los de cada plataforma con la cuenta conectada; antes se ve un ejemplo.",
+                "While live, those of each platform with a connected account; before that, an example shows.",
+            ),
         };
         rows.push(row("", unit(about), app));
         match style.kind {
@@ -1884,6 +1909,28 @@ impl SourceEditor {
                 });
                 rows.push(row(tr("Ordenar por", "Order by"), rank, app));
                 rows.push(row(tr("Puestos", "Places"), count, app));
+            }
+            WidgetKind::Viewers => {
+                rows.push(row(
+                    tr("Plataformas", "Platforms"),
+                    self.platform_switches(
+                        "viewers-on",
+                        &style.hidden,
+                        |this, platform, on, _, cx| this.update_widget(|style| show_platform(&mut style.hidden, platform, on), cx),
+                        cx,
+                    ),
+                    app,
+                ));
+                rows.push(row(
+                    "",
+                    Switch::new("viewers-total").small().label(tr("Mostrar la suma", "Show the sum")).checked(style.total).on_change(cx.listener(
+                        |this, on: &bool, _, cx| {
+                            let on = *on;
+                            this.update_widget(|style| style.total = on, cx);
+                        },
+                    )),
+                    app,
+                ));
             }
             WidgetKind::Credits => {
                 let editor = cx.entity().downgrade();
@@ -1950,6 +1997,29 @@ impl SourceEditor {
             app,
         ));
         rows
+    }
+
+    /// Un interruptor por plataforma, con su logo: cuáles salen en la fuente.
+    fn platform_switches(
+        &self,
+        id: &'static str,
+        hidden: &[Platform],
+        set: fn(&mut Self, Platform, bool, &mut Window, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        h_flex().flex_wrap().gap_4().children([Platform::Twitch, Platform::YouTube, Platform::Kick].into_iter().enumerate().map(|(i, platform)| {
+            let switch = Switch::new((id, i))
+                .small()
+                .label(platform.label())
+                .checked(!hidden.contains(&platform))
+                .on_change(cx.listener(move |this, on: &bool, window, cx| set(this, platform, *on, window, cx)));
+            h_flex()
+                .debug_selector(move || format!("{id}-{i}"))
+                .gap_1()
+                .child(super::platform_logo_sized(platform, 14., muted))
+                .child(switch)
+        }))
     }
 
     fn update_goal(&mut self, edit: impl FnOnce(&mut GoalStyle), cx: &mut Context<Self>) {
@@ -2071,8 +2141,17 @@ impl SourceEditor {
                 true => tr("Conecta una cuenta para ver cuántos seguidores tienes.", "Connect an account to see how many followers you have.").into(),
                 false => trf!("Ahora tienes: {}", "You have now: {}", parts.join(" · ")),
             };
-            (text, config.followers_on(style.from))
+            let mut counted = style.clone();
+            config.count_goal(&mut counted);
+            (text, counted.now as u64)
         });
+        // YouTube redondea a partir de 1.000: sólo entonces hace falta.
+        let youtube = self.main.upgrade().filter(|_| total && !style.hides(Platform::YouTube)).and_then(|main| {
+            let config = &main.read(app).config;
+            config.youtube.as_ref()?;
+            config.youtube_says().filter(|says| says.start() != says.end())
+        });
+        let which = total && (only_each || style.from.is_none());
         let narrow = |state| div().w(px(130.)).flex_none().child(Input::new(state));
         let editor = cx.entity().downgrade();
         let sources = [None, Some(Platform::Twitch), Some(Platform::YouTube), Some(Platform::Kick)]
@@ -2116,8 +2195,8 @@ impl SourceEditor {
                             })
                         })
                         .child(unit(tr(
-                            "Twitch y Kick se actualizan en menos de un minuto; YouTube, cada 3 minutos en directo y cada 10 sin él, y a partir de 1.000 redondea.",
-                            "Twitch and Kick update in under a minute; YouTube, every 3 minutes while live and every 10 otherwise, and it rounds from 1,000 up.",
+                            "Twitch y Kick se actualizan en menos de un minuto; YouTube, cada 3 minutos en directo y cada 10 sin él.",
+                            "Twitch and Kick update in under a minute; YouTube, every 3 minutes while live and every 10 otherwise.",
                         ))),
                     app,
                 ),
@@ -2156,10 +2235,40 @@ impl SourceEditor {
                 ),
             },
             row(
+                tr("Plataformas", "Platforms"),
+                v_flex()
+                    .gap_1()
+                    .child(self.platform_switches(
+                        "goal-on",
+                        &style.hidden,
+                        |this, platform, on, window, cx| {
+                            this.update_goal(|style| show_platform(&mut style.hidden, platform, on), cx);
+                            this.fit_goal(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(unit(tr("Las que apagas no salen ni suman en el total.", "The ones you turn off don't show or add to the total."))),
+                app,
+            )
+            .when(!which, |el| el.hidden()),
+            row(
+                tr("Suscriptores exactos", "Exact subscribers"),
+                v_flex().gap_1().child(narrow(&f.exact)).when_some(youtube.clone(), |el, says| {
+                    el.child(div().text_xs().text_color(muted).child(trf!(
+                        "YouTube sólo dice que tienes entre {} y {}. Copia aquí el número de YouTube Studio: en directo suma los suscriptores nuevos que detecta. No ve a los privados ni las bajas, así que vuelve a copiarlo de vez en cuando.",
+                        "YouTube only says you have between {} and {}. Copy the number from YouTube Studio here: while live it adds the new subscribers it detects. It can't see private ones or people leaving, so copy it again now and then.",
+                        format_count(*says.start()),
+                        format_count(*says.end())
+                    )))
+                }),
+                app,
+            )
+            .when(youtube.is_none(), |el| el.hidden()),
+            row(
                 tr("Cada una", "Each one"),
                 v_flex()
                     .gap_1()
-                    .child(h_flex().gap_2().children(f.each.iter().map(|(platform, state)| {
+                    .child(h_flex().gap_2().children(f.each.iter().filter(|(platform, _)| !style.hides(*platform)).map(|(platform, state)| {
                         div().flex_1().min_w_0().child(Input::new(state).prefix(super::platform_logo_sized(*platform, 16., muted)))
                     })))
                     .child(unit(tr(

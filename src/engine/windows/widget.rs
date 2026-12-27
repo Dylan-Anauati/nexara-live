@@ -3,6 +3,7 @@
 //! mientras da vueltas.
 
 use super::chat::{Block, Card, block, wrap_lines};
+use super::chat_feed::Logos;
 use super::now_playing::{fitted, font, raster};
 use super::{Compositor, Content, FULL_REGION, Fx, Layer, Raster, Shape};
 use crate::config::Source;
@@ -281,6 +282,7 @@ fn draw(style: &WidgetStyle, size: (f32, f32), clock: Instant) -> Result<Drawn, 
         WidgetKind::Wheel => wheel(style, size),
         WidgetKind::Credits => credits(style, size.0).map(Drawn::Strip),
         WidgetKind::Captions => captions(style, size.0, clock),
+        WidgetKind::Viewers => viewers(style, clock),
         WidgetKind::Reaction => match &style.live.image {
             Some(picture) => Ok(Drawn::Frames(
                 picture
@@ -353,6 +355,48 @@ impl WidgetStyle {
     fn accent_or_text(&self) -> u32 {
         if self.kind == WidgetKind::Vote { self.rgb } else { self.accent }
     }
+}
+
+/// En una línea: el logo y los espectadores de cada plataforma y, tras una raya, la suma.
+fn viewers(style: &WidgetStyle, clock: Instant) -> Result<Drawn, String> {
+    let s = style.size;
+    let (pad, near, far) = ((s * 0.7).round(), (s * 0.35).round(), (s * 0.9).round());
+    let (h, logo) = ((s * 1.9).round(), (s * 1.15).round());
+    let middle = |tall: f32| ((h - tall) / 2.0).round();
+    let face = font(style.font, s, 700);
+    let mut logos = Logos::default();
+    let (mut x, mut fills, mut images, mut texts) = (pad, Vec::new(), Vec::new(), Vec::new());
+    for (i, row) in style.live.rows.iter().enumerate() {
+        if i > 0 {
+            x += far;
+        }
+        if let Some(platform) = row.platform {
+            if let Some(image) = logos.get(platform) {
+                images.push((image, Rect::new(x, middle(logo), logo, logo), 0.0));
+            }
+            x += logo + near;
+        } else if i > 0 {
+            let line = (s * 0.07).round().max(1.0);
+            fills.push((Rect::new((x - far / 2.0).round(), middle(s), line, s), style.rgb, 0.3, 0.0));
+        }
+        for (text, rgb) in [(&row.name, style.accent), (&row.value, style.rgb)] {
+            let Some(text) = fitted(text, &face, rgb, s * 12.0) else { continue };
+            let (wide, top) = (text.w.ceil(), middle(text.h));
+            texts.push((text, x, top));
+            x += wide + near;
+        }
+        x -= near;
+    }
+    let size = ((x + pad).ceil(), h);
+    fills.insert(0, (Rect::new(0.0, 0.0, size.0, h), style.bg_rgb, style.bg_opacity, style.radius.min(h / 2.0)));
+    let card = |fills, images, texts, shadow| Card { size, fills, backdrop: None, images, texts, shadow };
+    let shadow = if style.bg_opacity < 0.3 { (s * 0.12).max(2.0) } else { 0.0 };
+    Ok(Drawn::Panel {
+        base: raster(card(fills, images, Vec::new(), shadow).draw()?),
+        texts: raster(card(Vec::new(), Vec::new(), texts, shadow).draw()?),
+        bars: Vec::new(),
+        since: clock,
+    })
 }
 
 /// Las dos últimas líneas de lo que se dice, centradas.

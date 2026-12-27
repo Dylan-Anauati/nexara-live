@@ -527,7 +527,10 @@ impl YouTube {
                     let kind = if gift { activity::Kind::Gift } else { activity::Kind::Subscription };
                     entries.push(activity::Entry { platform: Platform::YouTube, kind, who: name, what: text, note: String::new(), count, money: None });
                 }
-                Event::Subscriber(name) => entries.push(activity::Entry::follow(Platform::YouTube, name)),
+                Event::Subscriber(name) => {
+                    self.main.update(cx, |m, cx| m.youtube_subscribed(cx)).ok();
+                    entries.push(activity::Entry::follow(Platform::YouTube, name));
+                }
                 Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),
                 Event::Banned(channel_id) => {
                     flush(&self.chat, &mut lines, cx);

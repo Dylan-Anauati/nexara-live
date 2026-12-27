@@ -2,7 +2,7 @@
 //! subtítulos y lo que enseñan los sonidos del chat. Aquí, su configuración y lo
 //! que se sabe del directo; dibujarlas es cosa de `engine::windows::widget`.
 
-use crate::config::{CountdownFont, Rect};
+use crate::config::{CountdownFont, Platform, Rect};
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -29,11 +29,13 @@ pub enum WidgetKind {
     Captions,
     /// La imagen o el GIF de un sonido del chat.
     Reaction,
+    /// Cuántos miran en cada plataforma, con su logo, y la suma.
+    Viewers,
 }
 
 impl WidgetKind {
-    pub const ALL: [Self; 7] =
-        [Self::Wheel, Self::Boss, Self::Leaders, Self::Vote, Self::Credits, Self::Captions, Self::Reaction];
+    pub const ALL: [Self; 8] =
+        [Self::Viewers, Self::Wheel, Self::Boss, Self::Leaders, Self::Vote, Self::Credits, Self::Captions, Self::Reaction];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -44,6 +46,7 @@ impl WidgetKind {
             Self::Credits => tr("Créditos finales", "End credits"),
             Self::Captions => tr("Subtítulos", "Captions"),
             Self::Reaction => tr("GIF de los sonidos", "Sound GIFs"),
+            Self::Viewers => tr("Espectadores", "Viewers"),
         }
     }
 }
@@ -85,6 +88,11 @@ pub struct WidgetStyle {
     pub secs: u32,
     /// Sólo se ve cuando hay algo que enseñar (ruleta y votación).
     pub hide: bool,
+    /// Con la suma de todas (espectadores).
+    pub total: bool,
+    /// Las plataformas que ni salen ni suman (espectadores).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<Platform>,
     pub size: f32,
     pub font: CountdownFont,
     pub rgb: u32,
@@ -118,6 +126,8 @@ impl WidgetStyle {
             rows: 5,
             secs: 40,
             hide: true,
+            total: true,
+            hidden: Vec::new(),
             size: match kind {
                 WidgetKind::Captions => 44.0,
                 WidgetKind::Credits => 40.0,
@@ -146,6 +156,7 @@ impl WidgetStyle {
             "" => match self.kind {
                 WidgetKind::Boss => tr("JEFE DEL DIRECTO", "STREAM BOSS").into(),
                 WidgetKind::Leaders => self.rank.label().into(),
+                WidgetKind::Viewers => tr("Total", "Total").into(),
                 _ => String::new(),
             },
             own => own.into(),
@@ -164,13 +175,14 @@ impl WidgetStyle {
             WidgetKind::Credits => (cw * if tall { 0.9 } else { 0.5 }, ch),
             WidgetKind::Captions => (cw * if tall { 0.86 } else { 0.62 }, s * 3.4),
             WidgetKind::Reaction => (cw.min(ch) * 0.35, cw.min(ch) * 0.35),
+            WidgetKind::Viewers => (s * 22.0, s * 2.0),
         };
         let w = w.min(cw * 0.94).round();
         let h = h.min(ch).round();
         let (x, y) = match self.kind {
             WidgetKind::Credits => ((cw - w) / 2.0, 0.0),
             WidgetKind::Captions => ((cw - w) / 2.0, ch * if tall { 0.66 } else { 0.94 } - h),
-            WidgetKind::Boss => ((cw - w) / 2.0, ch * if tall { 0.12 } else { 0.04 }),
+            WidgetKind::Boss | WidgetKind::Viewers => ((cw - w) / 2.0, ch * if tall { 0.12 } else { 0.04 }),
             WidgetKind::Leaders | WidgetKind::Vote if !tall => (cw * 0.03, ch * 0.2),
             _ => ((cw - w) / 2.0, (ch - h) / 2.0),
         };
@@ -196,6 +208,8 @@ pub struct Row {
     pub part: f32,
     /// Un título de los créditos, o la opción que va ganando.
     pub strong: bool,
+    /// De qué plataforma es, para su logo.
+    pub platform: Option<Platform>,
 }
 
 /// Lo que enseña una animación ahora mismo.
@@ -312,6 +326,19 @@ pub struct Stage {
     pub spin: Option<Spin>,
     pub caption: Option<(String, Instant)>,
     pub reaction: Option<(Picture, Instant)>,
+    /// Los de las plataformas que ya lo dijeron.
+    pub viewers: Vec<(Platform, u64)>,
+}
+
+/// Una fila por plataforma y, si se pide y hay de dónde, la suma.
+fn viewer_rows(style: &WidgetStyle, viewers: &[(Platform, u64)]) -> Vec<Row> {
+    let shown: Vec<_> = viewers.iter().filter(|(platform, _)| !style.hidden.contains(platform)).collect();
+    let count = crate::ui::format_count;
+    let mut rows: Vec<Row> = shown.iter().map(|(platform, n)| Row { value: count(*n), platform: Some(*platform), ..Row::default() }).collect();
+    if style.total && !rows.is_empty() {
+        rows.push(Row { name: style.heading(), value: count(shown.iter().map(|(_, n)| n).sum()), strong: true, ..Row::default() });
+    }
+    rows
 }
 
 impl Stage {
@@ -341,7 +368,7 @@ impl Stage {
                 let name = if boss.name.is_empty() { tr("Nadie todavía", "Nobody yet").into() } else { boss.name.clone() };
                 let part = boss.life as f32 / boss.full.max(1) as f32;
                 let value = format!("{} / {}", boss.life, boss.full);
-                live.rows.push(Row { name, value, part: part.clamp(0.0, 1.0), strong: true });
+                live.rows.push(Row { name, value, part: part.clamp(0.0, 1.0), strong: true, platform: None });
                 live.on = true;
             }
             WidgetKind::Leaders => {
@@ -367,7 +394,7 @@ impl Stage {
                 let best = places.first().map_or(1.0, |p| p.2);
                 live.rows = (1..)
                     .zip(places)
-                    .map(|(i, (who, value, n))| Row { name: format!("{i}. {who}"), value, part: (n / best) as f32, strong: i == 1 })
+                    .map(|(i, (who, value, n))| Row { name: format!("{i}. {who}"), value, part: (n / best) as f32, strong: i == 1, platform: None })
                     .collect();
                 live.on = !live.rows.is_empty();
             }
@@ -384,7 +411,7 @@ impl Stage {
                         .map(|(name, votes)| {
                             let part = *votes as f32 / total;
                             let strong = *done && *votes == best && best > 0;
-                            Row { name: name.clone(), value: format!("{:.0} %", part * 100.0), part, strong }
+                            Row { name: name.clone(), value: format!("{:.0} %", part * 100.0), part, strong, platform: None }
                         })
                         .collect();
                 }
@@ -421,6 +448,10 @@ impl Stage {
                     (live.on, live.since, live.image) = (true, Some(*since), Some(picture.clone()));
                 }
             }
+            WidgetKind::Viewers => {
+                live.rows = viewer_rows(style, &self.viewers);
+                live.on = !live.rows.is_empty();
+            }
         }
         live
     }
@@ -428,7 +459,7 @@ impl Stage {
 
 /// Lo que se ve sin estar en directo, para poder colocarla.
 pub fn sample(style: &WidgetStyle) -> Live {
-    let row = |name: &str, value: &str, part: f32, strong: bool| Row { name: name.into(), value: value.into(), part, strong };
+    let row = |name: &str, value: &str, part: f32, strong: bool| Row { name: name.into(), value: value.into(), part, strong, platform: None };
     let mut live = Live { on: true, title: style.heading(), ..Live::default() };
     match style.kind {
         WidgetKind::Leaders => {
@@ -459,6 +490,7 @@ pub fn sample(style: &WidgetStyle) -> Live {
             ];
         }
         WidgetKind::Captions => live.title = tr("Aquí sale lo que vas diciendo", "What you say shows up here").into(),
+        WidgetKind::Viewers => live.rows = viewer_rows(style, &[(Platform::Twitch, 128), (Platform::YouTube, 54), (Platform::Kick, 23)]),
         _ => {}
     }
     live
@@ -559,6 +591,20 @@ mod tests {
         let donors = WidgetStyle { rank: Ranking::Donors, ..WidgetStyle::new(WidgetKind::Leaders) };
         let donors = stage.live(&donors, &Boss::default());
         assert_eq!(donors.rows.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(), ["2100 ARS", "900 ARS"]);
+    }
+
+    #[test]
+    fn viewers_are_added_up_without_the_platforms_taken_off() {
+        let mut stage = Stage::default();
+        let mut style = WidgetStyle::new(WidgetKind::Viewers);
+        let values = |stage: &Stage, style: &WidgetStyle| stage.live(style, &Boss::default()).rows.into_iter().map(|r| r.value).collect::<Vec<_>>();
+        assert!(!stage.live(&style, &Boss::default()).on, "sin datos no sale");
+        stage.viewers = vec![(Platform::Twitch, 12), (Platform::YouTube, 40), (Platform::Kick, 0)];
+        assert_eq!(values(&stage, &style), ["12", "40", "0", "52"]);
+        style.hidden.push(Platform::YouTube);
+        assert_eq!(values(&stage, &style), ["12", "0", "12"]);
+        style.total = false;
+        assert_eq!(values(&stage, &style), ["12", "0"]);
     }
 
     #[test]

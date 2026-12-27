@@ -291,6 +291,14 @@ pub struct Viewers {
     pub kick: Option<u64>,
 }
 
+impl Viewers {
+    /// Los de las que ya lo dijeron.
+    fn known(self) -> Vec<(Platform, u64)> {
+        let all = [(Platform::Twitch, self.twitch), (Platform::YouTube, self.youtube), (Platform::Kick, self.kick)];
+        all.into_iter().filter_map(|(platform, n)| Some((platform, n?))).collect()
+    }
+}
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
@@ -1192,8 +1200,16 @@ impl MainView {
         };
         if *slot != count {
             *slot = count;
-            cx.notify();
+            self.viewers_changed(cx);
         }
+    }
+
+    fn viewers_changed(&mut self, cx: &mut Context<Self>) {
+        self.stage.viewers = self.viewers.known();
+        if self.shows_widget(WidgetKind::Viewers) {
+            self.show_scene();
+        }
+        cx.notify();
     }
 
     pub fn is_live(&self) -> bool {
@@ -1357,7 +1373,9 @@ impl MainView {
     }
 
     /// Datos nuevos para las animaciones.
-    pub fn set_stage(&mut self, stage: Stage, cx: &mut Context<Self>) {
+    pub fn set_stage(&mut self, mut stage: Stage, cx: &mut Context<Self>) {
+        // Los espectadores no los lleva quien la manda.
+        stage.viewers = self.viewers.known();
         if self.stage == stage {
             return;
         }
@@ -1395,6 +1413,22 @@ impl MainView {
         if self.config.follower_totals.insert(platform.label().to_string(), total) == Some(total) {
             return;
         }
+        if platform == Platform::YouTube {
+            self.config.add_youtube_exact(0);
+        }
+        self.followers_changed(cx);
+    }
+
+    /// Alguien se suscribió en YouTube, que del total sólo da tres cifras.
+    pub fn youtube_subscribed(&mut self, cx: &mut Context<Self>) {
+        let before = self.config.youtube_exact;
+        self.config.add_youtube_exact(1);
+        if self.config.youtube_exact != before {
+            self.followers_changed(cx);
+        }
+    }
+
+    fn followers_changed(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         let shown = |s: &Source| matches!(&s.kind, SourceKind::Goal(style) if style.counts == GoalKind::Total);
         if self.config.active_scene().sources.iter().chain(self.on_air.iter().flat_map(|s| &s.sources)).any(shown) {
@@ -2332,7 +2366,7 @@ impl MainView {
         self.engine.stop_stream();
         self.stats = self.engine.stats();
         self.viewers = Viewers::default();
-        cx.notify();
+        self.viewers_changed(cx);
     }
 
     /// Botón y atajo de emisión: al iniciar, antes revisa que todo esté en
@@ -5140,6 +5174,7 @@ fn widget_icon(kind: WidgetKind) -> Icon {
         WidgetKind::Credits => AppIcon::Clapperboard.icon(),
         WidgetKind::Captions => AppIcon::Type.icon(),
         WidgetKind::Reaction => AppIcon::Film.icon(),
+        WidgetKind::Viewers => Icon::new(IconName::Eye),
     }
 }
 

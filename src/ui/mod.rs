@@ -25,6 +25,7 @@ mod history;
 mod kick;
 mod kick_account;
 mod main_view;
+pub use main_view::format_count;
 mod measured;
 mod meters;
 mod phone;

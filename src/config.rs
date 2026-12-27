@@ -2316,6 +2316,9 @@ pub struct GoalStyle {
     /// La meta de cada plataforma, por su nombre; sin ella, la pone [`next_goal`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub each: BTreeMap<String, f64>,
+    /// Las que no salen ni suman, con el total de todas o por plataforma.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<Platform>,
     /// Lo que ya se llevaba: se suma a lo que llega.
     pub reached: f64,
     /// Cada directo empieza otra vez en `reached`. Si no, lo que llega se va
@@ -2337,6 +2340,21 @@ pub struct GoalStyle {
     pub by: Vec<(Platform, f64)>,
 }
 
+/// Quita de una fuente, o devuelve, una de las plataformas.
+pub fn show_platform(hidden: &mut Vec<Platform>, platform: Platform, on: bool) {
+    hidden.retain(|p| *p != platform);
+    if !on {
+        hidden.push(platform);
+    }
+}
+
+/// Entre qué cifras está de verdad un total de YouTube, que da sólo las tres
+/// primeras y redondea hacia abajo.
+pub fn youtube_range(total: u64) -> std::ops::RangeInclusive<u64> {
+    let step = 10u64.pow(total.to_string().len().saturating_sub(3) as u32);
+    total..=total + step - 1
+}
+
 /// La siguiente cifra redonda: 10, 25, 50, 100, 250…
 pub fn next_goal(now: f64) -> f64 {
     (1..9).flat_map(|power| [1.0, 2.5, 5.0].map(|n| n * 10f64.powi(power))).find(|goal| *goal > now).unwrap_or(GoalStyle::MAX)
@@ -2353,6 +2371,7 @@ impl Default for GoalStyle {
             done: tr("¡Meta cumplida!", "Goal reached!").into(),
             goal: 50.0,
             each: BTreeMap::new(),
+            hidden: Vec::new(),
             reached: 0.0,
             per_stream: true,
             currency: "ARS".into(),
@@ -2384,6 +2403,11 @@ impl GoalStyle {
     /// ¿Va sin la meta general?
     pub fn only_each(&self) -> bool {
         self.look == GoalLook::Each && self.counts == GoalKind::Total
+    }
+
+    /// ¿Se quitó esta plataforma? Con el total de una sola no hay qué quitar.
+    pub fn hides(&self, platform: Platform) -> bool {
+        (self.from.is_none() || self.only_each()) && self.hidden.contains(&platform)
     }
 
     /// La caja en la que cabe.
@@ -3181,6 +3205,10 @@ pub struct Config {
     pub kick_channel: String,
     /// Último total de seguidores que dijo cada plataforma, por su nombre.
     pub follower_totals: BTreeMap<String, u64>,
+    /// Los suscriptores de YouTube sin redondear: los que puso el usuario más los
+    /// que fueron llegando, siempre dentro de [`youtube_range`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_exact: Option<u64>,
     /// App y cuenta de Kick con las que se cambian título y categoría.
     pub kick_client: KickClient,
     pub kick: Option<KickAccount>,
@@ -3863,6 +3891,7 @@ impl Default for Config {
             twitch_client: String::new(),
             kick_channel: String::new(),
             follower_totals: BTreeMap::new(),
+            youtube_exact: None,
             kick_client: KickClient::default(),
             kick: None,
             streamelements_token: String::new(),
@@ -4288,14 +4317,35 @@ impl Config {
         connected
             .into_iter()
             .filter(|(_, on)| *on)
-            .map(|(platform, _)| (platform, self.follower_totals.get(platform.label()).copied()))
+            .map(|(platform, _)| {
+                let exact = self.youtube_exact.filter(|_| platform == Platform::YouTube);
+                (platform, exact.or_else(|| self.follower_totals.get(platform.label()).copied()))
+            })
             .collect()
+    }
+
+    /// Entre qué cifras dice YouTube que está el canal, si ya lo dijo.
+    pub fn youtube_says(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        self.follower_totals.get(Platform::YouTube.label()).map(|total| youtube_range(*total))
+    }
+
+    /// Suma suscriptores a la cuenta exacta, si la hay, sin salirse de lo que
+    /// dice YouTube. Con 0, sólo la corrige.
+    pub fn add_youtube_exact(&mut self, new: u64) {
+        let says = self.youtube_says();
+        if let Some(exact) = &mut self.youtube_exact {
+            *exact += new;
+            if let Some(says) = says {
+                *exact = (*exact).clamp(*says.start(), *says.end());
+            }
+        }
     }
 
     /// Pone en una meta de total por dónde va cada plataforma.
     pub fn count_goal(&self, style: &mut GoalStyle) {
-        style.now = self.followers_on(style.from) as f64;
-        style.by = self.follower_counts().into_iter().map(|(platform, n)| (platform, n.unwrap_or(0) as f64)).collect();
+        let counts = self.follower_counts().into_iter().filter(|(platform, _)| !style.hides(*platform));
+        style.by = counts.map(|(platform, n)| (platform, n.unwrap_or(0) as f64)).collect();
+        style.now = style.by.iter().filter(|(platform, _)| style.from.is_none_or(|from| from == *platform)).map(|(_, n)| n).sum();
     }
 
     /// El total de una plataforma, o la suma de las que siguen conectadas.
@@ -4923,6 +4973,44 @@ mod canvas_tests {
         assert!(style.box_size().1 < titled, "sin título no deja su hueco");
         style.counts = GoalKind::Subs;
         assert!(style.rows().is_empty() && !style.only_each());
+    }
+
+    #[test]
+    fn a_goal_leaves_out_the_platforms_taken_off() {
+        let mut config = Config { kick_channel: "canal".into(), ..Config::default() };
+        config.follower_totals.insert("Kick".into(), 35);
+        let mut style = GoalStyle { counts: GoalKind::Total, look: GoalLook::Each, ..GoalStyle::default() };
+        config.count_goal(&mut style);
+        assert_eq!((style.now, style.rows().len()), (35.0, 1));
+        show_platform(&mut style.hidden, Platform::Kick, false);
+        config.count_goal(&mut style);
+        assert_eq!((style.now, style.rows().len()), (0.0, 0));
+        // Elegida como única del total, manda eso.
+        (style.look, style.from) = (GoalLook::Card, Some(Platform::Kick));
+        config.count_goal(&mut style);
+        assert_eq!(style.now, 35.0);
+        show_platform(&mut style.hidden, Platform::Kick, true);
+        assert!(style.hidden.is_empty());
+    }
+
+    #[test]
+    fn the_exact_youtube_count_stays_within_what_youtube_says() {
+        assert_eq!([0, 999, 1230, 10_700, 1_230_000].map(youtube_range), [0..=0, 999..=999, 1230..=1239, 10_700..=10_799, 1_230_000..=1_239_999]);
+        let mut config = Config::default();
+        config.follower_totals.insert("YouTube".into(), 10_700);
+        config.add_youtube_exact(1);
+        assert_eq!(config.youtube_exact, None, "sin ponerla no se inventa");
+        config.youtube_exact = Some(10_743);
+        config.add_youtube_exact(2);
+        assert_eq!(config.youtube_exact, Some(10_745));
+        config.add_youtube_exact(500);
+        assert_eq!(config.youtube_exact, Some(10_799));
+        config.follower_totals.insert("YouTube".into(), 10_800);
+        config.add_youtube_exact(0);
+        assert_eq!(config.youtube_exact, Some(10_800));
+        config.follower_totals.insert("YouTube".into(), 10_600);
+        config.add_youtube_exact(0);
+        assert_eq!(config.youtube_exact, Some(10_699));
     }
 
     #[test]

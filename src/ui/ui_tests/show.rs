@@ -187,6 +187,45 @@ fn every_animation_can_be_edited(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn viewers_and_goals_follow_the_platforms(cx: &mut TestAppContext) {
+    use crate::config::GoalKind;
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            dialogs::add_source(m, dialogs::NewSource::Widget(WidgetKind::Viewers), window, cx);
+            m.set_viewers(Platform::Twitch, Some(7), cx);
+            m.set_viewers(Platform::Kick, Some(3), cx);
+            // Lo que manda el panel del directo no los borra.
+            m.set_stage(Default::default(), cx);
+            let rows = m.test_widget(WidgetKind::Viewers).unwrap().rows;
+            assert_eq!(rows.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(), ["7", "3", "10"]);
+            m.stop_stream(cx);
+            assert!(!m.test_widget(WidgetKind::Viewers).unwrap().on);
+        });
+        frame(window, cx);
+        window.close_dialog(cx);
+        frame(window, cx);
+        main.update(cx, |m, cx| {
+            m.config.follower_totals.insert("YouTube".into(), 10_700);
+            m.config.youtube_exact = Some(10_743);
+            m.youtube_subscribed(cx);
+            dialogs::add_source(m, dialogs::NewSource::Goal, window, cx);
+            let id = m.selected.unwrap();
+            if let Some(SourceKind::Goal(style)) = m.source_mut(id).map(|s| &mut s.kind) {
+                style.counts = GoalKind::Total;
+            }
+        });
+        frame(window, cx);
+        frame(window, cx);
+        assert_eq!(main.read(cx).config.youtube_exact, Some(10_744), "abrir la meta no la toca");
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert!(cx.debug_bounds("goal-on-2").is_some(), "se pueden quitar plataformas");
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn the_phone_gets_a_code_and_a_new_one(cx: &mut TestAppContext) {
     let mut config = test_config();
     // Uno libre: el de siempre puede estar en uso en este equipo.
