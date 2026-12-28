@@ -53,6 +53,7 @@ static const int BT601 = 8;
 static const int PERSON = 16;
 static const int GRADED = 32;
 static const int KEYED = 64;
+static const int RING = 128;
 
 float4 vs_quad(uint id : SV_VertexID) : SV_Position {
     float x = (id & 1) != 0 ? bounds.z : bounds.x;
@@ -177,7 +178,32 @@ float4 grade(float4 p) {
     return float4(c * a, a);
 }
 
+// `Ring::at`: a frame around a rounded box, premultiplied.
+float4 ring(float2 c) {
+    float2 p = c / shape2.zw - shape.xy;
+    float width = shape2.y;
+    float d = rounded_box(p, shape.zw, shape2.x);
+    float2 n = p / max(shape.zw, 1e-3);
+    if (all(abs(n) < 1e-5)) n = float2(1e-5, 0);
+    float3 color = lerp(border.rgb, key.rgb, 0.5 + 0.5 * cos(atan2(n.y, n.x) - key.w * 6.2831853));
+    if (border.w > 0) {
+        float third = width / 3;
+        float outer = saturate(0.5 - d) - saturate(0.5 - (d + third));
+        float inner = saturate(0.5 - (d + 2 * third)) - saturate(0.5 - (d + width));
+        return float4(border.rgb * outer + key.rgb * inner, outer + inner);
+    }
+    float cover = saturate(0.5 - d) - saturate(0.5 - (d + width));
+    if (shadow.x > 0) {
+        float core = saturate(1 - abs(d + width / 2) / max(width / 2, 1e-3));
+        color = lerp(color, float3(1, 1, 1), 0.6 * core * core);
+        float glow = 1 - smooth(0, shadow.x, max(d, -2 * (d + width)));
+        cover += (1 - cover) * glow * glow * shadow.y;
+    }
+    return float4(color * cover, cover);
+}
+
 float4 ps_quad(float4 pos : SV_Position) : SV_Target {
+    if ((src.w & RING) != 0) return ring(pos.xy) * tint.a;
     float4 s = fetch(pos.xy);
     if ((src.w & GRADED) != 0) s = grade(s);
     float3 rgb = s.rgb;
@@ -265,6 +291,7 @@ const BT601: i32 = 8;
 const PERSON: i32 = 16;
 const GRADED: i32 = 32;
 const KEYED: i32 = 64;
+const RING: i32 = 128;
 
 /// Constant buffer of every pass; mirrors `Params` in the shaders.
 #[repr(C)]
@@ -474,6 +501,8 @@ pub enum Fill<'a> {
     /// `0xRRGGBB`.
     Color(u32),
     Texture(&'a Texture),
+    /// A frame, the center of its box in canvas pixels, and canvas pixels to target pixels.
+    Ring(Ring, (f32, f32), (f32, f32)),
 }
 
 /// Rounded box clipping a quad, in canvas pixels.
@@ -488,6 +517,56 @@ pub struct Shape {
     pub scale: (f32, f32),
     /// (blur, strength): draw the soft shadow of the box instead.
     pub shadow: Option<(f32, f32)>,
+}
+
+/// A decorative frame around a rounded box, in canvas pixels. The shader does the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    pub half: (f32, f32),
+    pub radius: f32,
+    /// Grows inwards from the edge of the box.
+    pub width: f32,
+    pub rgb: [u32; 2],
+    /// Where the second color is, in turns.
+    pub turn: f32,
+    /// (reach, strength) of the light around it.
+    pub glow: Option<(f32, f32)>,
+    /// Two thin lines, one of each color, instead of a gradient.
+    pub double: bool,
+}
+
+impl Ring {
+    /// Premultiplied color and alpha at `p`, from the center of the box.
+    pub fn at(&self, p: (f32, f32)) -> ([f32; 3], f32) {
+        let smooth = |x: f32, end: f32| {
+            let t = (x / end).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let (hw, hh) = self.half;
+        let r = self.radius.clamp(0.0, hw.min(hh));
+        let (qx, qy) = (p.0.abs() - hw + r, p.1.abs() - hh + r);
+        let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+        let inside = |by: f32| (0.5 - (d + by)).clamp(0.0, 1.0);
+        let [a, b] = self.rgb.map(rgb);
+        let width = self.width;
+        if self.double {
+            let third = width / 3.0;
+            let (outer, inner) = (inside(0.0) - inside(third), inside(2.0 * third) - inside(width));
+            return (std::array::from_fn(|i| a[i] * outer + b[i] * inner), outer + inner);
+        }
+        let angle = (p.1 / hh.max(1e-3)).atan2(p.0 / hw.max(1e-3));
+        let t = 0.5 + 0.5 * (angle - self.turn * std::f32::consts::TAU).cos();
+        let mut color: [f32; 3] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        let mut cover = inside(0.0) - inside(width);
+        if let Some((reach, strength)) = self.glow.filter(|(reach, _)| *reach > 0.0) {
+            let core = (1.0 - (d + width / 2.0).abs() / (width / 2.0).max(1e-3)).clamp(0.0, 1.0);
+            color = color.map(|c| c + (1.0 - c) * 0.6 * core * core);
+            // Half as far inwards, so it does not tint what it surrounds.
+            let glow = 1.0 - smooth(d.max(-2.0 * (d + width)), reach);
+            cover += (1.0 - cover) * glow * glow * strength;
+        }
+        (color.map(|c| c * cover), cover)
+    }
 }
 
 /// Chroma key and color correction. The shader does the same.
@@ -1568,6 +1647,17 @@ impl Gpu {
                     Fill::Color(c) => {
                         let [r, g, b] = rgb(c);
                         params.tint[..3].copy_from_slice(&[r, g, b]);
+                        ctx.PSSetShaderResources(0, Some(&[None, None]));
+                    }
+                    Fill::Ring(ring, center, scale) => {
+                        let [a, b] = ring.rgb.map(rgb);
+                        params.shape = [center.0, center.1, ring.half.0, ring.half.1];
+                        params.shape2 = [ring.radius, ring.width, scale.0, scale.1];
+                        params.border = [a[0], a[1], a[2], f32::from(u8::from(ring.double))];
+                        params.key = [b[0], b[1], b[2], ring.turn];
+                        let (reach, strength) = ring.glow.unwrap_or_default();
+                        params.shadow = [reach, strength, 0.0, 0.0];
+                        params.src[3] = RING;
                         ctx.PSSetShaderResources(0, Some(&[None, None]));
                     }
                     Fill::Texture(tex) => {

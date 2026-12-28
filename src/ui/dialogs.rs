@@ -4,7 +4,7 @@ use super::main_view::{Devices, MainView, format_count};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     AlertEntrance, BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, GoalKind, GoalLook, GoalStyle, GoalTitle, Mask, Platform, SongLook, SongStyle, SourceKind, show_platform,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, FrameStyle, GoalKind, GoalLook, GoalStyle, GoalTitle, Mask, Platform, SongLook, SongStyle, SourceKind, show_platform,
     TwitchAlertStyle, now_ms,
 };
 use crate::widgets::{Ranking, WidgetKind, WidgetStyle};
@@ -437,6 +437,8 @@ struct SourceEditor {
     countdown: Option<CountdownFields>,
     browser: Option<BrowserFields>,
     effects: Option<EffectsFields>,
+    /// Qué pasa con la imagen elegida para el marco, si no sirve.
+    frame_problem: Option<&'static str>,
     /// Pantallas entre las que elegir (fuente de pantalla); `None` mientras se buscan.
     screens: Option<Vec<ScreenOption>>,
     _screens_task: Option<Task<()>>,
@@ -467,21 +469,26 @@ struct EffectsFields {
     radius: Entity<InputState>,
     border_width: Entity<InputState>,
     border_color: Entity<InputState>,
+    frame_color: Entity<InputState>,
     chroma_color: Entity<InputState>,
     /// En el orden de `FILTERS`.
-    filters: [Entity<SliderState>; 6],
+    filters: [Entity<SliderState>; FILTERS.len()],
 }
 
 /// Deslizadores de los filtros: mínimo, máximo y el valor que mueven. Los dos
 /// primeros son del croma.
 type Filter = (f32, f32, fn(&mut Effects) -> &mut f32);
-const FILTERS: [Filter; 6] = [
+const FILTERS: [Filter; 10] = [
     (0.01, 1., |fx| &mut fx.chroma_similarity),
     (0.01, 1., |fx| &mut fx.chroma_smoothness),
     (-1., 1., |fx| &mut fx.brightness),
     (-1., 1., |fx| &mut fx.contrast),
     (-1., 1., |fx| &mut fx.saturation),
     (0.05, 1., |fx| &mut fx.background_blur),
+    (0., 1., |fx| &mut fx.frame_glow),
+    (0.5, 2., |fx| &mut fx.frame_scale),
+    (-0.5, 0.5, |fx| &mut fx.frame_x),
+    (-0.5, 0.5, |fx| &mut fx.frame_y),
 ];
 
 /// Desenfoque del fondo al elegirlo.
@@ -495,6 +502,10 @@ fn filter_name(ix: usize) -> &'static str {
         tr("Contraste", "Contrast"),
         tr("Saturación", "Saturation"),
         tr("Desenfoque", "Blur"),
+        tr("Luz", "Glow"),
+        tr("Tamaño del marco", "Frame size"),
+        tr("Mover a los lados", "Move sideways"),
+        tr("Mover arriba/abajo", "Move up/down"),
     ][ix]
 }
 
@@ -768,7 +779,7 @@ fn parse_duration(fields: [String; 3]) -> Option<u64> {
     (1..=COUNTDOWN_MAX_SECS).contains(&total).then_some(total)
 }
 
-fn filters_of(fx: &Effects, cx: &mut Context<SourceEditor>) -> [Entity<SliderState>; 6] {
+fn filters_of(fx: &Effects, cx: &mut Context<SourceEditor>) -> [Entity<SliderState>; FILTERS.len()] {
     let mut fx = fx.clone();
     FILTERS.map(|(min, max, value)| {
         let value = *value(&mut fx);
@@ -834,6 +845,7 @@ impl SourceEditor {
                 radius: field(format!("{:.0}", fx.radius), "32", cx),
                 border_width: field(format!("{:.0}", fx.border_width), "0", cx),
                 border_color: field(format!("#{:06X}", fx.border_rgb), "#RRGGBB", cx),
+                frame_color: field(format!("#{:06X}", fx.frame_rgb2), "#RRGGBB", cx),
                 chroma_color: field(format!("#{:06X}", fx.chroma_rgb), "#RRGGBB", cx),
                 filters: filters.clone(),
             }
@@ -1028,6 +1040,7 @@ impl SourceEditor {
             countdown,
             browser,
             effects,
+            frame_problem: None,
             screens: None,
             _screens_task: screens_task,
             cameras: None,
@@ -1060,7 +1073,8 @@ impl SourceEditor {
         });
         let opacity = self.opacity.read(cx).value().start();
         let effect_fields = self.effects.as_ref().map(|f| {
-            (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)), parse_hex_color(&read(&f.chroma_color, cx)))
+            let color = |state| parse_hex_color(&read(state, cx));
+            (number(&f.radius, cx), number(&f.border_width, cx), color(&f.border_color), color(&f.frame_color), color(&f.chroma_color))
         });
         let countdown = self.countdown.as_ref().map(|f| CountdownInput {
             duration: parse_duration(f.duration.each_ref().map(|s| read(s, cx))),
@@ -1156,7 +1170,7 @@ impl SourceEditor {
                         source.h = v;
                     }
                     source.opacity = opacity.clamp(0., 1.);
-                    if let Some((radius, border, border_rgb, chroma_rgb)) = effect_fields {
+                    if let Some((radius, border, border_rgb, frame_rgb2, chroma_rgb)) = effect_fields {
                         let fx = &mut source.effects;
                         if let Some(v) = radius.filter(|v| (0.0..=2000.0).contains(v)) {
                             fx.radius = v;
@@ -1166,6 +1180,9 @@ impl SourceEditor {
                         }
                         if let Some(c) = border_rgb {
                             fx.border_rgb = c;
+                        }
+                        if let Some(c) = frame_rgb2 {
+                            fx.frame_rgb2 = c;
                         }
                         if let Some(c) = chroma_rgb {
                             fx.chroma_rgb = c;
@@ -1260,6 +1277,137 @@ impl SourceEditor {
             })
             .ok();
         cx.notify();
+    }
+
+    fn set_frame(&mut self, style: Option<FrameStyle>, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_effects(|fx| fx.set_frame(style), cx);
+        let width = self.main.upgrade().and_then(|m| m.read(cx).source(self.source_id).map(|s| s.effects.border_width));
+        if let (Some(fields), Some(width)) = (&self.effects, width) {
+            fields.border_width.update(cx, |s, cx| s.set_value(format!("{width:.0}"), window, cx));
+        }
+    }
+
+    /// Elige la imagen del marco y mira si deja ver lo que rodea.
+    fn pick_frame_image(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Elegir marco", "Choose frame").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let path = path.to_string_lossy().to_string();
+            let file = path.clone();
+            let problem = cx.background_spawn(async move { frame_problem(&file) }).await;
+            this.update(cx, |this, cx| {
+                this.frame_problem = problem;
+                this.update_effects(|fx| fx.frame_path = path, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// El marco: su estilo y lo que se puede cambiar de cada uno.
+    fn frame_rows(&self, fields: &EffectsFields, fx: &Effects, slider: &mut dyn FnMut(usize) -> Div, cx: &Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let current = fx.has_frame().then_some(fx.frame);
+        // Los demás sólo los dibuja el compositor de Windows.
+        let styles: &'static [FrameStyle] = if cfg!(windows) { &FrameStyle::ALL } else { &FrameStyle::ALL[..1] };
+        let name = |style: Option<FrameStyle>| style.map_or(tr("Ninguno", "None"), FrameStyle::label);
+        let editor = cx.entity().downgrade();
+        let choice = Button::new("fx-frame").outline().small().label(name(current)).dropdown_caret(true).dropdown_menu(
+            move |mut menu, _, _| {
+                for style in std::iter::once(None).chain(styles.iter().copied().map(Some)) {
+                    let editor = editor.clone();
+                    menu = menu.item(PopupMenuItem::new(name(style)).checked(style == current).on_click(move |_, window, cx| {
+                        editor.update(cx, |this, cx| this.set_frame(style, window, cx)).ok();
+                    }));
+                }
+                menu
+            },
+        );
+        let width = div().w(px(110.)).child(Input::new(&fields.border_width).prefix(div().text_xs().child("Px")));
+        let drawn = current.is_some_and(|style| style != FrameStyle::Image);
+        let mut rows = vec![row(
+            tr("Marco", "Frame"),
+            h_flex().gap_2().child(div().debug_selector(|| "fx-frame".into()).child(choice)).when(drawn, |el| el.child(width)),
+            app,
+        )];
+        let Some(style) = current else { return rows };
+        if style == FrameStyle::Image {
+            let file = std::path::Path::new(&fx.frame_path);
+            let chosen = file.file_name().map(|n| n.to_string_lossy().to_string());
+            let problem = if chosen.is_some() && !file.is_file() {
+                Some(tr("No se encuentra el archivo: elígelo otra vez.", "The file is missing: choose it again."))
+            } else {
+                self.frame_problem
+            };
+            let hint = tr(
+                "PNG o WebP con el centro transparente. Se estira a la forma de la fuente.",
+                "PNG or WebP with a transparent center. It stretches to the shape of the source.",
+            );
+            rows.push(row(
+                tr("Imagen", "Image"),
+                v_flex()
+                    .gap_1()
+                    .items_start()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("fx-frame-image")
+                                    .outline()
+                                    .small()
+                                    .label(chosen.clone().unwrap_or_else(|| tr("Elegir…", "Choose…").into()))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_frame_image(cx))),
+                            )
+                            .when(chosen.is_some(), |el| {
+                                el.child(Button::new("fx-frame-clear").outline().small().label(tr("Quitar", "Remove")).on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.frame_problem = None;
+                                        this.update_effects(|fx| fx.frame_path.clear(), cx);
+                                    },
+                                )))
+                            }),
+                    )
+                    .child(match problem {
+                        Some(problem) => div().text_xs().text_color(palette::warn()).child(problem),
+                        None => div().text_xs().text_color(app.theme().muted_foreground).child(hint),
+                    }),
+                app,
+            ));
+            if chosen.is_some() {
+                rows.extend([slider(7), slider(8), slider(9)]);
+            }
+            return rows;
+        }
+        rows.push(row(
+            if style == FrameStyle::Solid { tr("Color", "Color") } else { tr("Colores", "Colors") },
+            v_flex()
+                .gap_1()
+                .child(color_input(&fields.border_color, app))
+                .when(style != FrameStyle::Solid, |el| el.child(color_input(&fields.frame_color, app))),
+            app,
+        ));
+        if style == FrameStyle::Neon {
+            rows.push(slider(6));
+        }
+        if matches!(style, FrameStyle::Gradient | FrameStyle::Neon) {
+            rows.push(row(
+                "",
+                Switch::new("fx-frame-animated").small().label(tr("Los colores giran", "Moving colors")).checked(fx.frame_animated).on_change(
+                    cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_effects(|fx| fx.frame_animated = on, cx);
+                    }),
+                ),
+                app,
+            ));
+        }
+        rows
     }
 
     /// Cambios de la fuente «Chat» que no pasan por un campo de texto.
@@ -2543,33 +2691,6 @@ impl SourceEditor {
                 }
                 menu
             });
-        let mut rows = vec![
-            row(
-                tr("Forma", "Shape"),
-                h_flex().gap_2().child(shape).when(fx.mask == Mask::Rounded, |el| {
-                    el.child(div().w(px(110.)).child(Input::new(&fields.radius).prefix(div().text_xs().child(tr("Radio", "Radius")))))
-                }),
-                app,
-            ),
-            row(
-                tr("Borde", "Border"),
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(110.)).child(Input::new(&fields.border_width).prefix(div().text_xs().child("Px"))))
-                    .child(div().flex_1().child(color_input(&fields.border_color, app))),
-                app,
-            ),
-            row(
-                tr("Sombra", "Shadow"),
-                Switch::new("fx-shadow").small().label(tr("Sombra suave debajo", "Soft shadow underneath")).checked(fx.shadow).on_change(cx.listener(
-                    |this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.update_effects(|fx| fx.shadow = on, cx);
-                    },
-                )),
-                app,
-            ),
-        ];
         let mut values = fx.clone();
         let mut slider = |ix: usize| {
             let value = *FILTERS[ix].2(&mut values);
@@ -2582,6 +2703,28 @@ impl SourceEditor {
                 app,
             )
         };
+        let mut rows = vec![
+            row(
+                tr("Forma", "Shape"),
+                h_flex().gap_2().child(shape).when(fx.mask == Mask::Rounded, |el| {
+                    el.child(div().w(px(110.)).child(Input::new(&fields.radius).prefix(div().text_xs().child(tr("Radio", "Radius")))))
+                }),
+                app,
+            ),
+        ];
+        rows.extend(self.frame_rows(fields, fx, &mut slider, cx));
+        rows.push(
+            row(
+                tr("Sombra", "Shadow"),
+                Switch::new("fx-shadow").small().label(tr("Sombra suave debajo", "Soft shadow underneath")).checked(fx.shadow).on_change(cx.listener(
+                    |this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_effects(|fx| fx.shadow = on, cx);
+                    },
+                )),
+                app,
+            ),
+        );
         rows.push(row(
             tr("Pantalla verde", "Green screen"),
             h_flex()
@@ -3167,6 +3310,18 @@ fn picker<T: Copy + PartialEq + 'static>(
 }
 
 /// Muestra del color + campo hexadecimal (avisa si no es válido).
+/// Por qué la imagen de `path` no sirve de marco: no se abre o tapa el centro.
+fn frame_problem(path: &str) -> Option<&'static str> {
+    let Ok(picture) = crate::engine::compositor::load_picture(path) else {
+        return Some(tr("No se pudo abrir esta imagen: prueba con un PNG.", "This image could not be opened: try a PNG."));
+    };
+    let (w, h, pixels) = picture.pixels();
+    let alpha = pixels.get((h / 2 * w + w / 2) * 4 + 3).copied().unwrap_or(255);
+    (alpha >= 128).then(|| {
+        tr("El centro de esta imagen no es transparente: tapa la cámara.", "The center of this image is not transparent: it covers the camera.")
+    })
+}
+
 fn color_input(state: &Entity<InputState>, cx: &App) -> Div {
     let valid = parse_hex_color(&state.read(cx).value());
     h_flex()

@@ -35,6 +35,7 @@ enum Source {
     Color(u32),
     Frame(usize),
     Raster(usize),
+    Ring(platform::d3d::Ring),
 }
 
 impl GpuState {
@@ -100,6 +101,7 @@ impl GpuState {
             });
             sources.push(match &layer.content {
                 Content::Color(c) => Some(Source::Color(*c)),
+                Content::Ring(ring) => Some(Source::Ring(*ring)),
                 Content::Frame(frame) => {
                     let Some(texture) = self.gpu.upload_frame(frame) else {
                         log::warn!("Direct3D 11 could not upload a frame");
@@ -133,6 +135,9 @@ impl GpuState {
                 Source::Color(c) => Fill::Color(c),
                 Source::Frame(i) => Fill::Texture(&frames[i]),
                 Source::Raster(key) => Fill::Texture(&self.rasters[&key].1),
+                Source::Ring(ring) => {
+                    Fill::Ring(ring, (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0), (sx, sy))
+                }
             };
             let (lx, ly, lw, lh) = (layer.x * sx, layer.y * sy, layer.w * sx, layer.h * sy);
             let edge = |v: f32, max: f32| (v.round().max(0.0) as u32).min(max as u32);

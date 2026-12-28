@@ -1,7 +1,7 @@
 //! Lienzo vertical, transiciones, efectos, fuente de navegador y comprobaciones previas.
 
 use super::{frame, open, open_shell, test_config};
-use crate::config::{BrowserSource, Canvas, Mask, Platform, SourceKind, TransitionKind};
+use crate::config::{BrowserSource, Canvas, FrameStyle, Mask, Platform, SourceKind, TransitionKind};
 use crate::engine::FrameHealth;
 use crate::ui::main_view::{format_count, preflight_problems};
 use crate::ui::dialogs;
@@ -90,6 +90,15 @@ fn media_source_editors_render(cx: &mut TestAppContext) {
             main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx));
             frame(window, cx);
             assert!(window.has_active_dialog(cx), "editor de {name}");
+            for style in FrameStyle::ALL.map(Some).into_iter().chain([None]) {
+                main.update(cx, |m, cx| {
+                    let fx = &mut m.source_mut(id).unwrap().effects;
+                    fx.set_frame(style);
+                    fx.frame_path = "/no/existe.png".into();
+                    m.scene_changed(cx);
+                });
+                frame(window, cx);
+            }
             window.close_dialog(cx);
         })
         .unwrap();

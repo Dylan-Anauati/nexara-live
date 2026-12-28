@@ -25,7 +25,7 @@ pub use twitch_alerts::alert_image;
 
 use crate::config::{
     ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
-    CountdownWeight, Effects, Mask, Scene, SourceKind, contain,
+    CountdownWeight, Effects, FrameStyle, Mask, Scene, SourceKind, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -33,7 +33,7 @@ use platform::cv::formats::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_OneComponent8,
 };
-use platform::d3d::Grade;
+use platform::d3d::{Grade, Ring};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -94,7 +94,12 @@ enum Content {
     Color(u32),
     Frame(PixelBuffer),
     Raster(Arc<Raster>),
+    /// The drawn frame of a source, centered on its layer.
+    Ring(Ring),
 }
+
+/// Time the colors of an animated frame take to go around.
+const FRAME_TURN_MS: u64 = 6000;
 
 /// Image of a source, loaded once for the kind it was loaded for.
 struct CachedImage {
@@ -244,6 +249,8 @@ pub struct Compositor {
     widgets: HashMap<u64, widget::Shown>,
     /// Layers of the "Twitch alerts" sources, kept out of the shared output.
     twitch_layers: Vec<Layer>,
+    /// A frame with moving colors is on view: compose every frame.
+    frame_turning: bool,
     /// Only test alerts among them: they go to the preview, not the stream.
     twitch_preview_only: bool,
     /// Direct3D 11 path; `None` draws on the CPU.
@@ -293,6 +300,7 @@ impl Compositor {
             expression: None,
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
+            frame_turning: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
             gpu_failures: 0,
             gpu_retry: Instant::now(),
@@ -402,6 +410,7 @@ impl Compositor {
         self.chat_rect = None;
         self.twitch_layers.clear();
         self.twitch_preview_only = false;
+        self.frame_turning = false;
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
@@ -496,7 +505,7 @@ impl Compositor {
             let (iw, ih) = match &content {
                 Content::Frame(frame) => (frame.width() as f32, frame.height() as f32),
                 Content::Raster(raster) => (raster.width as f32, raster.height as f32),
-                Content::Color(_) => continue,
+                Content::Color(_) | Content::Ring(_) => continue,
             };
             if iw < 1.0 || ih < 1.0 {
                 continue;
@@ -516,7 +525,9 @@ impl Compositor {
                 Mask::Rounded => effects.radius.max(0.0),
                 Mask::Circle => 1.0e6,
             };
-            let border = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+            let frame_width = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+            // The other frames are drawn over the source, as their own layer.
+            let border = if effects.frame == FrameStyle::Solid { frame_width } else { 0.0 };
             // A circle is a real circle, centered on the image (not a capsule).
             let (shape_w, shape_h) = if effects.mask == Mask::Circle {
                 (w.min(h), w.min(h))
@@ -596,10 +607,74 @@ impl Compositor {
                     grade: grade_of(effects),
                 },
             });
+            if let Some(frame) = self.source_frame(source, (x, y, w, h), &shape, frame_width, now_ms) {
+                layers.push(frame);
+            }
         }
         self.chat_settling &= self.chat_animating();
         self.alert.settling &= self.alert.animating(self.clock);
         layers
+    }
+
+    /// The frame of a source drawn in `(x, y, w, h)` with `shape`, unless it
+    /// is the plain border, which the source draws itself.
+    fn source_frame(
+        &mut self,
+        source: &crate::config::Source,
+        (x, y, w, h): (f32, f32, f32, f32),
+        shape: &Shape,
+        width: f32,
+        now_ms: u64,
+    ) -> Option<Layer> {
+        let fx = &source.effects;
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let (content, cx, cy, w, h) = match fx.frame {
+            FrameStyle::Solid => return None,
+            FrameStyle::Image => {
+                if fx.frame_path.is_empty() {
+                    return None;
+                }
+                // Its own place in the cache: the last one a PNGtuber never takes.
+                let kind = SourceKind::Image { path: fx.frame_path.clone() };
+                let image = self.file_image(source.id ^ (avatar::SLOTS << 56), &kind, &fx.frame_path);
+                self.seen_loaded_seq = self.cache.borrow().loaded_seq;
+                (
+                    Content::Raster(image?),
+                    cx + fx.frame_x * shape.w,
+                    cy + fx.frame_y * shape.h,
+                    shape.w * fx.frame_scale,
+                    shape.h * fx.frame_scale,
+                )
+            }
+            _ if width <= 0.0 => return None,
+            style => {
+                let turns = fx.frame_animated && style != FrameStyle::Double;
+                self.frame_turning |= turns;
+                let glow = (style == FrameStyle::Neon && fx.frame_glow > 0.0)
+                    .then(|| ((width * 3.0 + shape.w.min(shape.h) * 0.05).clamp(8.0, 120.0), fx.frame_glow));
+                let reach = glow.map_or(0.0, |(reach, _)| reach);
+                let ring = Ring {
+                    half: (shape.w / 2.0, shape.h / 2.0),
+                    radius: shape.radius,
+                    width,
+                    rgb: [fx.border_rgb, fx.frame_rgb2],
+                    turn: if turns { (now_ms % FRAME_TURN_MS) as f32 / FRAME_TURN_MS as f32 } else { 0.0 },
+                    glow,
+                    double: style == FrameStyle::Double,
+                };
+                (Content::Ring(ring), cx, cy, shape.w + reach * 2.0, shape.h + reach * 2.0)
+            }
+        };
+        Some(Layer {
+            content,
+            x: cx - w / 2.0,
+            y: cy - h / 2.0,
+            w,
+            h,
+            opacity: source.opacity,
+            region: FULL_REGION,
+            fx: Fx::default(),
+        })
     }
 
     /// The highlighted chat message of a "Chat individual" source, with its
@@ -850,9 +925,10 @@ impl Compositor {
         self.clock = tick;
     }
 
-    /// The chat message is still coming in or going away: compose every frame.
+    /// The chat message is still coming in or going away, or a frame moves its
+    /// colors: compose every frame.
     pub fn animating(&self) -> bool {
-        self.chat_animating() || self.alert.animating(self.clock)
+        self.frame_turning || self.chat_animating() || self.alert.animating(self.clock)
     }
 
     /// Gives the feeds the chat messages; returns whether to compose again.
@@ -1361,6 +1437,23 @@ fn draw(
             }
         };
         match &layer.content {
+            Content::Ring(ring) => {
+                let k = alpha as f32 / 256.0;
+                let (cx, cy) = (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0);
+                for y in y0..y1 {
+                    let py = (y as f32 + 0.5) / sy - cy;
+                    for x in x0..x1 {
+                        let (src, a) = ring.at(((x as f32 + 0.5) / sx - cx, py));
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let p = &mut rgb[(y * tw + x) * 3..][..3];
+                        for (dst, s) in p.iter_mut().zip(src) {
+                            *dst = q8(s * k * 255.0 + *dst as f32 * (1.0 - a * k));
+                        }
+                    }
+                }
+            }
             Content::Color(c) => {
                 let src = [(c >> 16) as u8, (c >> 8) as u8, *c as u8];
                 for y in y0..y1 {
@@ -1498,6 +1591,7 @@ fn draw_shaped(
             // Premultiplied source color and alpha, in 0..=1.
             let (src, a) = match &layer.content {
                 Content::Color(c) => (unpack(*c), 1.0),
+                Content::Ring(_) => return,
                 Content::Frame(frame) => {
                     let Some(sampler) = &sampler else { return };
                     let (iw, ih) = (frame.width(), frame.height());
@@ -1903,7 +1997,13 @@ mod tests {
                 0.5,
             ),
             graded,
+            layer(Content::Ring(ring(None, true)), (100.0, 40.0, 50.0, 30.0), 0.9),
+            layer(Content::Ring(ring(Some((8.0, 0.7)), false)), (92.0, 32.0, 66.0, 46.0), 1.0),
         ]
+    }
+
+    fn ring(glow: Option<(f32, f32)>, double: bool) -> Ring {
+        Ring { half: (25.0, 15.0), radius: 8.0, width: 6.0, rgb: [0x8B5CF6, 0x22D3EE], turn: 0.2, glow, double }
     }
 
     /// Largest difference between two NV12 frames, and how many bytes
@@ -2286,6 +2386,110 @@ mod tests {
         assert_eq!(luma_at(&out, 1, 32), 63);
         assert_eq!(luma_at(&out, 32, 62), 63);
         assert_eq!(luma_at(&out, 32, 32), 235);
+    }
+
+    #[test]
+    fn drawn_frames_leave_the_center_alone() {
+        for style in [FrameStyle::Gradient, FrameStyle::Neon, FrameStyle::Double] {
+            for mask in [Mask::None, Mask::Circle] {
+                let (mut comp, mut scene) = screen_with(crate::config::Effects {
+                    border_width: 6.0,
+                    border_rgb: 0xFF0000,
+                    frame_rgb2: 0xFF0000,
+                    frame: style,
+                    mask,
+                    ..Default::default()
+                });
+                scene.sources[0].set_rect((16.0, 16.0, 32.0, 32.0));
+                let layers = comp.compose_at(&scene, 0, white_frame(32));
+                assert_eq!(layers.len(), 2);
+                assert_eq!(comp.animating(), style != FrameStyle::Double);
+                let out = comp.render(&layers, Target::Program).unwrap();
+                assert!(luma_at(&out, 17, 32) < 180, "{style:?} {mask:?}: el marco");
+                assert_eq!(luma_at(&out, 32, 32), 235, "{style:?} {mask:?}: el centro");
+                let outside = luma_at(&out, 13, 32);
+                assert_eq!(outside > 20, style == FrameStyle::Neon, "{style:?}: la luz, {outside}");
+                scene.sources[0].effects.frame_animated = false;
+                comp.compose_at(&scene, 0, white_frame(32));
+                assert!(!comp.animating());
+                scene.sources[0].effects.frame_animated = true;
+                scene.sources[0].visible = false;
+                assert!(comp.compose_at(&scene, 0, white_frame(32)).is_empty());
+                assert!(!comp.animating(), "oculta no gasta");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_frame_goes_over_the_source_and_can_stick_out() {
+        let path = std::env::temp_dir().join(format!("nexara-marco-{}.bmp", std::process::id()));
+        std::fs::write(&path, bmp(4, 4, [0, 0, 255])).unwrap();
+        let (mut comp, mut scene) = screen_with(crate::config::Effects {
+            frame: FrameStyle::Image,
+            frame_path: path.to_str().unwrap().into(),
+            frame_scale: 1.5,
+            frame_x: 0.25,
+            ..Default::default()
+        });
+        scene.sources[0].set_rect((16.0, 16.0, 32.0, 32.0));
+        let id = scene.sources[0].id;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut layers = comp.compose_at(&scene, 0, white_frame(32));
+        while comp.waiting_for_images() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            layers = comp.compose_at(&scene, 0, white_frame(32));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(layers.len(), 2);
+        let frame = &layers[1];
+        assert_eq!((frame.x, frame.y, frame.w, frame.h), (16.0, 8.0, 48.0, 48.0));
+        comp.retain_sources(&HashMap::from([(id, true)]), None);
+        assert_eq!(comp.compose_at(&scene, 0, white_frame(32)).len(), 2, "sigue en memoria");
+        assert!(!comp.animating() && !comp.has_fresh_images());
+        // Un archivo que ya no está deja la cámara como estaba.
+        scene.sources[0].effects.frame_path = "Z:\\nexara\\falta.png".into();
+        comp.compose_at(&scene, 0, white_frame(32));
+        while comp.waiting_for_images() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            comp.compose_at(&scene, 0, white_frame(32));
+        }
+        assert_eq!(comp.compose_at(&scene, 0, white_frame(32)).len(), 1);
+    }
+
+    /// Dibuja cada marco: `FRAMES_PNG=carpeta`, y `FRAME_IMAGE` para uno importado.
+    #[test]
+    #[ignore]
+    fn paint_the_frames() {
+        let folder = std::env::var("FRAMES_PNG").unwrap();
+        let mut comp = compositor(1280, 720);
+        let mut scene = Scene::new("s");
+        let mut bg = Source::new("bg", SourceKind::Color { rgb: 0x15131F }, (1280, 720));
+        bg.set_rect((0.0, 0.0, 1280.0, 720.0));
+        scene.sources.push(bg);
+        for (row, mask) in [Mask::Rounded, Mask::Circle].into_iter().enumerate() {
+            for (col, frame) in FrameStyle::ALL.into_iter().skip(1).enumerate() {
+                let mut source = Source::new("c", SourceKind::Phone, (240, 180));
+                source.set_rect((40.0 + col as f32 * 310.0, 100.0 + row as f32 * 320.0, 260.0, 195.0));
+                source.effects = crate::config::Effects {
+                    mask,
+                    frame,
+                    border_width: 9.0,
+                    border_rgb: 0x8B5CF6,
+                    frame_path: std::env::var("FRAME_IMAGE").unwrap_or_default(),
+                    frame_scale: 1.15,
+                    ..Default::default()
+                };
+                scene.sources.push(source);
+            }
+        }
+        let gray = |_| Some(SourceFrame { frame: bgra(320, 240, 120, 110, 100), person: None, background: None });
+        comp.compose_at(&scene, 0, gray);
+        std::thread::sleep(Duration::from_secs(1));
+        let layers = comp.compose_at(&scene, 0, gray);
+        let mut pixels = vec![0u8; 1280 * 720 * 3];
+        draw(&mut pixels, 1280, 720, (1280.0, 720.0), &layers, 1.0, true);
+        let bgra: Vec<u8> = pixels.chunks(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        platform::wic::write_png(&format!("{folder}/marcos.png"), 1280, 720, &bgra).unwrap();
     }
 
     #[test]

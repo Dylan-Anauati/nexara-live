@@ -1418,8 +1418,36 @@ impl Mask {
     }
 }
 
+/// Cómo es el marco de una fuente. Los dibujados siguen su forma y necesitan
+/// grosor: `Solid` con grosor 0 es «Ninguno».
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameStyle {
+    #[default]
+    Solid,
+    Gradient,
+    Neon,
+    Double,
+    /// La imagen de `Effects::frame_path`, encima de la fuente.
+    Image,
+}
+
+impl FrameStyle {
+    pub const ALL: [FrameStyle; 5] =
+        [FrameStyle::Solid, FrameStyle::Gradient, FrameStyle::Neon, FrameStyle::Double, FrameStyle::Image];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameStyle::Solid => tr("Color", "Color"),
+            FrameStyle::Gradient => tr("Degradado", "Gradient"),
+            FrameStyle::Neon => tr("Neón", "Neon"),
+            FrameStyle::Double => tr("Doble", "Double"),
+            FrameStyle::Image => tr("Mi imagen", "My image"),
+        }
+    }
+}
+
 /// Efectos de las fuentes con imagen: quitar el fondo (cámara), máscara,
-/// borde y sombra. Se aplican en la GPU al componer.
+/// marco y sombra. Se aplican en la GPU al componer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
@@ -1435,6 +1463,19 @@ pub struct Effects {
     /// Grosor del borde en píxeles de lienzo (0 = sin borde).
     pub border_width: f32,
     pub border_rgb: u32,
+    pub frame: FrameStyle,
+    /// El segundo color del degradado, el neón y el doble.
+    pub frame_rgb2: u32,
+    /// Luz alrededor del neón (0-1).
+    pub frame_glow: f32,
+    /// Los colores del degradado y del neón dan vueltas.
+    pub frame_animated: bool,
+    pub frame_path: String,
+    /// Tamaño de la imagen del marco respecto a la fuente, y cuánto se aparta
+    /// de su centro (en fracciones de la fuente: vale en los dos lienzos).
+    pub frame_scale: f32,
+    pub frame_x: f32,
+    pub frame_y: f32,
     pub shadow: bool,
     /// Quita un color (pantalla verde).
     pub chroma_key: bool,
@@ -1459,6 +1500,14 @@ impl Default for Effects {
             radius: 32.0,
             border_width: 0.0,
             border_rgb: 0xFFFFFF,
+            frame: FrameStyle::Solid,
+            frame_rgb2: 0x22D3EE,
+            frame_glow: 0.6,
+            frame_animated: true,
+            frame_path: String::new(),
+            frame_scale: 1.0,
+            frame_x: 0.0,
+            frame_y: 0.0,
             shadow: false,
             chroma_key: false,
             chroma_rgb: 0x00FF00,
@@ -1476,6 +1525,20 @@ impl Effects {
         *self == Effects::default()
     }
 
+    pub fn has_frame(&self) -> bool {
+        self.frame == FrameStyle::Image || self.border_width > 0.0
+    }
+
+    /// Pone un marco (`None`, ninguno) sin perder sus colores ni la imagen.
+    pub fn set_frame(&mut self, style: Option<FrameStyle>) {
+        self.frame = style.unwrap_or_default();
+        match style {
+            None => self.border_width = 0.0,
+            Some(FrameStyle::Image) => {}
+            Some(_) if self.border_width <= 0.0 => self.border_width = 8.0,
+            Some(_) => {}
+        }
+    }
 }
 
 /// Posición, tamaño, recorte y visibilidad de una fuente en un lienzo.
@@ -4100,6 +4163,10 @@ impl Config {
                 }
                 source.effects.radius = finite_clamp(source.effects.radius, 32.0, 0.0, 8192.0);
                 source.effects.border_width = finite_clamp(source.effects.border_width, 0.0, 0.0, 512.0);
+                source.effects.frame_glow = finite_clamp(source.effects.frame_glow, 0.6, 0.0, 1.0);
+                source.effects.frame_scale = finite_clamp(source.effects.frame_scale, 1.0, 0.5, 2.0);
+                source.effects.frame_x = finite_clamp(source.effects.frame_x, 0.0, -0.5, 0.5);
+                source.effects.frame_y = finite_clamp(source.effects.frame_y, 0.0, -0.5, 0.5);
                 match &mut source.kind {
                     SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
                     SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),
@@ -5239,6 +5306,28 @@ mod countdown_tests {
         assert!(cfg.scenes[1].sources[0].w >= 1.0 && cfg.scenes[1].sources[0].w.is_finite());
         assert_eq!(cfg.scenes[1].sources[0].opacity, 1.0);
         assert_eq!(cfg.audio.mic_volume, 1.0);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_old_border_is_now_a_solid_frame() {
+        let mut fx: Effects = serde_json::from_str(r#"{"border_width": 6.0, "border_rgb": 255}"#).unwrap();
+        assert_eq!((fx.frame, fx.border_width, fx.border_rgb), (FrameStyle::Solid, 6.0, 255));
+        assert!(fx.has_frame());
+        fx.set_frame(Some(FrameStyle::Neon));
+        assert_eq!(fx.border_width, 6.0, "conserva el grosor");
+        fx.set_frame(None);
+        assert!(!fx.has_frame());
+        fx.set_frame(Some(FrameStyle::Gradient));
+        assert_eq!((fx.border_width, fx.border_rgb), (8.0, 255));
+
+        let mut config = Config::default();
+        let mut source = config.new_source("Cámara", SourceKind::Phone);
+        source.effects.frame_scale = f32::NAN;
+        source.effects.frame_x = 9.0;
+        config.scenes[0].sources = vec![source];
+        config.normalize();
+        let fx = &config.scenes[0].sources[0].effects;
+        assert_eq!((fx.frame_scale, fx.frame_x), (1.0, 0.5));
     }
 
     #[core::prelude::v1::test]
